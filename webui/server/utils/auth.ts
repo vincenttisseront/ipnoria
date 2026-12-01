@@ -60,7 +60,9 @@ export function decryptSecret(enc: string): string {
 // ---- Sessions ----
 export type Role = 'viewer' | 'operator' | 'admin'
 export const ROLE_RANK: Record<Role, number> = { viewer: 1, operator: 2, admin: 3 }
-export interface SessionUser { id: number; username: string; role: Role; source: string; displayName: string | null; csrf: string; sessionId: number; spaceIds?: number[] | null }
+/** Ce que l'on sait d'un jeton d'API authentifié (absent pour une session). `integration` non nul : jeton à portée limitée, réservé à /integration/v1. */
+export interface ApiTokenInfo { id: number; name: string; integration: string | null; scopes: string[]; spaceIds: number[]; zoneIds: number[]; allowedCidrs: string[] }
+export interface SessionUser { id: number; username: string; role: Role; source: string; displayName: string | null; csrf: string; sessionId: number; spaceIds?: number[] | null; apiToken?: ApiTokenInfo }
 
 export async function createSession(userId: number, ip: string | null, ua: string | null) {
   const token = newToken(), csrf = newToken(24)

@@ -600,7 +600,39 @@ create table pki_ad_publication (
 const SCHEMA_27 = String.raw`
 alter table radius_clients add column mfa boolean not null default false;
 `
-export const MIGRATIONS: Array<{ version: number; sql: string }> = [{ version: 1, sql: SCHEMA_1 }, { version: 2, sql: SCHEMA_2 }, { version: 3, sql: SCHEMA_3 }, { version: 4, sql: SCHEMA_4 }, { version: 5, sql: SCHEMA_5 }, { version: 6, sql: SCHEMA_6 }, { version: 7, sql: SCHEMA_7 }, { version: 8, sql: SCHEMA_8 }, { version: 9, sql: SCHEMA_9 }, { version: 10, sql: SCHEMA_10 }, { version: 11, sql: SCHEMA_11 }, { version: 12, sql: SCHEMA_12 }, { version: 13, sql: SCHEMA_13 }, { version: 14, sql: SCHEMA_14 }, { version: 15, sql: SCHEMA_15 }, { version: 16, sql: SCHEMA_16 }, { version: 17, sql: SCHEMA_17 }, { version: 18, sql: SCHEMA_18 }, { version: 19, sql: SCHEMA_19 }, { version: 20, sql: SCHEMA_20 }, { version: 21, sql: SCHEMA_21 }, { version: 22, sql: SCHEMA_22 }, { version: 23, sql: SCHEMA_23 }, { version: 24, sql: SCHEMA_24 }, { version: 25, sql: SCHEMA_25 }, { version: 26, sql: SCHEMA_26 }, { version: 27, sql: SCHEMA_27 }, { version: 28, sql: SCHEMA_28 }]
+// 0.25.0 : API d'intégration. Jetons à portée limitée (outil externe : espaces IPAM, zones DNS, adresses sources) et enregistrements d'hôtes
+// pilotés par cet outil (une ligne par « référence externe », idempotente ; les identifiants des enregistrements DNS créés y sont gardés).
+const SCHEMA_29 = String.raw`
+alter table api_tokens
+  add column integration text check (integration is null or integration ~ '^[a-z0-9][a-z0-9-]{0,30}$'),
+  add column scopes text[],
+  add column space_ids integer[],
+  add column zone_ids integer[],
+  add column allowed_cidrs cidr[];
+create table integration_registrations (
+  id serial primary key,
+  integration text not null check (integration ~ '^[a-z0-9][a-z0-9-]{0,30}$'),
+  external_ref text not null check (external_ref ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'),
+  request_hash text not null check (request_hash ~ '^[0-9a-f]{64}$'),
+  state text not null check (state in ('reserved','confirmed','released')),
+  subnet_id int references subnets(id) on delete set null,
+  address_id int references addresses(id) on delete set null,
+  ip inet not null,
+  hostname text not null,
+  zone_id int references dns_zones(id) on delete set null,
+  ttl int check (ttl is null or ttl between 0 and 2147483647),
+  comment text,
+  aliases jsonb not null default '[]',
+  record_ids int[] not null default '{}',
+  token_id int references api_tokens(id) on delete set null,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now(),
+  confirmed_at timestamptz, released_at timestamptz,
+  unique (integration, external_ref)
+);
+create index integration_registrations_ip on integration_registrations (ip);
+create index integration_registrations_state on integration_registrations (state);
+`
+export const MIGRATIONS: Array<{ version: number; sql: string }> = [{ version: 1, sql: SCHEMA_1 }, { version: 2, sql: SCHEMA_2 }, { version: 3, sql: SCHEMA_3 }, { version: 4, sql: SCHEMA_4 }, { version: 5, sql: SCHEMA_5 }, { version: 6, sql: SCHEMA_6 }, { version: 7, sql: SCHEMA_7 }, { version: 8, sql: SCHEMA_8 }, { version: 9, sql: SCHEMA_9 }, { version: 10, sql: SCHEMA_10 }, { version: 11, sql: SCHEMA_11 }, { version: 12, sql: SCHEMA_12 }, { version: 13, sql: SCHEMA_13 }, { version: 14, sql: SCHEMA_14 }, { version: 15, sql: SCHEMA_15 }, { version: 16, sql: SCHEMA_16 }, { version: 17, sql: SCHEMA_17 }, { version: 18, sql: SCHEMA_18 }, { version: 19, sql: SCHEMA_19 }, { version: 20, sql: SCHEMA_20 }, { version: 21, sql: SCHEMA_21 }, { version: 22, sql: SCHEMA_22 }, { version: 23, sql: SCHEMA_23 }, { version: 24, sql: SCHEMA_24 }, { version: 25, sql: SCHEMA_25 }, { version: 26, sql: SCHEMA_26 }, { version: 27, sql: SCHEMA_27 }, { version: 28, sql: SCHEMA_28 }, { version: 29, sql: SCHEMA_29 }]
 
 // Vrai quand le schéma est à jour : la santé n'est annoncée qu'à partir de là (le démarrage du serveur n'attend pas les migrations).
 let schemaReady = false

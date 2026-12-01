@@ -1,5 +1,15 @@
 # Journal des modifications
 
+## 0.25.0 — « Une API pour les outils externes »
+
+- **API d'intégration** (`/api/integration/v1`) : un outil externe (orchestrateur de déploiement, par exemple Rackloom) enregistre un hôte — nom, adresse IP, PTR et alias CNAME — de façon **atomique et idempotente**. Cycle : réserver (adresse attribuée dans un réseau, ou donnée) → confirmer (A/AAAA + PTR + CNAME en un seul commit) → ajouter des alias ; libérer une réservation **non confirmée**. Aperçu sans écriture (`/preview`), lecture et liste des références, description OpenAPI (`/openapi.json`) tirée des mêmes schémas que la validation. Voir `docs/API-INTEGRATION.md`.
+- **Idempotence** : la clé est une *référence externe* choisie par l'appelant. La même demande rejouée rend le même résultat sans rien créer ; une autre demande sous la même référence est refusée (409 `ref_conflict`). Deux demandes simultanées sous une même référence se suivent (verrou), et l'attribution d'adresse est faite sous le verrou du réseau : huit demandes parallèles reçoivent huit adresses différentes.
+- **Jetons d'intégration** (Système → API) : limités à des **espaces IPAM**, des **zones DNS** et des **droits nommés** (`registrations:read|write|release`), à des **adresses sources** au choix (jamais déduites d'`X-Forwarded-For`), avec une **expiration obligatoire** (365 jours au plus) ; leur rôle vient de leurs droits. Le routeur leur interdit toute route hors `/api/integration/` ; un jeton ordinaire ou une session ne peut pas appeler l'API d'intégration. Débit limité par jeton (`DDI_INTEGRATION_RATE`, 240/min par défaut).
+- **Honnêteté de l'état DNS** : « confirmé » ne veut pas dire « résolu ». Chaque réponse porte `dns.state` (`not_published` → `pending_deploy` → `published`) ; un réglage administrateur facultatif (**désactivé par défaut**) déclenche le déploiement après chaque confirmation, audité comme un déploiement manuel.
+- **Rien ne se supprime** : aucune route ne modifie ni ne supprime un enregistrement DNS ; les alias s'ajoutent seulement ; une confirmation ne se défait pas par cette API (409 `registration_confirmed`). Tout refus d'une demande est rendu avec un code stable (`data.problems`), et un échec à la confirmation ne laisse aucune trace partielle.
+- **Migration 29** : colonnes de portée sur `api_tokens` et table `integration_registrations`. Les adresses créées portent `source = 'integration'`.
+- **Tests** : `unit-integration` (29, logique pure) et `e2e-iter64` (36, serveur construit et PostgreSQL réel : périmètre, droits, adresse source, rejeu, simultanéité, conflits atomiques, alias, libération, déploiement, audit, débit).
+
 ## 0.24.1 — « Audit de sécurité applicative »
 
 - **RADIUS** : `ddibuntu-radius` refuse les séquences `%{…}`, `%(…)` et `%[…]` dans l'identité et le mot de passe de liaison LDAP, en plus de `${…}`, `$ENV{…}` et `$(…)`. FreeRADIUS les développe à l'exécution : un `%{exec:…}` saisi dans la console y aurait été exécuté. **À savoir** : un mot de passe de service contenant l'une de ces séquences est désormais refusé et doit être changé dans l'annuaire.

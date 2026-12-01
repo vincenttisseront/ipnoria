@@ -8,6 +8,7 @@ import { cfg } from './config'
 import { inRecovery, isSchemaReady, query } from './db'
 import { ROLE_RANK, safeEqual, sessionFromToken } from './auth'
 import { userFromApiToken } from './api-tokens'
+import { ipAllowed } from './integration'
 import type { Role, SessionUser } from './auth'
 
 export const COOKIE = 'ddi_session'
@@ -146,6 +147,11 @@ export async function dispatch(event: H3Event): Promise<unknown> {
     if (bearer) {
       user = await userFromApiToken(bearer)
       if (!user) fail(401, 'invalid_token')
+      const tk = user.apiToken!
+      // adresse source : un jeton qui en déclare ne sert que depuis ces réseaux (un jeton volé ne vaut rien ailleurs)
+      if (!ipAllowed(ip, tk.allowedCidrs)) fail(403, 'ip_not_allowed')
+      // jeton d'intégration (0.25.0) : jamais en dehors de l'API d'intégration, quel que soit le rôle de la route
+      if (tk.integration && !path.startsWith('/integration/')) fail(403, 'out_of_scope')
     }
     if (entry.role !== 'public') {
       if (!user) fail(401, 'unauthenticated')
