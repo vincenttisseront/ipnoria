@@ -189,7 +189,7 @@ async function viewOf(reg: any, extra: Record<string, unknown> = {}) {
     records: recs.map((r) => ({ id: r.id, type: r.type, fqdn: r.type === 'PTR' ? ptrOwner(r) : fqdnOf(r.name, r.zone), value: stripDot(String(r.rdata)), ttl: r.ttl ?? null, zone: r.zone })),
     aliases: (reg.aliases as AliasPlan[]).map((a) => ({ fqdn: a.fqdn, ttl: a.ttl ?? null, state: made.has(a.fqdn) ? 'created' : 'planned' })),
     ptr: reg.state === 'confirmed' ? (recs.some((r) => r.type === 'PTR') ? 'created' : 'no_reverse_zone') : null,
-    dns: { state: dnsState(reg.state, recs.some((r) => r.dirty)), zones: [...new Set(recs.map((r) => r.zone as string))].sort() },
+    dns: { state: dnsState(reg.state, recs.some((r) => r.dirty)), zones: [...new Set(recs.map((r) => r.zone as string))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) },
     createdAt: reg.created_at, confirmedAt: reg.confirmed_at ?? null, releasedAt: reg.released_at ?? null,
     ...extra,
   }
