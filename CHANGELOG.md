@@ -9,6 +9,8 @@
 - **Rien ne se supprime** : aucune route ne modifie ni ne supprime un enregistrement DNS ; les alias s'ajoutent seulement ; une confirmation ne se défait pas par cette API (409 `registration_confirmed`). Tout refus d'une demande est rendu avec un code stable (`data.problems`), et un échec à la confirmation ne laisse aucune trace partielle.
 - **Migration 29** : colonnes de portée sur `api_tokens` et table `integration_registrations`. Les adresses créées portent `source = 'integration'`.
 - **Tests** : `unit-integration` (29, logique pure) et `e2e-iter64` (36, serveur construit et PostgreSQL réel : périmètre, droits, adresse source, rejeu, simultanéité, conflits atomiques, alias, libération, déploiement, audit, débit).
+- **Statistiques DNS** : le cockpit affichait 100 % de requêtes bloquées quand BIND 9.18 continuait de journaliser les blocages RPZ mais plus les requêtes (`rndc querylog` basculé à chaud, état non rétabli par un rechargement). `ddibuntu-reload` exécute désormais `rndc querylog on` après le rechargement de BIND si le fichier de configuration dit `querylog yes` et que le service annonce le contraire. L'appariement d'une requête et de sa réécriture RPZ tient compte du type (A, AAAA…) : plus de ligne « autorisée » fantôme.
+- **Dépendances** : correctifs des constats d'analyse (`nuxt` 4.7.1, `cross-spawn`, `ws`, `terser`, `node-forge`, et `tar`, `glob`, `minimatch`, `esbuild` forcés par `overrides`) ; `npm audit` ne signale plus rien. Dependabot attend 7 jours avant de proposer une version.
 
 ## 0.24.1 — « Audit de sécurité applicative »
 
