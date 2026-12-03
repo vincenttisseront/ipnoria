@@ -87,13 +87,14 @@ beforeAll(async () => {
   S.box = await id(admin.post('/api/ipam/subnets', { cidr: '10.0.0.0/8', name: 'conteneur', space_id: S.lab, kind: 'container' }))
   const zone = (name: string, extra = {}) => id(admin.post('/api/dns/zones', { name, type: 'primary', ...extra }))
   S.zlab = await zone('lab.example.test'); S.zapps = await zone('apps.example.test'); S.zhors = await zone('hors.example.test'); S.zrev = await zone('2.0.192.in-addr.arpa')
+  for (const z of [S.zlab, S.zapps, S.zhors, S.zrev]) await admin.post('/api/dns/records', { zone_id: z, name: '@', type: 'NS', rdata: 'ns.elsewhere.example.' })   // named-checkzone refuse une zone primaire sans NS
   S.zsec = await id(admin.post('/api/dns/zones', { name: 'secondaire.example.test', type: 'secondary', masters: ['192.0.2.200'] }))
   T = await mkToken('rackloom-lab')
 }, 300000)
 afterAll(async () => { srv?.kill('SIGTERM'); srv2?.kill('SIGTERM'); await db?.end(); rmSync(TMP, { recursive: true, force: true }) })
 
 const spec = (o: Record<string, unknown> = {}) => ({ hostname: 'web01', zone: 'lab.example.test', subnet: '192.0.2.0/24', ...o })
-const recs = (zoneId: number) => rows('select name, type, rdata, ttl, comment from dns_records where zone_id = $1 order by type, name', [zoneId])
+const recs = (zoneId: number) => rows("select name, type, rdata, ttl, comment from dns_records where zone_id = $1 and type <> 'NS' order by type, name", [zoneId])
 
 describe('jetons d\'intégration', () => {
   it('création réservée aux administrateurs ; champs d\'intégration refusés sans « integration »', async () => {
