@@ -449,6 +449,11 @@ fi
 if [ -z "${DDI_RELOAD_NOSERVICES:-}" ]; then
   if [ "$MODE" != kea-only ]; then
     if ! systemctl reload named; then systemctl restart named || { restore; fail "BIND ne redémarre pas"; }; fi
+    # BIND 9.18 ne réapplique pas « querylog yes » au rechargement si l'état a été basculé à chaud (rndc querylog) :
+    # le fichier dit oui, le service journalise seulement les réécritures RPZ et le cockpit affiche 100 % de bloqués.
+    if grep -qE '^[[:space:]]*querylog[[:space:]]+yes;' "$BIND_ETC/named.conf.options" && rndc status 2>/dev/null | grep -qi 'query logging is OFF'; then
+      rndc querylog on >/dev/null 2>&1 && log "journal des requêtes BIND réactivé (état à chaud différent du fichier)" || log "journal des requêtes BIND : réactivation impossible (rndc)"
+    fi
   fi
   if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["Dhcp4"].get("subnet4") else 1)' "$KEA_ETC/kea-dhcp4.conf"; then
     systemctl enable kea-dhcp4-server >/dev/null 2>&1

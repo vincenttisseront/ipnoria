@@ -33,3 +33,24 @@ describe('cockpit : analyse du journal', () => {
     expect(maskClient('192.168.14.77')).toBe('192.168.14.0'); expect(maskClient('2001:db8:1:2:aaaa:bbbb:cccc:dddd')).toBe('2001:db8:1:2::'); expect(maskClient('::1')).toBe('::1')
   })
 })
+
+describe('cockpit : proportion de bloqués (appariement requête et réécriture par type)', () => {
+  const T = (s: number) => `2026-12-03T08:00:${String(s).padStart(2, '0')}.000Z`
+  const Q = (s: number, p: number, d: string, t: string) => `${T(s)} client @0x7f 192.0.2.10#${p} (${d}): query: ${d} IN ${t} +E(0)K (192.0.2.1)`
+  const R = (s: number, p: number, d: string, t: string) => `${T(s)} rpz: info: client @0x7f 192.0.2.10#${p} (${d}): rpz QNAME NXDOMAIN rewrite ${d}/${t}/IN via ${d}.rpz.example.test`
+  it('A puis AAAA du même nom : une ligne par requête, aucune ligne fantôme « autorisée »', () => {
+    const lines: string[] = []
+    for (let i = 0; i < 10; i++) {
+      lines.push(Q(i, 1000 + i, `ok${i}.example.test`, 'A'), Q(i, 2000 + i, `ok${i}.example.test`, 'AAAA'))
+      lines.push(Q(i, 3000 + i, `ads${i}.example.test`, 'A'), Q(i, 4000 + i, `ads${i}.example.test`, 'AAAA'), R(i, 3000 + i, `ads${i}.example.test`, 'A'), R(i, 4000 + i, `ads${i}.example.test`, 'AAAA'))
+    }
+    const rows = mergeEvents(parseBindLog(lines.join('\n')))
+    expect(rows.length).toBe(40)
+    expect(rows.filter((r) => r.status === 'blocked').length).toBe(20)
+    expect(rows.filter((r) => r.status === 'allowed').length).toBe(20)
+  })
+  it('réécriture sans requête correspondante : une ligne bloquée, avec son type', () => {
+    const rows = mergeEvents(parseBindLog(R(1, 5000, 'ads.example.test', 'AAAA')))
+    expect(rows).toHaveLength(1); expect(rows[0]).toMatchObject({ status: 'blocked', qtype: 'AAAA' })
+  })
+})
