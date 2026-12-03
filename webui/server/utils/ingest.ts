@@ -7,16 +7,30 @@ import { loadCockpit } from './filterstate'
 
 export interface QueryRow { at: Date; client: string; domain: string; qtype: string; status: 'allowed' | 'blocked'; reason: string; category: string }
 
-/** Une requête et sa réécriture RPZ forment UNE ligne : la ligne « query » est enrichie par la ligne « rpz » qui la suit. */
+/**
+ * Une requête et sa réécriture RPZ forment UNE ligne : la ligne « query » est enrichie par la ligne « rpz » qui la suit.
+ * L'appariement tient compte du type (A, AAAA…) : un client demande A puis AAAA pour le même nom, et chaque réécriture
+ * ne doit fermer que sa propre requête (sinon l'autre reste « autorisée » à tort et la réécriture crée une ligne en plus).
+ */
 export function mergeEvents(events: LogEvent[]): QueryRow[] {
-  const rows: QueryRow[] = [], open = new Map<string, QueryRow & { done?: boolean }>()
+  type Open = QueryRow & { done?: boolean }
+  const rows: QueryRow[] = [], open = new Map<string, Open[]>()
+  const near = (r: Open, e: LogEvent) => !r.done && Math.abs(e.at.getTime() - r.at.getTime()) <= 5000
+  const take = (e: LogEvent): Open | undefined => {
+    const same = (open.get(`${e.client}|${e.domain}`) ?? []).filter((r) => near(r, e))
+    return same.find((r) => r.qtype === e.qtype) ?? same[0]   // repli : type absent ou différent dans la ligne RPZ
+  }
   for (const e of events) {
-    const key = `${e.client}|${e.domain}`
-    if (e.kind === 'query') { const r = { at: e.at, client: e.client, domain: e.domain, qtype: e.qtype, status: 'allowed' as const, reason: '', category: '' }; rows.push(r); open.set(key, r); continue }
-    const r = open.get(key)
-    const target = r && !r.done && Math.abs(e.at.getTime() - r.at.getTime()) <= 5000 ? r : (rows[rows.push({ at: e.at, client: e.client, domain: e.domain, qtype: '', status: 'allowed', reason: '', category: '' }) - 1]!)
+    if (e.kind === 'query') {
+      const r: Open = { at: e.at, client: e.client, domain: e.domain, qtype: e.qtype, status: 'allowed', reason: '', category: '' }
+      rows.push(r)
+      const key = `${e.client}|${e.domain}`
+      open.set(key, [...(open.get(key) ?? []).filter((x) => near(x, e)), r])
+      continue
+    }
+    const target = take(e) ?? rows[rows.push({ at: e.at, client: e.client, domain: e.domain, qtype: e.qtype, status: 'allowed', reason: '', category: '' }) - 1]!
     if (e.kind === 'blocked') target.status = 'blocked'; else target.reason = 'whitelist'
-    ;(target as any).done = true
+    ;(target as Open).done = true
   }
   return rows
 }
