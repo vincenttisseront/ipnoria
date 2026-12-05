@@ -27,7 +27,7 @@ async function commit() {
 <template>
   <div class="flex flex-col gap-2 rounded-md bg-elevated/50 p-3" data-test="mcl-root">
     <div class="font-medium text-sm">{{ t('mcl.title') }}</div>
-    <UFormField :label="t('mia.f_dhcp')" :help="t('mcl.help')"><input type="file" accept=".xml,text/xml" class="block w-full text-sm" :aria-label="t('mia.f_dhcp')" data-test="mcl-file" @change="pick"></UFormField>
+    <UFormField :label="t('mia.f_dhcp')" :help="t('mcl.help')"><input type="file" :aria-label="t('mia.f_dhcp')" accept=".xml,text/xml" class="block w-full text-sm" :aria-label="t('mia.f_dhcp')" data-test="mcl-file" @change="pick"></UFormField>
     <div><UButton icon="i-lucide-search" :label="t('mcl.preview')" :loading="busy === 'p'" :disabled="!xml" data-test="mcl-preview" @click="preview" /></div>
     <UAlert v-if="err" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="err" role="alert" />
     <template v-if="plan">

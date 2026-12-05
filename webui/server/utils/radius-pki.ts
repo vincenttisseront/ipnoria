@@ -1,6 +1,7 @@
 // PKI de l'accès réseau EAP-TLS (0.13.2) : autorités de confiance (racine + intermédiaires), certificat et clé du serveur RADIUS, CRL.
 // La console tient l'état et le valide pour guider l'administrateur ; root (ddibuntu-radius) REVALIDE tout avec openssl avant d'installer quoi que ce soit.
 // Ce fichier ne touche ni à la base ni au disque (sauf openssl en lecture) : l'état est un objet que le gestionnaire charge et enregistre.
+import { byCodeUnit } from './text'
 import { createHash, createPrivateKey, generateKeyPair, randomBytes, X509Certificate } from 'node:crypto'
 import type { KeyObject } from 'node:crypto'
 import { promisify } from 'node:util'
@@ -164,7 +165,10 @@ export async function fillHashes(s: PkiState): Promise<PkiState> {
 
 // ---- CRL ----
 export interface ParsedCrl { pem: string; caId: string; thisUpdate: number; nextUpdate: number; revoked: number; sha256: string }
-const whenOf = (t: string, key: string) => { const m = new RegExp(key + '=(.+)').exec(t); return m ? Date.parse(m[1]!.trim()) : NaN }
+const whenOf = (t: string, key: string): number => {
+  const i = t.indexOf(key + '=')
+  return i < 0 ? Number.NaN : Date.parse((t.slice(i + key.length + 1).split('\n', 1)[0] ?? '').trim())
+}
 /** Lit une CRL (PEM ou DER), vérifie sa signature par une autorité de la liste et la rattache à celle-ci. */
 export async function parseCrl(raw: Buffer, s: PkiState, now = Date.now()): Promise<ParsedCrl> {
   if (!raw.length || raw.length > MAX_CRL_BYTES) throw new PkiError('crl_size')
@@ -191,7 +195,7 @@ export async function parseCrl(raw: Buffer, s: PkiState, now = Date.now()): Prom
     if (thisUpdate > now + 60_000) throw new PkiError('crl_not_yet_valid')   // horloge de l'autorité en avance : OpenSSL refuserait tous les certificats jusque-là
     if (nextUpdate <= now) throw new PkiError('crl_expired')
     const text = await openssl(['crl', '-in', f, '-noout', '-text'], { timeoutMs: 120_000, maxBytes: 64 * MAX_CRL_BYTES })
-    const revoked = (text.stdout.match(/^\s+Serial Number:/gm) ?? []).length
+    const revoked = (text.stdout.match(/^[ \t]+Serial Number:/gm) ?? []).length
     return { pem, caId, thisUpdate, nextUpdate, revoked, sha256: createHash('sha256').update(pem).digest('hex') }
   })
 }
@@ -222,7 +226,7 @@ export async function refreshCrl(s: PkiState, caId: string, fetchFn: typeof fetc
 }
 
 /** Empreinte de l'ensemble des CRL : sert à savoir si root doit en recevoir une nouvelle version. */
-export const crlSetDigest = (s: PkiState) => createHash('sha256').update(s.cas.filter((c) => c.crl).map((c) => `${c.id}:${c.crl!.sha256}`).sort().join('\n')).digest('hex')
+export const crlSetDigest = (s: PkiState) => createHash('sha256').update(s.cas.filter((c) => c.crl).map((c) => `${c.id}:${c.crl!.sha256}`).sort(byCodeUnit).join('\n')).digest('hex')
 
 /** Adresse de CRL autorisée : http(s) avec un nom ou une adresse (pas de bouclage ni de lien local), sans identifiants. */
 export function normCrlUrl(raw: string): string | null {

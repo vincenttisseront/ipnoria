@@ -195,7 +195,7 @@ async function applyForwarders() {
     </UModal>
     <UModal v-model:open="ktOpen" :title="t('ad.krb.install_keytab')" :description="t('ad.krb.keytab_desc')">
       <template #body>
-        <UFormField :label="t('ad.krb.keytab_file')" :hint="t('ad.krb.keytab_hint')"><input type="file" class="block w-full text-sm" :aria-label="t('ad.krb.keytab_file')" @change="pickKeytab"></UFormField>
+        <UFormField :label="t('ad.krb.keytab_file')" :hint="t('ad.krb.keytab_hint')"><input type="file" :aria-label="t('ad.krb.keytab_file')" class="block w-full text-sm" :aria-label="t('ad.krb.keytab_file')" @change="pickKeytab"></UFormField>
       </template>
       <template #footer>
         <div class="flex justify-end gap-2 w-full">

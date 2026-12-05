@@ -32,7 +32,7 @@ const show = (a: string[] | null) => (a === null ? t('mv.silent') : a.length ? a
   <div class="flex flex-col gap-4 rounded-md bg-elevated/50 p-3">
     <div class="flex flex-col gap-2">
       <div class="font-medium text-sm">{{ t('mv.dhcp_title') }}</div>
-      <UFormField :label="t('mia.f_dhcp')" :help="t('mv.dhcp_help')"><input type="file" accept=".xml,text/xml" class="block w-full text-sm" :aria-label="t('mia.f_dhcp')" data-test="mv-dhcp" @change="pick"></UFormField>
+      <UFormField :label="t('mia.f_dhcp')" :help="t('mv.dhcp_help')"><input type="file" :aria-label="t('mia.f_dhcp')" accept=".xml,text/xml" class="block w-full text-sm" :aria-label="t('mia.f_dhcp')" data-test="mv-dhcp" @change="pick"></UFormField>
       <div><UButton icon="i-lucide-scale" :label="t('mv.run_dhcp')" :loading="dbusy" :disabled="!dhcp" data-test="mv-run-dhcp" @click="runDhcp" /></div>
       <UAlert v-if="derr" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="derr" role="alert" />
       <template v-if="dres">

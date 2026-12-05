@@ -23,7 +23,7 @@ async function state() {
   const byKind = new Map(runs.map((r) => [r.kind as string, r]))
   const steps = MIGRATION_STEPS.map((id) => {
     const kinds = AUTO[id], hit = kinds?.map((k) => byKind.get(k)).filter(Boolean) ?? []
-    return { id, manual: manual[id], auto: hit.length > 0, runs: hit.reduce((n, r: any) => n + r.n, 0), last: hit.map((r: any) => r.last).sort().pop() ?? null, detectable: !!kinds }
+    return { id, manual: manual[id], auto: hit.length > 0, runs: hit.reduce((n, r: any) => n + r.n, 0), last: hit.map((r: any) => r.last).sort((x: any, y: any) => new Date(x).getTime() - new Date(y).getTime()).pop() ?? null, detectable: !!kinds }
   })
   const c = await one<any>("select (select count(*)::int from dhcp_scopes) as scopes, (select count(*)::int from dns_zones where type = 'primary') as zones, (select count(*)::int from subnets) as subnets")
   const push = await getSetting<any>('migration_leases', null).catch(() => null)

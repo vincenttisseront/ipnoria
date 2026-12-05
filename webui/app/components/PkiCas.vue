@@ -233,7 +233,7 @@ defineExpose({ load })
               <UAlert v-if="!(data?.signers ?? []).length" color="info" variant="subtle" icon="i-lucide-info" :title="t('pki.ca.no_root_title')" :description="t('pki.ca.no_root_body')"
                 :actions="[{ label: t('pki.ca.no_root_go'), color: 'info', variant: 'outline', onClick: () => { cr.open = false; nextTick(() => openCreate('root')) } }]" data-test="pki-ca-no-root" />
               <UFormField :label="t('pki.ca.chain')" :help="t('pki.ca.chain_help')"><UTextarea v-model="cr.chain" :rows="6" class="w-full font-mono text-xs" placeholder="-----BEGIN CERTIFICATE-----" data-test="pki-ca-chain" /></UFormField>
-              <UFormField :label="t('pki.ca.or_file')"><input type="file" accept=".pem,.crt,.cer,.der,.p7b" class="text-sm" data-test="pki-ca-chain-file" @change="pick('chain', $event)"></UFormField>
+              <UFormField :label="t('pki.ca.or_file')"><input type="file" :aria-label="t('pki.ca.or_file')" accept=".pem,.crt,.cer,.der,.p7b" class="text-sm" data-test="pki-ca-chain-file" @change="pick('chain', $event)"></UFormField>
             </template>
             <p v-else class="text-xs text-dimmed">{{ t('pki.ca.signer_ddi_hint') }}</p>
           </template>
@@ -253,7 +253,7 @@ defineExpose({ load })
           <UAlert color="warning" variant="subtle" icon="i-lucide-triangle-alert" :title="t('pki.ca.p12_warn')" data-test="pki-ca-p12-warn" />
           <p class="text-xs text-dimmed">{{ t('pki.ca.p12_limits') }}</p>
           <UFormField :label="t('pki.ca.name')" :help="t('pki.ca.name_help')"><UInput v-model="pk.name" class="w-full font-mono" maxlength="48" placeholder="Ancienne-Emettrice" data-test="pki-ca-p12-name" /></UFormField>
-          <UFormField :label="t('pki.ca.p12_file')"><input type="file" accept=".p12,.pfx" class="text-sm" data-test="pki-ca-p12-file" @change="pickP12"></UFormField>
+          <UFormField :label="t('pki.ca.p12_file')"><input type="file" :aria-label="t('pki.ca.p12_file')" accept=".p12,.pfx" class="text-sm" data-test="pki-ca-p12-file" @change="pickP12"></UFormField>
           <UFormField :label="t('pki.ca.p12_password')"><UInput v-model="pk.password" type="password" autocomplete="new-password" class="w-full" maxlength="128" data-test="pki-ca-p12-password" /></UFormField>
           <UFormField :label="t('pki.ca.p12_confirm')"><UInput v-model="pk.confirm" class="w-full font-mono" maxlength="48" autocomplete="off" data-test="pki-ca-p12-confirm" /></UFormField>
           <UAlert v-if="pk.err" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="pk.err" role="alert" data-test="pki-ca-p12-error" />
@@ -270,7 +270,7 @@ defineExpose({ load })
       <template #body>
         <form class="flex flex-col gap-3" @submit.prevent="importCert">
           <UFormField :label="t('pki.ca.pem')"><UTextarea v-model="im.pem" :rows="8" class="w-full font-mono text-xs" placeholder="-----BEGIN CERTIFICATE-----" data-test="pki-ca-import-pem" /></UFormField>
-          <UFormField :label="t('pki.ca.or_file')"><input type="file" accept=".pem,.crt,.cer,.der" class="text-sm" data-test="pki-ca-import-file" @change="pick('cert', $event)"></UFormField>
+          <UFormField :label="t('pki.ca.or_file')"><input type="file" :aria-label="t('pki.ca.or_file')" accept=".pem,.crt,.cer,.der" class="text-sm" data-test="pki-ca-import-file" @change="pick('cert', $event)"></UFormField>
           <UAlert v-if="im.err" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="im.err" role="alert" data-test="pki-ca-import-error" />
           <div class="flex justify-end gap-2">
             <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="im.open = false" />
@@ -285,7 +285,7 @@ defineExpose({ load })
       <template #body>
         <form class="flex flex-col gap-3" @submit.prevent="rootCrl">
           <UFormField :label="t('pki.ca.crl_pem')"><UTextarea v-model="rc.pem" :rows="6" class="w-full font-mono text-xs" placeholder="-----BEGIN X509 CRL-----" data-test="pki-ca-rootcrl-pem" /></UFormField>
-          <UFormField :label="t('pki.ca.or_file')"><input type="file" accept=".crl,.pem,.der" class="text-sm" data-test="pki-ca-rootcrl-file" @change="pick('crl', $event)"></UFormField>
+          <UFormField :label="t('pki.ca.or_file')"><input type="file" :aria-label="t('pki.ca.or_file')" accept=".crl,.pem,.der" class="text-sm" data-test="pki-ca-rootcrl-file" @change="pick('crl', $event)"></UFormField>
           <UAlert v-if="rc.err" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="rc.err" role="alert" data-test="pki-ca-rootcrl-error" />
           <div class="flex justify-end gap-2">
             <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="rc.open = false" />

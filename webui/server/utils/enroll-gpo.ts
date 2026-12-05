@@ -207,7 +207,8 @@ export const TOOL_SCRIPTS = '{40B6664F-4972-11D1-A7CA-0000F87571E3}'
 
 /** Ajoute l'extension « scripts » à gPCMachineExtensionNames (liste de groupes « [{extension}{outil}…] » triée) sans toucher aux autres. */
 export function mergeExtensions(current: string): { value: string; changed: boolean } {
-  const groups = current.match(/\[[^\]]*\]/g) ?? []
+  const groups: string[] = []
+  for (let i = current.indexOf('['); i >= 0;) { const e = current.indexOf(']', i + 1); if (e < 0) break; groups.push(current.slice(i, e + 1)); i = current.indexOf('[', e + 1) }
   let found = false, changed = false
   const out = groups.map((g) => {
     if (!g.startsWith('[' + CSE_SCRIPTS)) return g

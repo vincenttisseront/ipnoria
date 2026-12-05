@@ -1,4 +1,5 @@
 // Classes de clients DHCP (0.12.8) : équivalent Kea des classes fabricant / utilisateur, des filtres MAC « refuser » et de l'option 43 de Windows.
+import { trimChar, trimEndChar } from './text'
 import { z } from 'zod'
 import { normMac } from './net'
 
@@ -72,10 +73,10 @@ import { arr, lc } from './ad'
 
 export interface ClassPlanItem { source: 'class' | 'filter'; name: string; kind: ClassKind | null; match: string; action: 'assign' | 'drop'; status: 'create' | 'exists' | 'skip'; reason?: string }
 const s = (x: unknown) => (x === undefined || x === null ? '' : String(x).trim())
-const slug = (n: string) => { const v = n.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 41); return /^[a-z]/.test(v) ? v : `c-${v}`.slice(0, 41) }
+const slug = (n: string) => { const v = trimChar(n.toLowerCase().replace(/[^a-z0-9]+/g, '-'), '-').slice(0, 41); return /^[a-z]/.test(v) ? v : `c-${v}`.slice(0, 41) }
 const decodeHex = (h: string): string | null => {
   const x = h.replace(/[\s:-]/g, '')
-  if (!/^([0-9a-fA-F]{2})+$/.test(x)) return null
+  if (x.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(x)) return null
   const t = Buffer.from(x, 'hex').toString('latin1').replace(/\0+$/, '')
   return TEXT.test(t) && !/['\\]/.test(t) ? t : null
 }
@@ -113,7 +114,7 @@ export function planWindowsClasses(xml: string, existing: Set<string>): { items:
       else push({ source: 'class', name, kind, match: text, action: 'assign' })
     } else {
       const list = (s(node.list) || s(node.type) || parent).toLowerCase()
-      const macRaw = s(node.macaddress ?? node.mac ?? node.address ?? node.clientid).replace(/\*+$/, '')
+      const macRaw = trimEndChar(s(node.macaddress ?? node.mac ?? node.address ?? node.clientid), '*')
       const mac = normMatchMac(macRaw)
       if (list.includes('allow')) push({ source: 'filter', name: slug(`allow-${macRaw}`), kind: 'mac', match: macRaw, action: 'assign', reason: 'allow_list' })
       else if (!mac) push({ source: 'filter', name: slug(`deny-${macRaw || 'x'}`), kind: 'mac', match: macRaw, action: 'drop', reason: 'mac_invalid' })

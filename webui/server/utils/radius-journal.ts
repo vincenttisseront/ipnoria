@@ -101,7 +101,7 @@ export function parseTechLine(line: string): JournalEvent | null {
   const u = /from unknown client (\S+) port (\d+)/.exec(body)
   if (u) return empty(at, 'unknown_client', body, { nas: decodeVal(u[1]!) })
   // la ligne « Login incorrect (… Alert read:… ): [poste] » reprend la même alerte : seule la ligne d'erreur du démon compte (le texte finit après l'alerte)
-  const a = /Alert (read|write):(fatal|warning):([A-Za-z0-9 _-]+)\s*$/i.exec(body)
+  const a = /Alert (read|write):(fatal|warning):([A-Za-z0-9 _-]+)$/i.exec(body.trimEnd())
   if (a && a[1]!.toLowerCase() === 'read') return empty(at, classify(a[3]!) === 'other' ? 'tls_alert' : classify(a[3]!), a[3]!.trim())
   return null
 }

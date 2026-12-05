@@ -17,6 +17,13 @@ import type { CertQuery, IssuedCert, ProfileKey } from '../utils/pki-certs'
 
 export const registered = true
 
+/** Nom commun d'un nom distinctif « CN=…,… » (le nom entier s'il ne commence pas par CN=). */
+const cnOf = (subject: string): string => {
+  if (!subject.startsWith('CN=')) return subject
+  const e = subject.indexOf(',')
+  return e < 0 ? subject.slice(3) : subject.slice(3, e)
+}
+
 async function needHealthy() {
   const st = await readPkiStatus()
   if (!st?.installed) fail(409, 'pki_not_installed')
@@ -79,7 +86,7 @@ route('GET', '/pki/certs/:fp/:file', 'admin', async (c) => {
   if (!f) fail(404, 'not_found')
   const body = FILES[file as keyof typeof FILES] ? f.pem + await caChainPem(f.row.ca) : f.pem
   setResponseHeader(c.event, 'Content-Type', 'application/x-pem-file')
-  setResponseHeader(c.event, 'Content-Disposition', `attachment; filename="${certFileName(f.row.subject.replace(/^CN=([^,]*).*$/, '$1'))}-${f.row.serial.slice(-8)}.${file === 'cert.pem' ? 'pem' : 'chain.pem'}"`)
+  setResponseHeader(c.event, 'Content-Disposition', `attachment; filename="${certFileName(cnOf(f.row.subject))}-${f.row.serial.slice(-8)}.${file === 'cert.pem' ? 'pem' : 'chain.pem'}"`)
   return body
 })
 

@@ -113,7 +113,8 @@ sed -i "s|@T@|$T|g" "$B"/*
 
 export DDI_PKI_ALLOW_USER=1 DDI_LIBDIR="$RFS/usr/local/lib/ddibuntu" DDI_GENERATED_DIR="$T/gen" DDI_RUN_DIR="$T/run"
 export DDI_PKI_ETC="$T/etc" DDI_PKI_DATA="$T/data" DDI_PKI_QUADLET_DIR="$T/quad" DDI_PKI_PODMAN="$B/podman"
-export DDI_PKI_SYSTEMCTL="$B/systemctl" DDI_PKI_CURL="$B/curl" DDI_FW_BIN="$B/fw" DDI_PKI_PSQL="$B/psql" DDI_PKI_LOCK="$T/lock" DDI_PKI_UID="$(id -u)"
+DDI_PKI_UID="$(id -u)"
+export DDI_PKI_SYSTEMCTL="$B/systemctl" DDI_PKI_CURL="$B/curl" DDI_FW_BIN="$B/fw" DDI_PKI_PSQL="$B/psql" DDI_PKI_LOCK="$T/lock" DDI_PKI_UID
 export DDI_PKI_PGDUMP="$B/pgdump" DDI_PKI_PGRESTORE="$B/pgrestore" DDI_PKI_UPDATE_WAIT=3 DDI_PKI_UPDATE_POLL=1 DDI_PKI_NO_UPDATE_CHECK=1
 export DDI_PKI_HUB_URL="https://hub.docker.com/v2/repositories/keyfactor/ejbca-ce/tags"
 D() { printf 'sha256:'; printf "$1%.0s" $(seq 64); }
@@ -191,7 +192,7 @@ check "tâche créée" python3 "$H" update-job "$J" init 9.3.7 9.6.3 "$(D a)" pu
 expect_eq "tâche : état « running », étape « pull »" "running pull" "$(jv "$J" "d['state'] + ' ' + d['step']")"
 expect_eq "tâche : trois étapes à faire" 3 "$(jv "$J" "len([s for s in d['steps'] if s['status'] == 'todo'])")"
 check "étape en cours" python3 "$H" update-job "$J" step pull running
-check "étape terminée" python3 "$H" update-job "$J" step pull done
+check "étape terminée" python3 "$H" update-job "$J" step pull "done"
 expect_eq "…statut mémorisé" done "$(jv "$J" "d['steps'][0]['status']")"
 check "contrôle inscrit" python3 "$H" update-job "$J" check health true "détail"
 check "contrôle en échec inscrit" python3 "$H" update-job "$J" check signing false "signature impossible pour : X"

@@ -14,6 +14,7 @@
 // d'audit AD-NPS sur de vrais exports : clients sous `Clients/Children/<client>/Properties` (IP_Address, Shared_Secret), stratégies reconnues à leurs
 // propriétés (msNPSequence, msNPConstraint, msNPAction), profils à leurs propriétés (msEAPConfiguration, msNPAllowDialin…), lien stratégie → profil par
 // msNPAction, « Proxy » dans le nom d'un ancêtre = stratégie de demande de connexion.
+import { byCodeUnit, trimChar, trimEndChar } from './text'
 import { XMLParser, XMLValidator } from 'fast-xml-parser'
 import { normClientAddress, SECRET_RE, SELFTEST_NAME, MAX_CLIENTS } from './radius'
 import type { Usage } from './radius'
@@ -77,7 +78,7 @@ function hexBytes(v: string): number[] | null {
   const h = v.replace(/\s+/g, '')
   if (!h || h.length % 2 !== 0 || !/^[0-9A-Fa-f]+$/.test(h)) return null
   const out: number[] = []
-  for (let i = 0; i < h.length; i += 2) out.push(parseInt(h.slice(i, i + 2), 16))
+  for (let i = 0; i < h.length; i += 2) out.push(Number.parseInt(h.slice(i, i + 2), 16))
   return out
 }
 const flag = (v: string | undefined): boolean | null => (v === undefined ? null : /^(1|true|-1)$/i.test(v.trim()) ? true : /^(0|false)$/i.test(v.trim()) ? false : null)
@@ -215,16 +216,17 @@ export function globMatch(glob: string, value: string): boolean {
 // ---- Noms et adresses de clients ----
 /** Nom d'affichage NPS → nom de client Ipnoria (minuscules, chiffres, tirets ; une lettre au début ; 41 caractères au plus ; jamais le nom réservé). */
 export function normClientName(raw: string): string {
-  let s = raw.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  let s = raw.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-')
+  s = trimChar(s, '-')
   if (!s) s = 'nas'
   if (!/^[a-z]/.test(s)) s = `nas-${s}`
-  s = s.slice(0, 41).replace(/-+$/, '')
+  s = trimEndChar(s.slice(0, 41), '-')
   if (s === SELFTEST_NAME) s = 'nas-ddi-selftest'
   return s
 }
 function uniqueName(base: string, taken: Set<string>): string {
   if (!taken.has(base)) return base
-  for (let i = 2; i < 10_000; i++) { const suf = `-${i}`, c = base.slice(0, 41 - suf.length).replace(/-+$/, '') + suf; if (!taken.has(c)) return c }
+  for (let i = 2; i < 10_000; i++) { const suf = `-${i}`, c = trimEndChar(base.slice(0, 41 - suf.length), '-') + suf; if (!taken.has(c)) return c }
   return base
 }
 const dottedMask = (m: string): number | null => {
@@ -350,7 +352,7 @@ export function planRules(exp: NpsExport, clients: ClientPlan[], ctx: PlanCtx): 
       if (GROUP_FNS[c.fn] !== undefined) { groupConds.push({ fn: c.fn, sids: extractSids(c.arg) }); continue }
       if (c.fn === 'MATCH') {
         const eq = c.arg.indexOf('='); const attr = eq < 0 ? '' : c.arg.slice(0, eq).trim().toLowerCase(), re = eq < 0 ? '' : c.arg.slice(eq + 1)
-        if (attr === 'nas-port-type') { const alts = globAlternatives(re); const nums = alts?.map((a) => (/^\d{1,3}$/.test(a) ? Number(a) : NaN)); if (nums && nums.every((n) => !Number.isNaN(n))) ports.push(nums); else dropped.add('NAS-Port-Type'); continue }
+        if (attr === 'nas-port-type') { const alts = globAlternatives(re); const nums = alts?.map((a) => (/^\d{1,3}$/.test(a) ? Number(a) : Number.NaN)); if (nums && nums.every((n) => !Number.isNaN(n))) ports.push(nums); else dropped.add('NAS-Port-Type'); continue }
         if (attr === 'client-friendly-name') { const alts = globAlternatives(re); if (alts) friendly.push(alts); else dropped.add('Client-Friendly-Name'); continue }
         if (attr === 'called-station-id' || attr === 'called-station-identifier') { const alts = globAlternatives(re); if (alts) calling.push(alts); else dropped.add('Called-Station-Id'); continue }
         dropped.add(c.arg.slice(0, eq < 0 ? 30 : eq).trim() || c.fn); continue
@@ -394,12 +396,12 @@ export function planRules(exp: NpsExport, clients: ClientPlan[], ctx: PlanCtx): 
       const kept = [...new Set(matched.map((n) => finalOf.get(n.toLowerCase()) ?? null).filter((x): x is string => x !== null))]
       if (!matched.length) stop({ code: 'clients_none' })
       else if (!kept.length) stop({ code: 'clients_not_imported' })
-      else { r.clients = kept.sort(); if (kept.length < matched.length) adapt({ code: 'clients_partial', params: { kept: kept.length, total: matched.length } }) }
+      else { r.clients = kept.sort(byCodeUnit); if (kept.length < matched.length) adapt({ code: 'clients_partial', params: { kept: kept.length, total: matched.length } }) }
     }
     if (ports.length) {
       if (ports.length > 1) adapt({ code: 'cond_repeated', params: { type: 'NAS-Port-Type' } })
       const us = [...new Set(ports[0]!.map((n) => PORT_TYPES[n]).filter((x): x is Usage => !!x))]
-      if (us.length) { adapt({ code: 'port_type', params: { usages: us.join(', ') } }); if (us.length < ports[0]!.length) adapt({ code: 'port_type_partial' }); if (r.clients.length) { adapt({ code: 'usage_dropped' }) } else r.usages = us.sort() as Usage[] }
+      if (us.length) { adapt({ code: 'port_type', params: { usages: us.join(', ') } }); if (us.length < ports[0]!.length) adapt({ code: 'port_type_partial' }); if (r.clients.length) { adapt({ code: 'usage_dropped' }) } else r.usages = us.sort(byCodeUnit) as Usage[] }
       else dropped.add('NAS-Port-Type')
     }
     if (calling.length) {

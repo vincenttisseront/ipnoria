@@ -6,6 +6,7 @@
 // La clé privée d'un certificat PKCS#12 n'existe que dans la mémoire de ce processus et, quelques millisecondes, dans un fichier de /dev/shm (0600, effacé
 // aussitôt) pour que openssl l'emballe : elle n'est ni écrite sur le disque, ni journalisée, ni envoyée à root ni à EJBCA.
 // Les contrôles de forme ci-dessous sont les MÊMES que ceux de root (pki-helper.py) : ils répondent vite, ils ne protègent pas.
+import { trimChar } from './text'
 import { generateKeyPair } from 'node:crypto'
 import type { KeyObject } from 'node:crypto'
 import { randomBytes } from 'node:crypto'
@@ -273,4 +274,4 @@ export const CSV_HEADER = ['autorite', 'profil', 'serie', 'sujet', 'noms_alterna
 export function certsCsv(rows: CertRow[]): string {
   return [CSV_HEADER.join(','), ...rows.map((r) => [r.ca, r.profile, r.serial, r.subject, r.san, r.notBefore, r.notAfter, r.state, r.revokedAt ?? '', r.reason ?? '', r.fingerprint].map(csvq).join(','))].join('\n') + '\n'
 }
-export const certFileName = (cn: string) => (cn.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'certificat')
+export const certFileName = (cn: string) => (trimChar(cn.replace(/[^A-Za-z0-9._-]+/g, '_'), '_').slice(0, 60) || 'certificat')
