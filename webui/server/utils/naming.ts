@@ -1,5 +1,6 @@
 // Génération de noms d'hôtes (0.10.5) : format à jetons, appliqué à une adresse. Rien d'une expression régulière saisie par l'utilisateur.
 //   {ip}   10-1-2-3        {o1}..{o4}  octet (« {o4:3} » = sur 3 chiffres)   {vlan}  numéro de VLAN   {site}  site du réseau
+import { trimChar } from './text'
 export const FORMAT_MAX = 100
 const TOKEN = /\{(ip|o[1-4]|vlan|site)(?::(\d))?\}/g
 export function formatError(f: string): string | null {
@@ -18,7 +19,7 @@ export function formatName(f: string, c: NameCtx): string | null {
     let v: string | null
     if (k === 'ip') v = c.ip.replace(/\./g, '-')
     else if (k === 'vlan') v = c.vlan === null ? null : String(c.vlan)
-    else if (k === 'site') v = c.site ? c.site.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') : null
+    else if (k === 'site') v = c.site ? trimChar(c.site.toLowerCase().replace(/[^a-z0-9]+/g, '-'), '-') : null
     else v = o[Number(k[1]) - 1] ?? null
     if (!v) { missing = true; return '' }
     return w && /^\d+$/.test(v) ? v.padStart(Number(w), '0') : v

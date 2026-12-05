@@ -1,6 +1,7 @@
 // Accès réseau — service RADIUS (0.13.0, itération 1) : clients (contrôleurs Wi-Fi, passerelles VPN, commutateurs) et état du service de CE nœud.
 // Les secrets partagés sont chiffrés au repos et ne sont montrés qu'une fois (création, régénération). Le service lui-même est piloté par root
 // (ddibuntu-radius) à partir d'une demande déposée par la console ; voir utils/radius.ts.
+import { byCodeUnit } from '../utils/text'
 import { audit, fail, intParam, qint, qstr, route } from '../utils/router'
 import { one, query, tx } from '../utils/db'
 import { cfg } from '../utils/config'
@@ -27,7 +28,7 @@ const pkiBrief = (p: Awaited<ReturnType<typeof loadPki>>) => { const r = readine
 async function renameClientInRules(cl: { query: (t: string, p?: unknown[]) => Promise<{ rows: any[] }> }, from: string, to: string) {
   const rows = (await cl.query(`select id, conds from radius_rules where conds->'clients' ? $1`, [from])).rows
   for (const r of rows) {
-    const clients = [...new Set((r.conds.clients as string[]).map((n) => (n === from ? to : n)))].sort()
+    const clients = [...new Set((r.conds.clients as string[]).map((n) => (n === from ? to : n)))].sort(byCodeUnit)
     await cl.query('update radius_rules set conds = jsonb_set(conds, \'{clients}\', $2::jsonb), updated_at=now() where id=$1', [r.id, JSON.stringify(clients)])
   }
 }

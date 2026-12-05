@@ -1,5 +1,9 @@
 # Journal des modifications
 
+## Non publié
+
+- **Qualité (export Scanoria du 04/12/2026)** : tris sans comparateur rendus explicites (`S2871` ; le tri des dates de migration est désormais chronologique), regex à retour arrière remplacées par des analyses linéaires (`S8786` : titres et listes de l'assistant, nettoyage des tirets, certificats PEM de l'outil PKI, groupes d'extensions GPO, bundle de CA du MFA RADIUS), tests de laboratoire avec assertion obligatoire (`S2699`), étiquette accessible sur les champs fichier. Sorties de `dn-find` sans code de retour constant (`S3516`). Les dossiers publics de la PKI, le dossier temporaire en mémoire, les points de distribution HTTP et le MD5 du protocole RADIUS sont annotés (`NOSONAR`, `nosec`) avec leur raison.
+
 ## 0.25.0 — « Une API pour les outils externes »
 
 - **API d'intégration** (`/api/integration/v1`) : un outil externe (orchestrateur de déploiement, par exemple Rackloom) enregistre un hôte — nom, adresse IP, PTR et alias CNAME — de façon **atomique et idempotente**. Cycle : réserver (adresse attribuée dans un réseau, ou donnée) → confirmer (A/AAAA + PTR + CNAME en un seul commit) → ajouter des alias ; libérer une réservation **non confirmée**. Aperçu sans écriture (`/preview`), lecture et liste des références, description OpenAPI (`/openapi.json`) tirée des mêmes schémas que la validation. Voir `docs/API-INTEGRATION.md`.

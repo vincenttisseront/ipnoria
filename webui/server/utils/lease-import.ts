@@ -16,7 +16,7 @@ export function planLeases(csv: string, scopes: ScopeRef[], now = new Date()): L
   const seen = new Set<string>()
   for (const r of rows) {
     plan.total++
-    const ip = parseIp(r.ipaddress ?? ''), mac = normMac((r.clientid ?? '').replace(/-/g, ':')), exp = r.expiryutc ? new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(r.expiryutc) ? r.expiryutc : r.expiryutc + 'Z') : null
+    const ip = parseIp(r.ipaddress ?? ''), mac = normMac((r.clientid ?? '').replace(/-/g, ':')), exp = r.expiryutc ? new Date(/(?:[zZ]|[+-]\d\d:?\d\d$)/.test(r.expiryutc) ? r.expiryutc : r.expiryutc + 'Z') : null
     if (!ip || ip.v !== 4 || !mac || !exp || Number.isNaN(exp.getTime()) || seen.has(r.ipaddress!)) { plan.skipped.invalid++; continue }
     seen.add(r.ipaddress!)
     if ((r.addressstate ?? 'Active').toLowerCase() !== 'active') { plan.skipped.not_active++; continue }

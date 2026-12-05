@@ -11,6 +11,7 @@
 //   3. état du compte : illisible, désactivé, verrouillé, expiré → refus (ce n'est PAS une règle : aucune règle ne peut l'outrepasser)
 //   4. règles dans l'ordre : la première qui correspond décide
 //   5. aucune ne correspond → refus
+import { byCodeUnit } from './text'
 import { z } from 'zod'
 import { USAGES } from './radius'
 import type { Usage } from './radius'
@@ -87,7 +88,7 @@ export const ruleBody = z.object({
   return {
     name: b.name, enabled: b.enabled, action: b.action, comment: b.comment || null, reply,
     conds: { kind: b.kind ?? null, groups: b.groups.map((g) => ({ dn: g.dn, name: g.name || (g.dn.split(',')[0] ?? g.dn).replace(/^cn=/i, '') })),
-      clients: [...new Set(b.clients)].sort(), usages: [...new Set(b.usages)].sort() as Usage[], ssids: [...new Set(b.ssids)] } satisfies RuleConds,
+      clients: [...new Set(b.clients)].sort(byCodeUnit), usages: [...new Set(b.usages)].sort(byCodeUnit) as Usage[], ssids: [...new Set(b.ssids)] } satisfies RuleConds,
   }
 })
 export type RuleInput = z.output<typeof ruleBody>
@@ -113,7 +114,7 @@ export function compileRules(rows: RuleRow[], clients: ClientInfo[]): CompiledRu
   const active = clients.filter((c) => c.enabled)
   return rows.filter((r) => r.enabled).sort((a, b) => a.rank - b.rank || a.id - b.id).map((r, i): CompiledRule => {
     const restricted = r.conds.clients.length > 0 || r.conds.usages.length > 0
-    const nas = restricted ? active.filter((c) => r.conds.clients.includes(c.name) || r.conds.usages.includes(c.usage)).map((c) => c.name).sort() : null
+    const nas = restricted ? active.filter((c) => r.conds.clients.includes(c.name) || r.conds.usages.includes(c.usage)).map((c) => c.name).sort(byCodeUnit) : null
     return { n: i + 1, id: r.id, name: r.name, action: r.action, kind: r.conds.kind, groups: r.conds.groups.map((g) => g.dn), nas, ssids: r.conds.ssids, reply: r.reply }
   })
 }

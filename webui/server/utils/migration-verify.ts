@@ -1,5 +1,6 @@
 // Vérification avant bascule (0.12.5) : compare ce que répond (DNS) ou décrit (DHCP) le serveur Windows avec ce que porte la console.
 // Lecture seule. Le DNS passe par « dig » (jamais par un shell) ; la comparaison est pure et testable.
+import { byCodeUnit } from './text'
 import { execFile } from 'node:child_process'
 import type { DhcpPlan } from './ad'
 import { validServer } from './axfr'
@@ -43,7 +44,7 @@ export function compareDhcp(plan: DhcpPlan, db: DbScope[]): Finding[] {
 
 // ---- DNS ----
 export const normAnswer = (lines: string[]): string[] =>
-  [...new Set(lines.map((l) => l.trim().toLowerCase().replace(/\s+/g, ' ').replace(/\.$/, '')).filter((l) => l && !l.startsWith(';')))].sort()
+  [...new Set(lines.map((l) => l.trim().toLowerCase().replace(/\s+/g, ' ').replace(/\.$/, '')).filter((l) => l && !l.startsWith(';')))].sort(byCodeUnit)
 
 /** TXT : les « chaînes » d'un même enregistrement sont concaténées par les clients (DKIM, SPF) ; Windows et BIND les découpent à des endroits différents (limite de 255 octets). On compare donc le texte joint. */
 export const joinTxt = (line: string): string => line.replace(/(?<!\\)"\s+"/g, '')

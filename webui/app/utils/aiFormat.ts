@@ -3,6 +3,13 @@
 export type AiInline = { t: 'text' | 'strong' | 'code'; v: string }
 export type AiBlock = { k: 'h' | 'p'; parts: AiInline[] } | { k: 'ul' | 'ol'; items: AiInline[][] }
 
+/** Retire un « : » final et les espaces qui le précèdent (équivalent de /\s*:$/ sans retour arrière). */
+const stripColon = (s: string): string => (s.endsWith(':') ? s.slice(0, -1).trimEnd() : s)
+/** Ligne entièrement entre deux marques (« **titre** », « __titre__ »), éventuellement suivie de « : » ; renvoie le texte intérieur. */
+const wholeMarked = (line: string, mark: string): string | null => {
+  const s = stripColon(line)
+  return s.length >= 2 * mark.length + 1 && s.startsWith(mark) && s.endsWith(mark) ? s.slice(mark.length, -mark.length) : null
+}
 export function aiInline(s: string): AiInline[] {
   const out: AiInline[] = []
   for (const m of s.split(/(\*\*[^*\n]+?\*\*|`[^`\n]+`)/)) {
@@ -25,11 +32,11 @@ export function aiBlocks(text: string): AiBlock[] {
   for (const raw of text.split('\n')) {
     const line = raw.trim()
     if (!line || /^(-{3,}|\*{3,}|_{3,})$/.test(line)) { flush(); continue }
-    const h = line.match(/^#{1,6}\s+(.+)$/) ?? line.match(/^\*\*(.+?)\*\*\s*:?$/) ?? line.match(/^__(.+?)__\s*:?$/)
-    if (h) { flush(); blocks.push({ k: 'h', parts: aiInline(h[1]!.replace(/\*\*/g, '').replace(/\s*:$/, '')) }); continue }
-    const ul = line.match(/^[-*•]\s+(.+)$/)
+    const h = line.match(/^#{1,6}\s+(\S.*)$/)?.[1] ?? wholeMarked(line, '**') ?? wholeMarked(line, '__')
+    if (h !== undefined && h !== null) { flush(); blocks.push({ k: 'h', parts: aiInline(stripColon(h.replace(/\*\*/g, ''))) }); continue }
+    const ul = line.match(/^[-*•]\s+(\S.*)$/)
     if (ul) { flush(); item('ul', ul[1]!); continue }
-    const ol = line.match(/^\d{1,2}[.)]\s+(.+)$/)
+    const ol = line.match(/^\d{1,2}[.)]\s+(\S.*)$/)
     if (ol) { flush(); item('ol', ol[1]!); continue }
     para.push(line)
   }

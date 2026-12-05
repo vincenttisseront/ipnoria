@@ -8,6 +8,19 @@ import { decryptSecret, encryptSecret } from './auth'
 import { requireSecret } from './config'
 import { getSetting, setSetting } from './db'
 
+const PEM_BEGIN = '-----BEGIN CERTIFICATE-----', PEM_END = '-----END CERTIFICATE-----'
+/** Vide, ou une suite de blocs CERTIFICATE séparés d'espaces : vérifié par balayage (une expression imbriquée aurait un retour arrière coûteux). */
+function isPemBundle(v: string): boolean {
+  let rest = v.trimStart()
+  while (rest) {
+    if (!rest.startsWith(PEM_BEGIN)) return false
+    const e = rest.indexOf(PEM_END, PEM_BEGIN.length)
+    if (e < 0) return false
+    rest = rest.slice(e + PEM_END.length).trimStart()
+  }
+  return true
+}
+
 export const MFA_KEY = 'radius_mfa'
 export const MFA_TYPES = ['oauth2_password'] as const
 export type MfaType = (typeof MFA_TYPES)[number]
@@ -51,7 +64,7 @@ export const mfaBody = z.object({
   extra: z.array(extraItem).max(5),
   timeoutSec: z.number().int().min(2).max(15),
   tlsVerify: z.boolean(),
-  caPem: z.string().max(65536).regex(/^(?:\s*-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----\s*)*$/),
+  caPem: z.string().max(65536).refine(isPemBundle),
 }).strict().superRefine((b, ctx) => {
   const names = [b.fields.identity, b.fields.password, b.fields.otp]
   if (new Set(names).size !== 3 || names.some((n) => RESERVED.includes(n))) ctx.addIssue({ code: 'custom', path: ['fields'], message: 'fields' })

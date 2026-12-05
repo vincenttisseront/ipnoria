@@ -1,5 +1,6 @@
 // Générateurs de configuration : BIND (options, zones, RPZ) et Kea DHCPv4, avec validation par les
 // binaires réels (named-checkzone, named-checkconf, kea-dhcp4 -t) avant tout déploiement.
+import { byCodeUnit } from './text'
 import { execFile } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -265,7 +266,7 @@ export async function validateFiles(files: OutFile[]): Promise<CheckResult[]> {
 function canonical(f: OutFile, content: string): string {
   if (f.kind !== 'rpz') return content
   const l = content.split('\n')
-  return [...l.slice(0, 4).map((x) => x.replace(/\(\s*\d+\s/, '( 0 ')), ...l.slice(4).sort()].join('\n')
+  return [...l.slice(0, 4).map((x) => x.replace(/\(\s*\d+\s/, '( 0 ')), ...l.slice(4).sort(byCodeUnit)].join('\n')
 }
 const sumOf = (f: OutFile, zdir: string) => createHash('sha256').update(canonical(f, sub(f.content, zdir))).digest('hex')
 /** Empreinte (sha256) de chaque fichier tel qu'il serait déployé : sert à savoir si la configuration a réellement changé. */

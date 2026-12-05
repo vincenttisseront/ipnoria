@@ -105,7 +105,7 @@ describe('annuaire RADIUS — réglages (sans annuaire)', () => {
 })
 
 describe.skipIf(false)('annuaire RADIUS — contre un vrai Samba AD (LDAPS)', () => {
-  const run = (name: string, fn: () => Promise<void>) => it(name, async (ctx) => { if (!lab) return ctx.skip(); await fn() }, 60000)
+  const run = (name: string, fn: () => Promise<void>) => it(name, async (ctx) => { if (!lab) return ctx.skip(); expect.hasAssertions(); await fn() }, 60000)
   run('liaison : succès avec la CA ; un seul serveur sur deux répond → résultat par serveur', async () => {
     expect((await admin.put('/api/radius/directory', settings())).status).toBe(200)
     const r = await admin.post('/api/radius/directory/test'); expect(r.status, r.text).toBe(200)

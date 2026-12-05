@@ -20,3 +20,18 @@ export function stripTrailingComment(line: string): string {
   for (let i = 1; i < line.length; i++) if (line[i] === '#' && /\s/.test(line[i - 1]!)) return line.slice(0, i).trimEnd()
   return line
 }
+
+/** Retire un caractère répété en tête et en queue, en un seul passage (remplace /^c+|c+$/g, dont le retour arrière est quadratique). */
+export function trimChar(s: string, ch: string): string {
+  let a = 0, b = s.length
+  while (a < b && s[a] === ch) a++
+  while (b > a && s[b - 1] === ch) b--
+  return s.slice(a, b)
+}
+
+/** Retire un caractère répété en queue (remplace /c+$/ sans retour arrière). */
+export function trimEndChar(s: string, ch: string): string {
+  let b = s.length
+  while (b > 0 && s[b - 1] === ch) b--
+  return s.slice(0, b)
+}

@@ -63,10 +63,10 @@ NET_RE = re.compile(r"[0-9A-Fa-f:.]{2,45}(/[0-9]{1,3})?")
 # valeur d'un élément de nom distinctif : aucun séparateur (virgule, plus, égal, barre oblique inverse, guillemets, <, >, ;, #, /), aucun
 # caractère de contrôle, jamais d'espace en tête ou en queue
 DN_VALUE_RE = re.compile(r"[^\x00-\x1f\x7f,+=\\\"<>;#/\s]([^\x00-\x1f\x7f,+=\\\"<>;#/]{0,62}[^\x00-\x1f\x7f,+=\\\"<>;#/\s])?")
-CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----")
-CRL_RE = re.compile(r"-----BEGIN X509 CRL-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END X509 CRL-----")
+CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----")
+CRL_RE = re.compile(r"-----BEGIN X509 CRL-----([A-Za-z0-9+/=\s]+)-----END X509 CRL-----")
 CA_DAYS = {"ca_root": (365, 7305), "ca_issuing": (365, 3650)}
-CSR_RE = re.compile(r"-----BEGIN (?:NEW )?CERTIFICATE REQUEST-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END (?:NEW )?CERTIFICATE REQUEST-----")
+CSR_RE = re.compile(r"-----BEGIN (?:NEW )?CERTIFICATE REQUEST-----([A-Za-z0-9+/=\s]+)-----END (?:NEW )?CERTIFICATE REQUEST-----")
 # Émission de certificats (0.14.3). Les profils sont ceux que fournit le DDI (tools/pki-profiles/Gen.java) : le nom côté EJBCA, les types de SAN permis
 # et les types dont au moins un est obligatoire. Mêmes règles que la console (utils/pki-certs.ts) : ici elles sont la protection, là un guide.
 PROFILES = {"server": "DDI-RADIUS-Server", "machine": "DDI-Client-Machine", "user": "DDI-Client-User", "network": "DDI-Network-Device"}
@@ -471,7 +471,7 @@ def cmd_check_issued(argv):
 def leaf_der(raw):
     """Le certificat rendu par la CLI d'EJBCA : des lignes « Subject: » / « Issuer: » précèdent le bloc PEM. Un seul bloc PEM est exigé, rien d'autre après lui."""
     text = raw.decode("ascii", "replace")
-    blocks = re.findall(r"-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----", text)
+    blocks = re.findall(r"-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----", text)
     if len(blocks) != 1:
         raise ValueError("un seul certificat est attendu dans le fichier rendu par EJBCA (%d trouvé(s))" % len(blocks))
     rest = re.sub(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", "", text, flags=re.S)
@@ -544,7 +544,7 @@ def cmd_check_leaf(argv):
 
 
 # ---------- PKCS#12 d'une autorité existante ----------
-KEY_RE = re.compile(r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----\s*[A-Za-z0-9+/=\s]+?\s*-----END \1-----")
+KEY_RE = re.compile(r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----[A-Za-z0-9+/=\s]+-----END \1-----")
 
 
 def write_secret(path, data):
@@ -557,7 +557,7 @@ def secret_tmpdir():
     """Dossier temporaire 0700 en mémoire (tmpfs) quand c'est possible : la clé n'y reste que le temps du contrôle."""
     for base in ("/dev/shm", None):
         try:
-            return tempfile.TemporaryDirectory(dir=base)
+            return tempfile.TemporaryDirectory(dir=base)   # nosec B108  # NOSONAR : mkdtemp crée le dossier en 0700
         except OSError:
             continue
     raise OSError("aucun dossier temporaire")
@@ -756,8 +756,7 @@ def cmd_dn_find(argv):
         name, _, dn = line.rstrip("\n").partition("\t")
         if name and dn and dn_key(dn) == want:
             print(name)
-            return 0
-    return 0
+            break   # pas de code de sortie : l'absence de résultat est une sortie vide, jamais une erreur (appelé sous « pipefail »)
 
 
 def cmd_hex2dec(argv):
@@ -845,7 +844,7 @@ def enc_dn(dn):
 
 
 def public_urls(host, port, dn):
-    base = "http://%s:%d/ejbca/publicweb/webdist/certdist?cmd=" % (host, port)
+    base = "http://%s:%d/ejbca/publicweb/webdist/certdist?cmd=" % (host, port)   # NOSONAR : points de distribution (CRL, certificats) en HTTP par conception, locaux
     return {"crl": base + "crl&issuer=" + enc_dn(dn), "cert": base + "cacert&issuer=" + enc_dn(dn)}
 
 
@@ -967,7 +966,7 @@ def cmd_publish_cas(argv):
     by_subject = {ca["info"]["subject"].lower(): ca["dn"] for ca in cas if ca["info"] and ca["dn"]}
     out_dir = os.path.join(run_dir, "pki-ca")
     os.makedirs(out_dir, mode=0o755, exist_ok=True)
-    os.chmod(out_dir, 0o755)   # la console (sans privilège) lit ces dossiers : le umask de root ne doit pas les fermer
+    os.chmod(out_dir, 0o755)   # nosec B103  # NOSONAR : dossier public voulu ; la console (sans privilège) lit ces dossiers : le umask de root ne doit pas les fermer
     listing, keep = [], set()
     for ca in cas:
         name, st, info = ca["name"], ca["status"], ca["info"]
@@ -999,7 +998,7 @@ def cmd_publish_cas(argv):
         if NAME_RE.fullmatch(name) and not name.startswith("."):
             d = os.path.join(out_dir, name)
             os.makedirs(d, mode=0o755, exist_ok=True)
-            os.chmod(d, 0o755)
+            os.chmod(d, 0o755)   # nosec B103  # NOSONAR : dossier public voulu (fichiers publics seulement)
             keep.add(name)
             wanted = {}
             if info:
@@ -1853,7 +1852,8 @@ def main():
     if cmd == "p12-check":
         return cmd_p12_check(args)
     if cmd == "dn-find":
-        return cmd_dn_find(args)
+        cmd_dn_find(args)
+        return 0
     if cmd == "check-crl":
         return cmd_check_crl(args)
     if cmd == "publish-cas":

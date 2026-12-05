@@ -87,7 +87,7 @@ function adSha(container: string, name: string): string | null {
   return m ? sha(Buffer.from(m[1]!, 'base64')) : null
 }
 const adDelete = (container: string, name: string) => { const r = ldap('ldapdelete', [`CN=${name},${container}`]); expect(r.status, r.stderr).toBe(0) }
-const live = (name: string, fn: () => Promise<void>) => it(name, async () => { if (!lab) return; await fn() }, 120000)
+const live = (name: string, fn: () => Promise<void>) => it(name, async () => { if (!lab) return; expect.hasAssertions(); await fn() }, 120000)
 
 const own = (over: Record<string, unknown> = {}) => ({ enabled: false, source: 'own', urls: ['ldaps://dc1.lab.test'], tlsRejectUnauthorized: true, caPem: CA, bindDn: SVC, bindPassword: SVC_PW, repair: 'auto', ...over })
 

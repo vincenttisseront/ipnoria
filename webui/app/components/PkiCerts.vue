@@ -264,7 +264,7 @@ defineExpose({ load })
           <p v-if="!sanOk" class="text-xs text-warning" data-test="pki-cert-san-need">{{ t('pki.cert.san_need', { what: needText }) }}</p>
           <template v-if="iss.mode === 'csr'">
             <UFormField :label="t('pki.cert.csr_pem')" :help="t('pki.cert.csr_help')"><UTextarea v-model="iss.pem" :rows="6" class="w-full font-mono text-xs" placeholder="-----BEGIN CERTIFICATE REQUEST-----" data-test="pki-cert-csr" /></UFormField>
-            <UFormField :label="t('pki.ca.or_file')"><input type="file" accept=".csr,.pem,.req,.der" class="text-sm" data-test="pki-cert-csr-file" @change="pickCsr"></UFormField>
+            <UFormField :label="t('pki.ca.or_file')"><input type="file" :aria-label="t('pki.ca.or_file')" accept=".csr,.pem,.req,.der" class="text-sm" data-test="pki-cert-csr-file" @change="pickCsr"></UFormField>
           </template>
           <template v-else>
             <UFormField :label="t('pki.ca.alg')"><USelect v-model="iss.alg" :items="algItems" class="w-full sm:w-1/2" data-test="pki-cert-alg" /></UFormField>

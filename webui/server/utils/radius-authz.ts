@@ -1,5 +1,6 @@
 // Règles d'accès RADIUS — dépôt pour root (0.13.3). La console ne produit AUCUNE configuration FreeRADIUS : elle dépose des données (règles compilées,
 // réglages de l'annuaire, autorité de confiance LDAPS) que root revalide champ par champ avant de générer lui-même le module LDAP et la décision.
+import { byCodeUnit } from './text'
 import { createHash, createHmac } from 'node:crypto'
 import { requireSecret } from './config'
 import type { DirSettings } from './radius-dir'
@@ -62,7 +63,7 @@ export function authzDigest(rules: CompiledRule[], dir: DirSettings, password: s
   const pw = password ? createHmac('sha256', requireSecret()).update(password).digest('hex') : ''
   const parts: unknown[] = [dir.urls, dir.baseDn, dir.bindDn, dir.tlsRejectUnauthorized, dir.caPem ?? '', pw]
   const aj = auth ? authJson(auth) : undefined
-  if (mfa && mfa.clients.length) parts.push(['mfa', [...mfa.clients].sort(), mfaDigestPart(mfa.settings)])   // seulement avec un client MFA : l'empreinte des déploiements antérieurs ne change pas
+  if (mfa && mfa.clients.length) parts.push(['mfa', [...mfa.clients].sort(byCodeUnit), mfaDigestPart(mfa.settings)])   // seulement avec un client MFA : l'empreinte des déploiements antérieurs ne change pas
   if (aj) parts.push(aj)   // seulement quand une méthode par mot de passe est réglée : l'empreinte d'un déploiement de la 0.15 reste la même après la mise à jour
   return createHash('sha256').update(rulesJson(rules)).update(JSON.stringify(parts)).digest('hex')
 }

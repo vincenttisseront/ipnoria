@@ -387,7 +387,7 @@ watch(() => props.eap, () => { void load() })
       <template #body>
         <form class="flex flex-col gap-3" @submit.prevent="addCa">
           <UFormField :label="t('radius.pki.pem_label')"><UTextarea v-model="caM.pem" :rows="8" class="w-full font-mono text-xs" placeholder="-----BEGIN CERTIFICATE-----" data-test="pki-ca-pem" /></UFormField>
-          <UFormField :label="t('radius.pki.or_file')" :help="t('radius.pki.file_help')"><input type="file" accept=".pem,.crt,.cer,.der,.p7b" class="text-sm" data-test="pki-ca-file" @change="pick('ca', $event)"></UFormField>
+          <UFormField :label="t('radius.pki.or_file')" :help="t('radius.pki.file_help')"><input type="file" :aria-label="t('radius.pki.or_file')" accept=".pem,.crt,.cer,.der,.p7b" class="text-sm" data-test="pki-ca-file" @change="pick('ca', $event)"></UFormField>
           <UFormField :label="t('radius.pki.ca_name')" :help="t('radius.pki.ca_name_help')"><UInput v-model="caM.name" class="w-full" maxlength="80" data-test="pki-ca-name" /></UFormField>
           <UAlert v-if="caM.err" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="caM.err" role="alert" data-test="pki-ca-error" />
           <div class="flex justify-end gap-2"><UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="caM.open = false" /><UButton type="submit" :loading="caM.busy" :disabled="!caM.pem.trim() && !files.ca" :label="t('radius.pki.ca_add')" data-test="pki-ca-submit" /></div>
@@ -405,7 +405,7 @@ watch(() => props.eap, () => { void load() })
             <UButton color="neutral" variant="outline" :loading="crlM.busy === 'save'" :disabled="!!crlM.busy" :label="t('common.save')" data-test="pki-crl-save" @click="saveCrlUrl" />
             <UButton icon="i-lucide-download" :loading="crlM.busy === 'fetch'" :disabled="!crlM.url.trim() || (!!crlM.busy && crlM.busy !== 'fetch')" :label="t('radius.pki.crl_fetch')" data-test="pki-crl-fetch" @click="fetchCrl" />
           </div>
-          <UFormField :label="t('radius.pki.crl_file')" :help="t('radius.pki.crl_file_help')"><input type="file" accept=".crl,.pem,.der" class="text-sm" data-test="pki-crl-file" @change="pick('crl', $event)"></UFormField>
+          <UFormField :label="t('radius.pki.crl_file')" :help="t('radius.pki.crl_file_help')"><input type="file" :aria-label="t('radius.pki.crl_file')" accept=".crl,.pem,.der" class="text-sm" data-test="pki-crl-file" @change="pick('crl', $event)"></UFormField>
           <div><UButton color="neutral" variant="outline" icon="i-lucide-upload" :loading="crlM.busy === 'upload'" :disabled="!files.crl || (!!crlM.busy && crlM.busy !== 'upload')" :label="t('radius.pki.crl_send')" data-test="pki-crl-upload" @click="uploadCrl" /></div>
           <UAlert v-if="crlM.err" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="crlM.err" role="alert" data-test="pki-crl-error" />
           <UAlert v-if="crlM.ok" color="success" variant="subtle" icon="i-lucide-circle-check" :title="crlM.ok" role="status" data-test="pki-crl-ok" />
@@ -434,7 +434,7 @@ watch(() => props.eap, () => { void load() })
       <template #body>
         <form class="flex flex-col gap-3" @submit.prevent="sendSigned">
           <UFormField :label="t('radius.pki.pem_label')"><UTextarea v-model="signM.pem" :rows="8" class="w-full font-mono text-xs" placeholder="-----BEGIN CERTIFICATE-----" data-test="pki-sign-pem" /></UFormField>
-          <UFormField :label="t('radius.pki.or_file')" :help="t('radius.pki.file_help')"><input type="file" accept=".pem,.crt,.cer,.der,.p7b" class="text-sm" data-test="pki-sign-file" @change="pick('sign', $event)"></UFormField>
+          <UFormField :label="t('radius.pki.or_file')" :help="t('radius.pki.file_help')"><input type="file" :aria-label="t('radius.pki.or_file')" accept=".pem,.crt,.cer,.der,.p7b" class="text-sm" data-test="pki-sign-file" @change="pick('sign', $event)"></UFormField>
           <UAlert v-if="signM.err" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="signM.err" role="alert" data-test="pki-sign-error" />
           <div class="flex justify-end gap-2"><UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="signM.open = false" /><UButton type="submit" :loading="signM.busy" :disabled="!signM.pem.trim() && !files.sign" :label="t('radius.pki.sign_send')" data-test="pki-sign-submit" /></div>
         </form>
@@ -448,13 +448,13 @@ watch(() => props.eap, () => { void load() })
           <URadioGroup v-model="impM.mode" :items="MODES" orientation="horizontal" data-test="pki-imp-mode" />
           <template v-if="impM.mode === 'pem'">
             <UFormField :label="t('radius.pki.imp_cert')"><UTextarea v-model="impM.pem" :rows="5" class="w-full font-mono text-xs" placeholder="-----BEGIN CERTIFICATE-----" data-test="pki-imp-pem" /></UFormField>
-            <UFormField :label="t('radius.pki.or_file')"><input type="file" accept=".pem,.crt,.cer,.der,.p7b" class="text-sm" data-test="pki-imp-certfile" @change="pick('impCert', $event)"></UFormField>
+            <UFormField :label="t('radius.pki.or_file')"><input type="file" :aria-label="t('radius.pki.or_file')" accept=".pem,.crt,.cer,.der,.p7b" class="text-sm" data-test="pki-imp-certfile" @change="pick('impCert', $event)"></UFormField>
             <UFormField :label="t('radius.pki.imp_key')" :help="t('radius.pki.imp_key_help')"><UTextarea v-model="impM.key" :rows="5" class="w-full font-mono text-xs" placeholder="-----BEGIN PRIVATE KEY-----" autocomplete="off" data-test="pki-imp-key" /></UFormField>
-            <UFormField :label="t('radius.pki.or_file')"><input type="file" accept=".key,.pem" class="text-sm" data-test="pki-imp-keyfile" @change="pick('impKey', $event)"></UFormField>
+            <UFormField :label="t('radius.pki.or_file')"><input type="file" :aria-label="t('radius.pki.or_file')" accept=".key,.pem" class="text-sm" data-test="pki-imp-keyfile" @change="pick('impKey', $event)"></UFormField>
             <UFormField :label="t('radius.pki.imp_keypw')" :help="t('radius.pki.imp_keypw_help')"><UInput v-model="impM.keyPassword" type="password" class="w-full" autocomplete="new-password" data-test="pki-imp-keypw" /></UFormField>
           </template>
           <template v-else>
-            <UFormField :label="t('radius.pki.imp_p12file')"><input type="file" accept=".p12,.pfx" class="text-sm" data-test="pki-imp-p12" @change="pick('p12', $event)"></UFormField>
+            <UFormField :label="t('radius.pki.imp_p12file')"><input type="file" :aria-label="t('radius.pki.imp_p12file')" accept=".p12,.pfx" class="text-sm" data-test="pki-imp-p12" @change="pick('p12', $event)"></UFormField>
             <UFormField :label="t('radius.pki.imp_p12pw')"><UInput v-model="impM.p12Password" type="password" class="w-full" autocomplete="new-password" data-test="pki-imp-p12pw" /></UFormField>
           </template>
           <UAlert color="neutral" variant="subtle" icon="i-lucide-lock" :description="t('radius.pki.imp_note')" />
