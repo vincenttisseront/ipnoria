@@ -86,7 +86,7 @@ const dirNote = computed(() => (plan.value?.directory === 'ok' ? '' : t(`radius.
     <UCard>
       <template #header><div class="flex items-center gap-2"><UIcon name="i-lucide-file-up" class="size-5 text-primary" /><h2 class="font-semibold">{{ t('radius.nps.s2_title') }}</h2></div></template>
       <form class="flex flex-col gap-3" @submit.prevent="analyse">
-        <UFormField :label="t('radius.nps.file')" :help="t('radius.nps.file_help')"><input type="file" :aria-label="t('radius.nps.file')" accept=".xml,text/xml" class="block w-full text-sm" :aria-label="t('radius.nps.file')" data-test="nps-file" @change="pick"></UFormField>
+        <UFormField :label="t('radius.nps.file')" :help="t('radius.nps.file_help')"><input type="file" accept=".xml,text/xml" class="block w-full text-sm" :aria-label="t('radius.nps.file')" data-test="nps-file" @change="pick"></UFormField>
         <UAlert v-if="readErr" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="readErr" role="alert" />
         <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="error" role="alert" data-test="nps-error" />
         <div class="flex items-center gap-3">

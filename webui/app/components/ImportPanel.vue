@@ -35,7 +35,7 @@ const flat = (o: any) => Object.entries(o ?? {}).filter(([, v]) => typeof v !== 
       <div class="flex flex-col gap-3">
         <slot />
         <p v-if="hint" class="text-sm text-muted">{{ hint }}</p>
-        <UFormField :label="t('import.file')"><input type="file" :aria-label="t('import.file')" :accept="accept" class="block w-full text-sm" :aria-label="t('import.file')" @change="pick"></UFormField>
+        <UFormField :label="t('import.file')"><input type="file" :accept="accept" class="block w-full text-sm" :aria-label="t('import.file')" @change="pick"></UFormField>
         <UFormField :label="t('import.or_paste')"><UTextarea v-model="text" :rows="6" class="w-full font-mono" @update:model-value="preview = null; result = null" /></UFormField>
         <UAlert v-if="error" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="error" />
         <div class="flex gap-2 justify-end">

@@ -39,8 +39,8 @@ const verdict = computed(() => (res.value ? ({ ready: t('mia.v_ready'), review: 
 <template>
   <div class="flex flex-col gap-3 rounded-md bg-elevated/50 p-3">
     <div class="grid gap-3 md:grid-cols-2">
-      <UFormField :label="t('mia.f_dhcp')" :help="t('mia.f_dhcp_h')"><input type="file" :aria-label="t('mia.f_dhcp')" accept=".xml,text/xml" class="block w-full text-sm" :aria-label="t('mia.f_dhcp')" data-test="mia-dhcp" @change="(e) => pick(e, 'dhcp')"></UFormField>
-      <UFormField :label="t('mia.f_zones')" :help="t('mia.f_zones_h')"><input type="file" :aria-label="t('mia.f_zones')" accept=".csv,text/csv,text/plain" class="block w-full text-sm" :aria-label="t('mia.f_zones')" data-test="mia-zones" @change="(e) => pick(e, 'zones')"></UFormField>
+      <UFormField :label="t('mia.f_dhcp')" :help="t('mia.f_dhcp_h')"><input type="file" accept=".xml,text/xml" class="block w-full text-sm" :aria-label="t('mia.f_dhcp')" data-test="mia-dhcp" @change="(e) => pick(e, 'dhcp')"></UFormField>
+      <UFormField :label="t('mia.f_zones')" :help="t('mia.f_zones_h')"><input type="file" accept=".csv,text/csv,text/plain" class="block w-full text-sm" :aria-label="t('mia.f_zones')" data-test="mia-zones" @change="(e) => pick(e, 'zones')"></UFormField>
     </div>
     <div><UButton icon="i-lucide-clipboard-check" :label="t('mia.run')" :loading="busy" :disabled="!dhcp && !zones" data-test="mia-run" @click="run" /></div>
     <UAlert v-if="err" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="err" role="alert" />
