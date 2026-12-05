@@ -8,7 +8,6 @@ const ATTR = { userName: 1, userPassword: 2, nasIpAddress: 4, messageAuthenticat
 export type ProbeReply = 'accept' | 'reject' | 'challenge'
 export interface ProbeResult { ok: boolean; reply?: ProbeReply; ms: number; error?: 'timeout' | 'bad_reply' | 'socket' }
 
-// RFC 2865 / 3579 imposent MD5 (authentificateur, masque du mot de passe, Message-Authenticator) : ce n'est pas un choix de robustesse.
 const md5 = (...b: Buffer[]) => createHash('md5').update(Buffer.concat(b)).digest()   // NOSONAR : MD5 imposé par le protocole RADIUS
 const attr = (type: number, value: Buffer) => Buffer.concat([Buffer.from([type, value.length + 2]), value])
 
