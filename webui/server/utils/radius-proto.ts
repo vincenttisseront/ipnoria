@@ -8,7 +8,7 @@ const ATTR = { userName: 1, userPassword: 2, nasIpAddress: 4, messageAuthenticat
 export type ProbeReply = 'accept' | 'reject' | 'challenge'
 export interface ProbeResult { ok: boolean; reply?: ProbeReply; ms: number; error?: 'timeout' | 'bad_reply' | 'socket' }
 
-const md5 = (...b: Buffer[]) => createHash('md5').update(Buffer.concat(b)).digest()   // NOSONAR : MD5 imposé par le protocole RADIUS
+const md5 = (...b: Buffer[]) => createHash('md5').update(Buffer.concat(b)).digest()
 const attr = (type: number, value: Buffer) => Buffer.concat([Buffer.from([type, value.length + 2]), value])
 
 /** Access-Request PAP : User-Name, User-Password (RFC 2865 §5.2), NAS-IP-Address, Message-Authenticator (HMAC-MD5 de tout le paquet). */
