@@ -34,11 +34,12 @@ export const isDue = (s: AutoUpdate, last: { at: number } | null, now: Date): bo
   s.enabled && now.getHours() >= s.hour && !(last && sameDay(new Date(last.at * 1000), now))
 
 export interface Deps { fetch: typeof fetchList; now: () => number }
+const REAL_DEPS: Deps = { fetch: fetchList, now: () => Date.now() }
 let running = false
 export const autoUpdateRunning = () => running
 
 /** Télécharge chaque liste active qui a une source ; ne réécrit que celles dont le contenu a changé (empreinte SHA-256). Une liste en échec garde ses entrées. */
-export async function runAutoUpdate(deps: Deps = { fetch: fetchList, now: () => Date.now() }): Promise<LastAuto> {
+export async function runAutoUpdate(deps: Deps = REAL_DEPS): Promise<LastAuto> {
   if (running) throw Object.assign(new Error('already_running'), { code: 'already_running' })
   running = true
   const res: LastAuto = { at: Math.floor(deps.now() / 1000), updated: 0, unchanged: 0, failed: 0, entries: 0, covered: 0, errors: [] }

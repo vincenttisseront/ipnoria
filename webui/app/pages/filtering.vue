@@ -17,14 +17,14 @@ const { dateTime } = useFmt()
 const { data: au, refresh: refreshAu } = await useFetch<any>('/api/filter/auto-update')
 const auf = reactive<any>({ enabled: false, hour: 3 }), auBusy = ref(false)
 watch(au, (s) => { if (s) Object.assign(auf, { enabled: s.enabled, hour: s.hour }) }, { immediate: true })
-async function saveAu() {
-  try { await api.call('PUT', '/filter/auto-update', { enabled: !!auf.enabled, hour: Number(auf.hour) }); toast.add({ title: t('common.saved'), color: 'success', icon: 'i-lucide-check' }); await refreshAu() }
+async function actAu(call: () => Promise<any>, ok: (r: any) => { title: string; color: 'success' | 'warning' }) {
+  try { const r = await call(); const o = ok(r); toast.add({ ...o, icon: 'i-lucide-check' }) }
   catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error', icon: 'i-lucide-triangle-alert' }) }
 }
+const saveAu = async () => { await actAu(() => api.call('PUT', '/filter/auto-update', { enabled: !!auf.enabled, hour: Number(auf.hour) }), () => ({ title: t('common.saved'), color: 'success' })); await refreshAu() }
 async function runAu() {
   auBusy.value = true
-  try { const r: any = await api.call('POST', '/filter/auto-update/run', {}); toast.add({ title: t('filter.auto_done', { u: r.updated, f: r.failed }), color: r.failed ? 'warning' : 'success', icon: 'i-lucide-check' }) }
-  catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error', icon: 'i-lucide-triangle-alert' }) }
+  await actAu(() => api.call('POST', '/filter/auto-update/run', {}), (r) => ({ title: t('filter.auto_done', { u: r.updated, f: r.failed }), color: r.failed ? 'warning' : 'success' }))
   auBusy.value = false; await Promise.all([refreshAu(), refreshNuxtData()])
 }
 const importOpen = ref(false), importId = ref(0), importText = ref(''), importErr = ref('')
