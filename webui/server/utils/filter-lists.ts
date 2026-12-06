@@ -19,7 +19,14 @@ export async function replaceEntries(id: number, text: string, fmt: ListFormat, 
   })
   return { entries: domains.length, skipped: parsed.skipped, covered, duplicates }
 }
-export const fetchErrorCode = (e: any): string => (typeof e?.code === 'string' && /^[a-z_]+$/.test(e.code) ? e.code : 'fetch_failed')
+const fetchErrorCode = (e: any): string => (typeof e?.code === 'string' && /^[a-z_]+$/.test(e.code) ? e.code : 'fetch_failed')
+export const downloadOpts = () => ({ allowPrivate: cfg().allowPrivateFetch, maxBytes: 100 * 1024 * 1024, timeoutMs: 60_000 })
+/** Mémorise l'échec d'un téléchargement sur la liste (ses entrées restent) et renvoie le code d'erreur. */
+export async function failList(id: number, e: unknown): Promise<string> {
+  const code = fetchErrorCode(e)
+  await query('update block_lists set last_error = $2 where id = $1', [id, code])
+  return code
+}
 
 export interface AutoUpdate { enabled: boolean; hour: number }
 export const AUTO_DEFAULTS: AutoUpdate = { enabled: false, hour: 3 }
@@ -47,14 +54,12 @@ export async function runAutoUpdate(deps: Deps = REAL_DEPS): Promise<LastAuto> {
     const lists = await query<any>('select id, name, format, source_url, sha256 from block_lists where enabled and source_url is not null order by id')
     for (const l of lists) {
       try {
-        const f = await deps.fetch(l.source_url, { allowPrivate: cfg().allowPrivateFetch, maxBytes: 100 * 1024 * 1024, timeoutMs: 60_000 })
+        const f = await deps.fetch(l.source_url, downloadOpts())
         if (l.sha256 && f.sha256 === l.sha256) { res.unchanged++; await query('update block_lists set last_error = null where id = $1 and last_error is not null', [l.id]); continue }
         const r = await replaceEntries(l.id, f.text, l.format, f.sha256)
         res.updated++; res.entries += r.entries; res.covered += r.covered + r.duplicates
       } catch (e: any) {
-        const code = fetchErrorCode(e)
-        res.failed++; res.errors.push({ list: String(l.name).slice(0, 100), code })
-        await query('update block_lists set last_error = $2 where id = $1', [l.id, code])
+        res.failed++; res.errors.push({ list: String(l.name).slice(0, 100), code: await failList(l.id, e) })
       }
     }
     await setSetting('filter_auto_update_last', res)

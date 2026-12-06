@@ -1,9 +1,8 @@
 import { z } from 'zod'
 import { audit, fail, intParam, qint, qstr, route } from '../utils/router'
 import { one, query, tx } from '../utils/db'
-import { cfg } from '../utils/config'
 import { CATEGORIES, fetchList } from '../utils/blocklist'
-import { AUTO_DEFAULTS, autoUpdateRunning, fetchErrorCode, getAutoUpdate, getLastAuto, replaceEntries, runAutoUpdate, saveAutoUpdate } from '../utils/filter-lists'
+import { AUTO_DEFAULTS, autoUpdateRunning, downloadOpts, failList, getAutoUpdate, getLastAuto, replaceEntries, runAutoUpdate, saveAutoUpdate } from '../utils/filter-lists'
 import { normDomain, normIp } from '../utils/net'
 import { pruneCovered, stripWildcard } from '../utils/filterdedupe'
 import { loadDns } from '../utils/apply'
@@ -59,15 +58,13 @@ route('POST', '/filter/lists/:id/update', 'operator', async (c) => {
   if (!l) fail(404, 'not_found')
   if (!l.source_url) fail(400, 'no_source_url')
   try {
-    const f = await fetchList(l.source_url, { allowPrivate: cfg().allowPrivateFetch, maxBytes: 100 * 1024 * 1024, timeoutMs: 60_000 })
+    const f = await fetchList(l.source_url, downloadOpts())
     const r = await replaceEntries(id, f.text, l.format, f.sha256)
     await touchFilter()
     await audit(c, 'filter_list_update_remote', 'block_list', id, r)
     return r
   } catch (e: any) {
-    const code = fetchErrorCode(e)
-    await query('update block_lists set last_error = $2 where id = $1', [id, code])
-    fail(502, code)
+    fail(502, await failList(id, e))
   }
 })
 
