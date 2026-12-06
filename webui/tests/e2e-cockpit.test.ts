@@ -143,8 +143,8 @@ describe('actions en un clic : liste blanche et noire', () => {
   })
   it('ajout en masse : doublons et lignes invalides comptés, remplacement signalé', async () => {
     const d = ['a.example.com', 'b.example.com', 'b.example.com', 'pas valide !', 'c.example.com']
-    expect((await operator.post('/api/filter/rules/bulk', { domains: d, action: 'block' })).json).toEqual({ added: 3, replaced: 0, existing: 0, invalid: 1 })
-    expect((await operator.post('/api/filter/rules/bulk', { domains: d, action: 'block' })).json).toEqual({ added: 0, replaced: 0, existing: 3, invalid: 1 })
+    expect((await operator.post('/api/filter/rules/bulk', { domains: d, action: 'block' })).json).toEqual({ added: 3, replaced: 0, existing: 0, covered: 0, invalid: 1 })
+    expect((await operator.post('/api/filter/rules/bulk', { domains: d, action: 'block' })).json).toEqual({ added: 0, replaced: 0, existing: 3, covered: 0, invalid: 1 })
     expect((await operator.post('/api/filter/rules/bulk', { domains: ['a.example.com'], action: 'allow' })).json).toMatchObject({ added: 0, replaced: 1 })
     code(await viewer.post('/api/filter/rules/bulk', { domains: ['x.example.com'], action: 'block' }), 403, 'forbidden'); code(await operator.post('/api/filter/rules/bulk', { domains: [], action: 'block' }), 400, 'validation')
   })

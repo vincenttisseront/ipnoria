@@ -1,6 +1,9 @@
 # Journal des modifications
 
-## Non publié
+## 0.26.0 — « Des listes toujours à jour »
+
+- **Listes de blocage : mise à jour automatique quotidienne.** Filtrage DNS → Listes → « Mise à jour automatique quotidienne » : une fois par jour, à l'heure choisie (3 h par défaut, heure du serveur), les listes actives qui ont une adresse source sont téléchargées ; seules celles dont l'empreinte SHA-256 a changé sont réécrites, une liste en échec garde ses entrées (erreur affichée), et le changement est « à déployer » (déployé seul si le déploiement automatique du cockpit est activé). **Désactivée par défaut** : un téléchargement sortant ne part pas sans l'accord de l'administrateur. Un passage manqué (machine éteinte) est rattrapé ; bouton « Mettre à jour maintenant » ; passage tracé dans l'audit (`planificateur`). Seul le nœud primaire télécharge.
+- **Un seul référencement par domaine, jokers compris.** Une entrée `exemple.fr` ou `*.exemple.fr` bloque le domaine et tous ses sous-domaines : un sous-domaine d'un domaine déjà présent n'est plus conservé. L'import d'une liste retire les doublons et les sous-domaines couverts (comptés dans la réponse), la zone RPZ n'émet qu'une référence par domaine (sauf si une exception « autoriser » plus spécifique se trouve entre les deux), et l'ajout d'une règle déjà couverte par un ancêtre est signalé (`covered`) au lieu d'être créé. Les règles acceptent `*.exemple.fr`.
 
 - **Qualité (export Scanoria du 04/12/2026)** : tris sans comparateur rendus explicites (`S2871` ; le tri des dates de migration est désormais chronologique), regex à retour arrière remplacées par des analyses linéaires (`S8786` : titres et listes de l'assistant, nettoyage des tirets, certificats PEM de l'outil PKI, groupes d'extensions GPO, bundle de CA du MFA RADIUS), tests de laboratoire avec assertion obligatoire (`S2699`), étiquette accessible sur les champs fichier. Sorties de `dn-find` sans code de retour constant (`S3516`). Les dossiers publics de la PKI, le dossier temporaire en mémoire, les points de distribution HTTP et le MD5 du protocole RADIUS sont annotés (`NOSONAR`, `nosec`) avec leur raison.
 

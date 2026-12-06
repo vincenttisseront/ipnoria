@@ -3,13 +3,26 @@ import type { PoolClient } from 'pg'
 import { getSetting, query, setSetting } from './db'
 import { applyConfig, loadDns } from './apply'
 import type { ApplyOutcome } from './apply'
+import { ancestors, isRedundant, stripWildcard } from './filterdedupe'
 
 export interface CockpitSettings { retentionDays: number; anonymize: 'none' | 'mask'; autoDeploy: boolean }
 export const COCKPIT_DEFAULTS: CockpitSettings = { retentionDays: 7, anonymize: 'none', autoDeploy: false }
 export const loadCockpit = async (): Promise<CockpitSettings> => ({ ...COCKPIT_DEFAULTS, ...(await getSetting<Partial<CockpitSettings>>('cockpit', {})) })
 
-/** Une règle bascule dans l'autre sens : « autoriser » remplace « bloquer » pour le même domaine, et inversement. */
-export async function applyRule(cl: Pick<PoolClient, 'query'>, domain: string, action: 'block' | 'allow', comment: string | null): Promise<'created' | 'exists' | 'replaced'> {
+/**
+ * Une règle bascule dans l'autre sens : « autoriser » remplace « bloquer » pour le même domaine, et inversement.
+ * Une règle déjà couverte par un ancêtre (même action, sans exception plus spécifique entre les deux) n'est pas ajoutée : « covered ».
+ * Le joker « *.d » est une écriture de « d » (le domaine et ses sous-domaines).
+ */
+export async function applyRule(cl: Pick<PoolClient, 'query'>, domain: string, action: 'block' | 'allow', comment: string | null): Promise<'created' | 'exists' | 'replaced' | 'covered'> {
+  domain = stripWildcard(domain)
+  const anc = ancestors(domain)
+  const rules = (await cl.query('select domain, action from filter_rules where domain = any($1)', [anc])).rows as Array<{ domain: string; action: string }>
+  const lists = (await cl.query('select distinct e.domain from block_entries e join block_lists l on l.id = e.list_id where l.enabled and e.domain = any($1)', [[domain, ...anc]])).rows as Array<{ domain: string }>
+  if (action === 'block' && lists.some((l) => l.domain === domain)) return 'covered'   // déjà dans une liste active
+  const blockSet = new Set([...rules.filter((r) => r.action === 'block').map((r) => r.domain), ...lists.map((l) => l.domain)])
+  const allowSet = new Set(rules.filter((r) => r.action === 'allow').map((r) => r.domain))
+  if (isRedundant(domain, action === 'block' ? blockSet : allowSet, action === 'block' ? allowSet : blockSet)) return 'covered'
   const opposite = (await cl.query('delete from filter_rules where domain = $1 and action <> $2 returning id', [domain, action])).rowCount ?? 0
   const ins = await cl.query('insert into filter_rules (domain, action, comment) values ($1,$2,$3) on conflict (domain, action) do nothing returning id', [domain, action, comment])
   return ins.rowCount ? (opposite ? 'replaced' : 'created') : 'exists'
