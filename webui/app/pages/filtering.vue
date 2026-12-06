@@ -13,6 +13,20 @@ const listFields = computed(() => [
   { key: 'format', label: t('filter.format'), type: 'select', default: 'domains', options: ['domains', 'hosts', 'adblock'].map((v) => ({ label: t(`filter.fmt.${v}`), value: v })) }, { key: 'enabled', label: t('common.enabled'), type: 'switch', default: true },
 ] as any[])
 const lists = ref<any>(null)
+const { dateTime } = useFmt()
+const { data: au, refresh: refreshAu } = await useFetch<any>('/api/filter/auto-update')
+const auf = reactive<any>({ enabled: false, hour: 3 }), auBusy = ref(false)
+watch(au, (s) => { if (s) Object.assign(auf, { enabled: s.enabled, hour: s.hour }) }, { immediate: true })
+async function saveAu() {
+  try { await api.call('PUT', '/filter/auto-update', { enabled: !!auf.enabled, hour: Number(auf.hour) }); toast.add({ title: t('common.saved'), color: 'success', icon: 'i-lucide-check' }); await refreshAu() }
+  catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error', icon: 'i-lucide-triangle-alert' }) }
+}
+async function runAu() {
+  auBusy.value = true
+  try { const r: any = await api.call('POST', '/filter/auto-update/run', {}); toast.add({ title: t('filter.auto_done', { u: r.updated, f: r.failed }), color: r.failed ? 'warning' : 'success', icon: 'i-lucide-check' }) }
+  catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error', icon: 'i-lucide-triangle-alert' }) }
+  auBusy.value = false; await Promise.all([refreshAu(), refreshNuxtData()])
+}
 const importOpen = ref(false), importId = ref(0), importText = ref(''), importErr = ref('')
 async function remoteUpdate(row: any) {
   try { const r: any = await api.call('POST', `/filter/lists/${row.id}/update`); toast.add({ title: t('filter.updated_n', { n: r.entries }), color: 'success', icon: 'i-lucide-check' }) }
@@ -78,12 +92,28 @@ async function purge() {
     <UTabs v-model="tab" :items="tabs" :content="false" :aria-label="t('nav.filtering')" />
     <div v-if="tab === 'rules' && canWrite" class="flex justify-end"><UButton icon="i-lucide-list-plus" color="neutral" variant="outline" :label="t('cockpit.bulk')" @click="bulkOpen = true; bulkRes = null" /></div>
     <div v-if="tab === 'cockpit'" class="flex flex-col gap-4"><CockpitDashboard ref="dash" @changed="qlog?.load()" /><QueryLog ref="qlog" @changed="dash?.refresh()" /></div>
-    <ResourceTable v-else-if="tab === 'lists'" ref="lists" endpoint="/filter/lists" :columns="listCols" :fields="listFields" :can-write="canWrite" create-url="/filter/lists" :update-url="(r: any) => `/filter/lists/${r.id}`" :delete-url="(r: any) => `/filter/lists/${r.id}`" :delete-name="(r: any) => r.name" :create-label="t('filter.add_list')">
+    <div v-else-if="tab === 'lists'" class="flex flex-col gap-4">
+    <UCard class="max-w-3xl" data-test="auto-update">
+      <template #header><span class="font-medium">{{ t('filter.auto') }}</span></template>
+      <div class="flex flex-col gap-3">
+        <p class="text-sm text-muted">{{ t('filter.auto_hint') }}</p>
+        <div class="flex flex-wrap items-end gap-4">
+          <UFormField :label="t('filter.auto')"><USwitch v-model="auf.enabled" :disabled="!isAdmin" :aria-label="t('filter.auto')" /></UFormField>
+          <UFormField :label="t('filter.auto_hour')"><UInput v-model.number="auf.hour" type="number" min="0" max="23" class="w-24" :disabled="!isAdmin" /></UFormField>
+          <UButton v-if="isAdmin" :label="t('common.save')" @click="saveAu" />
+          <UButton v-if="isAdmin" color="neutral" variant="outline" icon="i-lucide-refresh-cw" :label="t('filter.auto_run')" :loading="auBusy || au?.running" @click="runAu" />
+        </div>
+        <p class="text-xs text-muted" aria-live="polite">{{ au?.last ? t('filter.auto_last', { when: dateTime(new Date(au.last.at * 1000).toISOString()), u: au.last.updated, n: au.last.unchanged, f: au.last.failed, c: au.last.covered }) : t('filter.auto_never') }}</p>
+        <ul v-if="au?.last?.errors?.length" class="text-xs flex flex-col gap-0.5"><li v-for="(e, i) in au.last.errors" :key="i">{{ e.list }} : {{ t(`err.${e.code}`) }}</li></ul>
+      </div>
+    </UCard>
+    <ResourceTable ref="lists" endpoint="/filter/lists" :columns="listCols" :fields="listFields" :can-write="canWrite" create-url="/filter/lists" :update-url="(r: any) => `/filter/lists/${r.id}`" :delete-url="(r: any) => `/filter/lists/${r.id}`" :delete-name="(r: any) => r.name" :create-label="t('filter.add_list')">
       <template #actions="{ row }">
         <UButton v-if="canWrite && row.source_url" icon="i-lucide-cloud-download" size="xs" color="neutral" variant="ghost" :aria-label="t('filter.update')" @click="remoteUpdate(row)" />
         <UButton v-if="canWrite" icon="i-lucide-upload" size="xs" color="neutral" variant="ghost" :aria-label="t('filter.import')" @click="openImport(row)" />
       </template>
     </ResourceTable>
+    </div>
     <div v-else-if="tab === 'rules'" class="flex flex-col gap-4">
       <ResourceTable endpoint="/filter/rules" :columns="ruleCols" :fields="ruleFields" :can-write="canWrite" create-url="/filter/rules" :delete-url="(r: any) => `/filter/rules/${r.id}`" :delete-name="(r: any) => r.domain" :create-label="t('filter.add_rule')" />
       <FilterEntries />
@@ -130,7 +160,7 @@ async function purge() {
     <UModal v-model:open="bulkOpen" :title="t('cockpit.bulk')" :description="t('cockpit.bulk_desc')">
       <template #body><div class="flex flex-col gap-3">
         <UAlert v-if="bulkErr" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="bulkErr" />
-        <UAlert v-if="bulkRes" color="success" variant="subtle" icon="i-lucide-check" :title="t('cockpit.bulk_done', { a: bulkRes.added, r: bulkRes.replaced, e: bulkRes.existing, i: bulkRes.invalid })" />
+        <UAlert v-if="bulkRes" color="success" variant="subtle" icon="i-lucide-check" :title="t('cockpit.bulk_done', { a: bulkRes.added, r: bulkRes.replaced, e: bulkRes.existing, c: bulkRes.covered ?? 0, i: bulkRes.invalid })" />
         <USelect v-model="bulkAction" :items="[{ label: t('filter.act.allow'), value: 'allow' }, { label: t('filter.act.block'), value: 'block' }]" :aria-label="t('filter.action')" />
         <UTextarea v-model="bulkText" :rows="8" class="w-full font-mono" placeholder="ads.example.com&#10;tracker.example.org" :aria-label="t('cockpit.bulk')" />
         <div class="flex justify-end gap-2"><UButton color="neutral" variant="outline" :label="t('common.close')" @click="bulkOpen = false" /><UButton :label="t('common.add')" :disabled="!bulkText.trim()" @click="doBulk" /></div></div></template>

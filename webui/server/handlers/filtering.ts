@@ -2,8 +2,10 @@ import { z } from 'zod'
 import { audit, fail, intParam, qint, qstr, route } from '../utils/router'
 import { one, query, tx } from '../utils/db'
 import { cfg } from '../utils/config'
-import { CATEGORIES, fetchList, parseBlocklist } from '../utils/blocklist'
+import { CATEGORIES, fetchList } from '../utils/blocklist'
+import { AUTO_DEFAULTS, autoUpdateRunning, fetchErrorCode, getAutoUpdate, getLastAuto, replaceEntries, runAutoUpdate, saveAutoUpdate } from '../utils/filter-lists'
 import { normDomain, normIp } from '../utils/net'
+import { pruneCovered, stripWildcard } from '../utils/filterdedupe'
 import { loadDns } from '../utils/apply'
 import { setSetting } from '../utils/db'
 import { applyRule, touchFilter } from '../utils/filterstate'
@@ -11,7 +13,8 @@ import { ingestLogText } from '../utils/ingest'
 
 const category = z.enum(CATEGORIES)
 const format = z.enum(['hosts', 'domains', 'adblock'])
-const domainS = z.string().trim().refine((v) => !!normDomain(v), 'domain')
+const ruleDomain = (v: string) => normDomain(stripWildcard(v.trim()))
+const domainS = z.string().trim().refine((v) => !!ruleDomain(v), 'domain')   // « *.exemple.fr » est accepté : même effet que « exemple.fr »
 
 route('GET', '/filter/lists', 'viewer', async () => ({ items: await query('select id, name, category, source_url, format, enabled, entries, sha256, updated_at, last_error from block_lists order by category, name') }))
 route('POST', '/filter/lists', 'operator', async (c) => {
@@ -39,17 +42,6 @@ route('DELETE', '/filter/lists/:id', 'operator', async (c) => {
   return { ok: true }
 })
 
-async function replaceEntries(id: number, text: string, fmt: 'hosts' | 'domains' | 'adblock', sha: string | null) {
-  const { domains, skipped } = parseBlocklist(text, fmt)
-  await tx(async (cl) => {
-    await cl.query('delete from block_entries where list_id = $1', [id])
-    for (let i = 0; i < domains.length; i += 50000) {
-      await cl.query('insert into block_entries (list_id, domain) select $1, unnest($2::text[]) on conflict do nothing', [id, domains.slice(i, i + 50000)])
-    }
-    await cl.query('update block_lists set entries = $2, sha256 = $3, updated_at = now(), last_error = null where id = $1', [id, domains.length, sha])
-  })
-  return { entries: domains.length, skipped }
-}
 route('POST', '/filter/lists/:id/import', 'operator', async (c) => {
   const id = intParam(c, 'id')
   const b = await c.body(z.object({ content: z.string().min(1).max(30_000_000) }))
@@ -70,13 +62,28 @@ route('POST', '/filter/lists/:id/update', 'operator', async (c) => {
     const f = await fetchList(l.source_url, { allowPrivate: cfg().allowPrivateFetch, maxBytes: 100 * 1024 * 1024, timeoutMs: 60_000 })
     const r = await replaceEntries(id, f.text, l.format, f.sha256)
     await touchFilter()
-  await audit(c, 'filter_list_update_remote', 'block_list', id, r)
+    await audit(c, 'filter_list_update_remote', 'block_list', id, r)
     return r
   } catch (e: any) {
-    const code = typeof e?.code === 'string' && /^[a-z_]+$/.test(e.code) ? e.code : 'fetch_failed'
+    const code = fetchErrorCode(e)
     await query('update block_lists set last_error = $2 where id = $1', [id, code])
     fail(502, code)
   }
+})
+
+// ---- Mise à jour automatique quotidienne (désactivée par défaut : un téléchargement sortant se décide) ----
+route('GET', '/filter/auto-update', 'viewer', async () => ({ ...(await getAutoUpdate()), running: autoUpdateRunning(), last: await getLastAuto() }))
+route('PUT', '/filter/auto-update', 'admin', async (c) => {
+  const b = await c.body(z.object({ enabled: z.boolean(), hour: z.number().int().min(0).max(23) }))
+  await saveAutoUpdate({ enabled: b.enabled, hour: b.hour })
+  await audit(c, 'filter_auto_update_settings', 'settings', 'filter_auto_update', b)
+  return { ...AUTO_DEFAULTS, ...b }
+})
+route('POST', '/filter/auto-update/run', 'admin', async (c) => {
+  if (autoUpdateRunning()) fail(409, 'already_running')
+  const r = await runAutoUpdate()
+  await audit(c, 'filter_auto_update_run', 'block_list', undefined, { updated: r.updated, failed: r.failed })
+  return r
 })
 
 // Domaines issus des listes de blocage (lecture seule), avec filtre par liste, recherche et pagination : une liste peut en contenir des centaines de milliers
@@ -93,10 +100,16 @@ route('GET', '/filter/entries', 'viewer', async (c) => {
 route('GET', '/filter/rules', 'viewer', async () => ({ items: await query('select id, domain, action, comment, created_at from filter_rules order by domain') }))
 route('POST', '/filter/rules', 'operator', async (c) => {
   const b = await c.body(z.object({ domain: domainS, action: z.enum(['block', 'allow']), comment: z.string().max(200).nullable().optional() }))
-  const r = await one<any>('insert into filter_rules (domain, action, comment) values ($1,$2,$3) returning id', [normDomain(b.domain), b.action, b.comment ?? null])
+  const d = ruleDomain(b.domain)!
+  const out = await tx(async (cl) => {
+    const r = await applyRule(cl, d, b.action, b.comment ?? null)
+    return { r, id: r === 'covered' || r === 'exists' ? null : ((await cl.query('select id from filter_rules where domain = $1 and action = $2', [d, b.action])).rows[0]?.id ?? null) }
+  })
+  if (out.r === 'covered') return { id: null, result: 'covered' }   // un ancêtre déjà présent couvre ce domaine : rien à ajouter
+  if (out.r === 'exists') fail(409, 'duplicate')
   await touchFilter()
-  await audit(c, 'filter_rule_create', 'filter_rule', r.id, { domain: normDomain(b.domain), action: b.action })
-  return { id: r.id }
+  await audit(c, 'filter_rule_create', 'filter_rule', out.id, { domain: d, action: b.action })
+  return { id: out.id, result: out.r }
 })
 route('DELETE', '/filter/rules/:id', 'operator', async (c) => {
   const id = intParam(c, 'id')
@@ -156,9 +169,12 @@ route('POST', '/filter/ingest-log', 'operator', async (c) => {
 // Ajout en masse (liste blanche ou noire) : un domaine par ligne ; une règle opposée existante est remplacée
 route('POST', '/filter/rules/bulk', 'operator', async (c) => {
   const b = await c.body(z.object({ domains: z.array(z.string().max(300)).min(1).max(5000), action: z.enum(['block', 'allow']), comment: z.string().max(200).nullable().optional() }))
-  const valid = [...new Set(b.domains.map((d) => normDomain(d.trim())).filter((d): d is string => !!d))]
-  const out = { added: 0, replaced: 0, existing: 0, invalid: b.domains.length - b.domains.filter((d) => !!normDomain(d.trim())).length }
-  await tx(async (cl) => { for (const d of valid) { const r = await applyRule(cl, d, b.action, b.comment ?? null); if (r === 'created') out.added++; else if (r === 'replaced') out.replaced++; else out.existing++ } })
+  const norm = b.domains.map((d) => ruleDomain(d))
+  const valid = pruneCovered(norm.filter((d): d is string => !!d)).kept   // doublons et sous-domaines de la saisie retirés d'abord
+  const out = { added: 0, replaced: 0, existing: 0, covered: new Set(norm.filter((d): d is string => !!d).map(stripWildcard)).size - valid.length, invalid: norm.filter((d) => !d).length }
+  // du plus général au plus précis : un sous-domaine déjà couvert par une règle posée plus tôt dans le lot est écarté par applyRule
+  valid.sort((x, y) => x.split('.').length - y.split('.').length)
+  await tx(async (cl) => { for (const d of valid) { const r = await applyRule(cl, d, b.action, b.comment ?? null); if (r === 'created') out.added++; else if (r === 'replaced') out.replaced++; else if (r === 'covered') out.covered++; else out.existing++ } })
   await touchFilter()
   await audit(c, 'filter_rule_bulk', 'filter_rule', undefined, { action: b.action, ...out })
   return out

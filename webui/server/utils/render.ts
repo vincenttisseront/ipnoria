@@ -1,5 +1,6 @@
 // Générateurs de configuration : BIND (options, zones, RPZ) et Kea DHCPv4, avec validation par les
 // binaires réels (named-checkzone, named-checkconf, kea-dhcp4 -t) avant tout déploiement.
+import { dedupeBlocked } from './filterdedupe'
 import { byCodeUnit } from './text'
 import { execFile } from 'node:child_process'
 import { promises as fs } from 'node:fs'
@@ -133,7 +134,7 @@ export function renderRpz(opts: { zone: string; serial: number; action: 'nxdomai
     return [`${d} IN CNAME ${rhs}`, `*.${d} IN CNAME ${rhs}`]
   }
   for (const d of allow) lines.push(`${d} IN CNAME rpz-passthru.`, `*.${d} IN CNAME rpz-passthru.`)
-  for (const d of blocked) if (!allow.has(d)) lines.push(...target(d))
+  for (const d of dedupeBlocked(blocked, allow)) lines.push(...target(d))   // une seule référence par domaine ; un sous-domaine d'un domaine déjà bloqué n'a pas de ligne
   return lines.join('\n') + '\n'
 }
 
