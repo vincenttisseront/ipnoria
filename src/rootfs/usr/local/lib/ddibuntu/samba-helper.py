@@ -372,7 +372,9 @@ def demote(conf, pw, server):
 
 
 def fsmo_transfer(conf, pw, address):
-    rc, out, err = samba_tool(["fsmo", "transfer", "--role=all", "-s", conf, "-H", "ldap://" + address, "--username=Administrator", "--password=" + pw])
+    # NOSONAR : samba-tool s'authentifie en SASL GSS-SPNEGO avec signature et chiffrement du canal (aucune liaison simple en clair, que le contrôleur
+    # refuse d'ailleurs), vers l'adresse du contrôleur LOCAL : le trafic ne quitte pas la machine
+    rc, out, err = samba_tool(["fsmo", "transfer", "--role=all", "-s", conf, "-H", "ldap://" + address, "--username=Administrator", "--password=" + pw])  # NOSONAR : voir ci-dessus
     sys.stdout.write("\n".join([l for l in (out + err).replace(pw, "***").splitlines() if l.strip()][-8:]) + "\n")
     return rc
 
