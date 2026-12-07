@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import { beforeAll, describe, expect, it } from 'vitest'
 
 const TMP = mkdtempSync(join(tmpdir(), 'ddi-samba-unit-'))
+process.env.DDI_SAMBA_HELPER_ROOTS = TMP   // samba-helper.py ne lit que dans ses dossiers autorisés
 process.env.DDI_SAMBA_STATUS = join(TMP, 'status.json'); process.env.DDI_SAMBA_RESULT = join(TMP, 'result.json'); process.env.DDI_GENERATED_DIR = TMP
 const ROOT = resolve(__dirname, '../..')
 const HELPER = join(ROOT, 'src/rootfs/usr/local/lib/ddibuntu/samba-helper.py')

@@ -39,10 +39,28 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+# Dossiers où ce script lit (dépôts de la console, domaine, configuration de BIND) : un chemin hors de ces dossiers est refusé, même si
+# c'est root qui le passe. Les tests désignent leurs propres dossiers par DDI_SAMBA_HELPER_ROOTS (liste séparée par « : »).
+DEFAULT_ROOTS = "/var/lib/ddibuntu:/run/ddibuntu:/etc/bind"
+
+
+def confined(path):
+    """Chemin absolu résolu (dossier parent sans lien symbolique) situé dans un dossier autorisé, sinon refus."""
+    roots = [os.path.realpath(r) for r in os.environ.get("DDI_SAMBA_HELPER_ROOTS", DEFAULT_ROOTS).split(":") if r.startswith("/")]
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        die("chemin refusé : absolu attendu")
+    full = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    for r in roots:
+        if os.path.commonpath([r, full]) == r and full != r:
+            return full
+    die("chemin refusé : hors des dossiers d'Ipnoria (%s)" % os.path.basename(path))
+
+
 def read_small(path, limit=MAX_FILE):
-    """Lit un fichier déposé sans suivre de lien symbolique, taille plafonnée."""
+    """Lit un fichier déposé sans suivre de lien symbolique, taille plafonnée, dans un dossier autorisé seulement."""
+    safe = confined(path)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(safe, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))   # NOSONAR : chemin confiné par confined() aux dossiers d'Ipnoria, sans lien symbolique final
     except OSError as e:
         die("fichier illisible ou lien symbolique : %s (%s)" % (os.path.basename(path), e.strerror))
     try:

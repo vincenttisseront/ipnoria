@@ -14,11 +14,11 @@ set -u
 SMB_CMD="$RFS/usr/local/sbin/ddibuntu-samba"
 HELPER="$RFS/usr/local/lib/ddibuntu/samba-helper.py"
 skip() { echo "SKIP: $*"; printf 'RESULT %s pass=0 fail=0 (ignorée)\n' "$T_NAME"; exit 0; }
-[ "$(id -u)" -eq 0 ] || skip "root requis"
+[[ "$(id -u)" -eq 0 ]] || skip "root requis"
 for b in /usr/sbin/samba samba-tool ldapsearch ip; do command -v "$b" >/dev/null || skip "$b absent"; done
-[ -d /usr/share/samba/setup ] || skip "paquet samba-ad-provision absent"
-PY=""; for p in /usr/bin/python3.12 /usr/bin/python3; do [ -x "$p" ] && "$p" -c 'import ldb, samba' 2>/dev/null && { PY="$p"; break; }; done
-[ -n "$PY" ] || skip "aucun Python avec les modules de Samba"
+[[ -d /usr/share/samba/setup ]] || skip "paquet samba-ad-provision absent"
+PY=""; for p in /usr/bin/python3.12 /usr/bin/python3; do [[ -x "$p" ]] && "$p" -c 'import ldb, samba' 2>/dev/null && { PY="$p"; break; }; done
+[[ -n "$PY" ]] || skip "aucun Python avec les modules de Samba"
 
 # interface « dummy » si le noyau la permet ; sinon le réseau 10.77.5.0/24 est posé sur lo (le banc ne touche jamais une vraie interface)
 IF=ddisb0; MAIN=10.77.5.1; ADDR=10.77.5.50; OWN_IF=1
@@ -30,37 +30,37 @@ T="$T_TMP"; mkdir -p "$T/gen" "$T/run" "$T/state" "$T/srun" "$T/log" "$T/bin"
 export DDI_LIBDIR="$RFS/usr/local/lib/ddibuntu" DDI_GENERATED_DIR="$T/gen" DDI_RUN_DIR="$T/run" DDI_STATE_DIR="$T/state" DDI_SAMBA_RUNDIR="$T/srun" \
   DDI_SAMBA_LOGDIR="$T/log" DDI_SAMBA_SYSTEMCTL="$T/bin/systemctl" DDI_FW_BIN="$T/bin/fw" DDI_SAMBA_BIND_OPTS="$T/named.conf.options" DDI_SAMBA_IFACE="$IF" \
   DDI_CLUSTER_CONF="$T/cluster.conf" DDI_CLUSTER_CMD="$T/bin/cluster" DDI_SAMBA_LOCK="$T/lock" DDI_ARPING=/nonexistent DDI_SAMBA_PYTHON="$PY" \
-  DDI_CONF_FILE="$T/ddibuntu.conf" DDI_SAMBA_READY_WAIT=90 SMB_CMD
+  DDI_CONF_FILE="$T/ddibuntu.conf" DDI_SAMBA_READY_WAIT=90 DDI_SAMBA_HELPER_ROOTS="$T" SMB_CMD
 SDIR="$T/state/samba"; CONF="$SDIR/etc/smb.conf"
 
 # doublure de systemctl : ExecStartPre (net-up), samba en démon, ExecStopPost (net-down). Le démon ne doit pas hériter du verrou de
 # ddibuntu-samba (descripteur 9) : sous systemd il ne l'hérite pas, et ici toutes les demandes suivantes attendraient le verrou.
 cat > "$T/bin/systemctl" <<'EOF'
 #!/bin/bash
-S="$DDI_STATE_DIR/fake-systemd"; mkdir -p "$S"; act="$1"; [ "${2:-}" = --quiet ] && shift; [ "${2:-}" = --now ] && { now=1; shift; } || now=0
+S="$DDI_STATE_DIR/fake-systemd"; mkdir -p "$S"; act="$1"; [[ "${2:-}" = --quiet ]] && shift; [[ "${2:-}" = --now ]] && { now=1; shift; } || now=0
 pid() { cat "$DDI_SAMBA_RUNDIR/samba.pid" 2>/dev/null; }
-alive() { local p; p="$(pid)"; [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
-stop() { local p; p="$(pid)"; if [ -n "$p" ]; then kill "$p" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$p" 2>/dev/null || break; sleep 0.3; done; fi; rm -f "$DDI_SAMBA_RUNDIR/samba.pid"; "$SMB_CMD" net-down; }
+alive() { local p; p="$(pid)"; [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; }
+stop() { local p; p="$(pid)"; if [[ -n "$p" ]]; then kill "$p" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$p" 2>/dev/null || break; sleep 0.3; done; fi; rm -f "$DDI_SAMBA_RUNDIR/samba.pid"; "$SMB_CMD" net-down; }
 echo "$*" >> "$S/calls"
 case "$act" in
   enable) touch "$S/enabled" ;;
-  disable) rm -f "$S/enabled"; [ "$now" = 1 ] && stop ;;
+  disable) rm -f "$S/enabled"; [[ "$now" = 1 ]] && stop ;;
   restart) stop; "$SMB_CMD" net-up || exit 1; ( setsid nohup /usr/sbin/samba -s "$DDI_STATE_DIR/samba/etc/smb.conf" -D </dev/null >/dev/null 2>&1 9>&- & ); for _ in $(seq 1 40); do alive && exit 0; sleep 0.25; done; exit 1 ;;
   is-active) alive ;;
-  is-enabled) [ -f "$S/enabled" ] ;;
+  is-enabled) [[ -f "$S/enabled" ]] ;;
 esac
 EOF
 printf '#!/bin/bash\necho "fw $*" >> "%s/fw.log"\n' "$T" > "$T/bin/fw"
 printf '#!/bin/bash\ncat "%s/role" 2>/dev/null\n' "$T" > "$T/bin/cluster"
 chmod +x "$T/bin/"*
-cleanup() { "$T/bin/systemctl" disable --now ddibuntu-samba.service >/dev/null 2>&1; if [ "$OWN_IF" = 1 ]; then ip link del "$IF" >/dev/null 2>&1; else ip addr del "$MAIN/24" dev lo >/dev/null 2>&1; ip addr del "$ADDR/32" dev lo >/dev/null 2>&1; fi; rm -rf "$T_TMP"; }
+cleanup() { "$T/bin/systemctl" disable --now ddibuntu-samba.service >/dev/null 2>&1; if [[ "$OWN_IF" = 1 ]]; then ip link del "$IF" >/dev/null 2>&1; else ip addr del "$MAIN/24" dev lo >/dev/null 2>&1; ip addr del "$ADDR/32" dev lo >/dev/null 2>&1; fi; rm -rf "$T_TMP"; }
 trap cleanup EXIT
 
 PW='Lab-Ctrl-Passw0rd-7!'
 deposit() {   # $1 = JSON de provision.json (ou vide), $2 = mot de passe (ou vide)
   rm -rf "$T/gen/samba-in"; mkdir -p "$T/gen/samba-in"
-  [ -n "$1" ] && printf '%s' "$1" > "$T/gen/samba-in/provision.json"
-  [ -n "${2:-}" ] && printf '%s' "$2" > "$T/gen/samba-in/admin.pw"
+  [[ -n "$1" ]] && printf '%s' "$1" > "$T/gen/samba-in/provision.json"
+  [[ -n "${2:-}" ]] && printf '%s' "$2" > "$T/gen/samba-in/admin.pw"
   return 0
 }
 GOOD='{"realm":"corp.example.test","netbios":"CORP","dc":"dc1","address":"10.77.5.50","nets":["10.77.5.0/24","10.20.0.0/16"],"level":"2016"}'
@@ -97,6 +97,9 @@ check_fail "« listen-on-v6 » seul : écoutée" lx 'options { listen-on-v6 { an
 check_fail "exclusion en commentaire seulement : écoutée" lx "options { // listen-on { !$ADDR; any; };
   listen-on { any; }; };"
 check_fail "fichier absent : écoutée" "$PY" -I "$HELPER" listen-excluded "$T/absent.conf" "$ADDR"
+check_fail "lecture hors des dossiers autorisés refusée" "$PY" -I "$HELPER" check-provision /etc/hostname
+check_fail "chemin relatif refusé" "$PY" -I "$HELPER" check-provision provision.json
+mkdir -p "$T/esc"; ln -sfn /etc "$T/esc/lien"; check_fail "dossier parent en lien symbolique hors des dossiers autorisés refusé" "$PY" -I "$HELPER" check-provision "$T/esc/lien/hostname"
 
 echo "== demandes de la console refusées"
 request '{"action":"supprimer-tout"}'; expect_grep "action inconnue" '^ko invalide demande invalide' <(res)
