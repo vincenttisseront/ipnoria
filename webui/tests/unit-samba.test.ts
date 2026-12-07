@@ -1,0 +1,141 @@
+// B2.0 — contrôleur de domaine Samba AD hébergé : validation des demandes de la console, mot de passe généré, lecture bornée de l'état publié par root,
+// dépôt de la demande (fichiers et droits) et exclusion de l'adresse du contrôleur dans named.conf.options. Les règles de la console et celles de root
+// (samba-helper.py) doivent dire la même chose : un test différentiel fait passer les mêmes valeurs par les deux.
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { beforeAll, describe, expect, it } from 'vitest'
+
+const TMP = mkdtempSync(join(tmpdir(), 'ddi-samba-unit-'))
+process.env.DDI_SAMBA_STATUS = join(TMP, 'status.json'); process.env.DDI_SAMBA_RESULT = join(TMP, 'result.json'); process.env.DDI_GENERATED_DIR = TMP
+const ROOT = resolve(__dirname, '../..')
+const HELPER = join(ROOT, 'src/rootfs/usr/local/lib/ddibuntu/samba-helper.py')
+let s: typeof import('../server/utils/samba')
+let render: typeof import('../server/utils/render')
+beforeAll(async () => { s = await import('../server/utils/samba'); render = await import('../server/utils/render') })
+
+const GOOD = { realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: ['10.77.5.0/24'] }
+/** Verdict de root sur le même provision.json (sans le mot de passe) : true = accepté. */
+function rootAccepts(d: Record<string, unknown>): boolean {
+  const f = join(TMP, 'p.json'); writeFileSync(f, JSON.stringify(d))
+  return spawnSync('python3', ['-I', HELPER, 'check-provision', f], { encoding: 'utf8' }).status === 0
+}
+function rootPassword(pw: string, meta = { ...GOOD, level: '2016' }): boolean {
+  const f = join(TMP, 'pw'); writeFileSync(f, pw)
+  return spawnSync('python3', ['-I', HELPER, 'check-password', f, JSON.stringify(meta)], { encoding: 'utf8' }).status === 0
+}
+const parse = (b: unknown) => s.provisionBody.safeParse(b)
+
+describe('provisionBody', () => {
+  it('accepte et normalise une réservation valide', () => {
+    const r = parse({ ...GOOD, realm: ' Corp.Example.Test. ', netbios: 'corp', dc: 'DC1', nets: ['10.77.5.7/24', '10.77.5.0/24'] })
+    expect(r.success).toBe(true)
+    if (r.success) expect(r.data).toEqual({ realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: ['10.77.5.0/24'], level: '2016', password: null })
+  })
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ['domaine sans point', { realm: 'corp' }], ['étiquette vide', { realm: 'corp..test' }], ['dernier niveau numérique', { realm: 'corp.example.1' }], ['souligné', { realm: 'co_rp.test' }],
+    ['retour à la ligne', { realm: 'corp.example.test\ninclude = /etc/shadow' }], ['NetBIOS trop long', { netbios: 'CORPORATIONLONGUE' }], ['NetBIOS réservé', { netbios: 'DOMAIN' }],
+    ['NetBIOS commençant par un chiffre', { netbios: '1CORP' }], ['contrôleur = domaine', { dc: 'corp' }], ['contrôleur trop long', { dc: 'controleur-tres-long' }], ['espace', { dc: 'dc 1' }],
+    ['bouclage', { address: '127.0.0.1' }], ['lien local', { address: '169.254.1.1' }], ['multidiffusion', { address: '224.0.0.5' }], ['IPv6', { address: 'fe80::1' }],
+    ['adresse piégée', { address: '10.77.5.50; id' }], ['réseau /0', { nets: ['0.0.0.0/0'] }], ['réseau trop large', { nets: ['10.0.0.0/4'] }], ['réseau IPv6', { nets: ['2001:db8::/32'] }],
+    ['aucun réseau', { nets: [] }], ['niveau non proposé', { level: '2008_R2' }],
+  ]
+  it.each(cases)('refuse : %s — et root aussi', (_n, patch) => {
+    const d = { ...GOOD, ...patch }
+    expect(parse(d).success).toBe(false)
+    expect(rootAccepts(d)).toBe(false)
+  })
+  it('root accepte ce que la console accepte', () => { expect(rootAccepts({ ...GOOD, level: '2016' })).toBe(true) })
+  it('refuse un champ inconnu (console et root)', () => {
+    expect(parse({ ...GOOD, extra: 1 }).success).toBe(false)
+    expect(rootAccepts({ ...GOOD, extra: 1 })).toBe(false)
+  })
+  it.each([['trop court', 'Court-1!'], ['deux catégories', 'toutminuscule-sans-chiffre'], ['nom du compte', 'Administrator-Passw0rd-1'], ['nom du domaine', 'Corp-Passw0rd-12345'],
+    ['caractère de contrôle', 'Lab-Ctrl-Pass\tw0rd-7']])('refuse un mot de passe (%s) — et root aussi', (_n, pw) => {
+    expect(parse({ ...GOOD, password: pw }).success).toBe(false)
+    expect(rootPassword(pw)).toBe(false)
+  })
+  it('accepte un mot de passe solide (console et root)', () => {
+    expect(parse({ ...GOOD, password: 'Lab-Ctrl-Passw0rd-7!' }).success).toBe(true)
+    expect(rootPassword('Lab-Ctrl-Passw0rd-7!')).toBe(true)
+  })
+})
+
+describe('genAdminPassword', () => {
+  it('produit 24 caractères, les quatre catégories, toujours accepté par la console et par root', () => {
+    const seen = new Set<string>()
+    for (let i = 0; i < 40; i++) {
+      const pw = s.genAdminPassword()
+      expect(pw).toHaveLength(24)
+      expect(s.passwordProblem(pw, { realm: GOOD.realm, netbios: GOOD.netbios, dc: GOOD.dc })).toBeNull()
+      seen.add(pw)
+    }
+    expect(seen.size).toBe(40)
+    expect(rootPassword(s.genAdminPassword())).toBe(true)
+  })
+})
+
+describe('parseSambaStatus', () => {
+  it('relit un état normal', () => {
+    const st = s.parseSambaStatus(JSON.stringify({ at: 1, installed: true, version: '2:4.19.5+dfsg-4ubuntu9.9', cveFixed: true, cveMin: '2:4.19.5+dfsg-4ubuntu9.7', provisioned: true,
+      domain: { realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: ['10.77.5.0/24'], level: '2016', iface: 'eth0', at: 5 },
+      directory: { domain_level: 7, forest_level: 7, dc_level: 7, schema: 88, fsmo: { pdc: 'DC1', rid: 'DC1' }, dcs: ['DC1'], me: 'DC1', users: 3, computers: 1, gpos: 2 },
+      active: true, enabled: true, addressUp: true, bindExcluded: true, listening: { ldap: true, ldaps: true, kerberos: true, dns: true }, removed: 0, node: 'standalone' }))
+    expect(st?.directory?.schema).toBe(88)
+    expect(st?.directory?.fsmo.pdc).toBe('DC1')
+    expect(st?.directory?.fsmo.naming).toBeNull()
+    expect(st?.domain?.realm).toBe('corp.example.test')
+  })
+  it('ramène les valeurs piégées à des valeurs sûres', () => {
+    const st = s.parseSambaStatus(JSON.stringify({ at: 1, installed: 'yes', provisioned: 1, cveFixed: 'oui', bindExcluded: 'true', node: '<script>', removed: -4,
+      domain: { realm: 'x'.repeat(5000), nets: Array.from({ length: 500 }, () => '1.2.3.0/24'), at: 'demain' }, directory: { schema: 1e12, fsmo: { pdc: { $gt: 1 } }, dcs: 'DC1' } }))
+    expect(st?.installed).toBe(false); expect(st?.provisioned).toBe(false); expect(st?.cveFixed).toBeNull(); expect(st?.bindExcluded).toBeNull()
+    expect(st?.node).toBe('unknown'); expect(st?.removed).toBe(0)
+    expect(st?.domain?.realm).toHaveLength(200); expect(st?.domain?.nets).toHaveLength(50); expect(st?.domain?.at).toBeNull()
+    expect(st?.directory?.schema).toBeNull(); expect(st?.directory?.fsmo.pdc).toBeNull(); expect(st?.directory?.dcs).toEqual([])
+  })
+  it('refuse un document illisible', () => { expect(s.parseSambaStatus('{')).toBeNull(); expect(s.parseSambaStatus('[]')).toBeNull(); expect(s.parseSambaStatus('{"at":"x"}')).toBeNull() })
+})
+
+describe('depositSambaRequest', () => {
+  it('écrit provision.json, admin.pw en 0600 puis la demande, sans le mot de passe dans la demande', async () => {
+    await s.depositSambaRequest({ action: 'provision', provision: { ...GOOD, level: '2016' }, password: 'Lab-Ctrl-Passw0rd-7!' })
+    expect(JSON.parse(readFileSync(join(TMP, '.samba-request'), 'utf8'))).toEqual({ action: 'provision' })
+    expect(statSync(join(TMP, 'samba-in/admin.pw')).mode & 0o777).toBe(0o600)
+    expect(readFileSync(join(TMP, 'samba-in/admin.pw'), 'utf8')).toBe('Lab-Ctrl-Passw0rd-7!')
+    expect(readFileSync(join(TMP, 'samba-in/provision.json'), 'utf8')).not.toContain('Passw0rd')
+    expect(await s.sambaRequestPending()).toBe(true)
+  })
+  it('repart d\'un dossier propre : un ancien mot de passe ne reste pas à côté d\'une autre demande', async () => {
+    await s.depositSambaRequest({ action: 'nets', nets: ['10.30.0.0/24'] })
+    expect(existsSync(join(TMP, 'samba-in/admin.pw'))).toBe(false)
+    expect(JSON.parse(readFileSync(join(TMP, 'samba-in/nets.json'), 'utf8'))).toEqual({ nets: ['10.30.0.0/24'] })
+    await s.depositSambaRequest({ action: 'stop' })
+    expect(existsSync(join(TMP, 'samba-in'))).toBe(false)
+    rmSync(join(TMP, '.samba-request'))
+  })
+  it('le dépôt de la console est accepté par root (check)', async () => {
+    await s.depositSambaRequest({ action: 'provision', provision: { ...GOOD, level: '2016' }, password: s.genAdminPassword() })
+    const r = spawnSync('bash', [join(ROOT, 'src/rootfs/usr/local/sbin/ddibuntu-samba'), 'check', join(TMP, 'samba-in')], { encoding: 'utf8', env: { ...process.env, DDI_LIBDIR: join(ROOT, 'src/rootfs/usr/local/lib/ddibuntu'), DDI_SAMBA_PYTHON: 'python3' } })
+    expect(r.status).toBe(0)
+    expect(JSON.parse(r.stdout).address).toBe('10.77.5.50')
+  })
+})
+
+describe('named.conf.options : exclusion de l\'adresse du contrôleur', () => {
+  it('sans réservation : rendu inchangé', () => {
+    expect(render.renderNamedOptions({ ...render.DNS_DEFAULTS }, false)).toContain('  listen-on { any; };')
+  })
+  it('avec réservation : « !adresse; » en tête, avant « any » ou la liste choisie', () => {
+    expect(render.renderNamedOptions({ ...render.DNS_DEFAULTS, listenExclude: ['10.77.5.50'] }, false)).toContain('  listen-on { !10.77.5.50; any; };')
+    expect(render.renderNamedOptions({ ...render.DNS_DEFAULTS, listenOn: ['10.77.5.1'], listenExclude: ['10.77.5.50'] }, false)).toContain('  listen-on { !10.77.5.50; 10.77.5.1; };')
+  })
+  it('root reconnaît l\'exclusion dans le rendu de la console', () => {
+    const f = join(TMP, 'named.conf.options')
+    writeFileSync(f, render.renderNamedOptions({ ...render.DNS_DEFAULTS, listenExclude: ['10.77.5.50'] }, false))
+    expect(spawnSync('python3', ['-I', HELPER, 'listen-excluded', f, '10.77.5.50']).status).toBe(0)
+    writeFileSync(f, render.renderNamedOptions({ ...render.DNS_DEFAULTS }, false))
+    expect(spawnSync('python3', ['-I', HELPER, 'listen-excluded', f, '10.77.5.50']).status).toBe(1)
+  })
+})

@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Aides de ddibuntu-samba (contrôleur de domaine Samba AD hébergé, itération B2.0).
+
+Tout ce qui vient de la console est traité ici comme hostile : chaque champ de la demande est revalidé (forme, longueur, valeurs
+réservées), les fichiers déposés sont relus avec O_NOFOLLOW et une taille plafonnée, et rien de la console n'est jamais recopié tel
+quel dans la configuration : smb.conf est écrit par ce script à partir des seules valeurs validées.
+
+Le mot de passe de l'administrateur du domaine ne passe JAMAIS par une ligne de commande (il serait visible dans la liste des
+processus) : « provision » appelle samba-tool DANS ce processus, avec le mot de passe lu dans le fichier déposé.
+
+Sous-commandes :
+  check-provision FICHIER        valide provision.json ; sortie = JSON normalisé (rien si invalide, motif sur stderr, code 1)
+  check-nets FICHIER             valide nets.json (réseaux clients du contrôleur) ; sortie = réseaux séparés par des virgules
+  check-password FICHIER [JSON]  valide le mot de passe déposé (longueur, complexité de Samba, pas de nom du domaine)
+  check-confirm FICHIER ROYAUME  la confirmation de désinstallation porte-t-elle le bon nom de domaine ?
+  render-conf META SDIR RUNDIR LOGDIR FORWARDER   écrit smb.conf sur la sortie standard
+  provision META PWFILE SDIR RUNDIR LOGDIR FORWARDER   crée le domaine (samba-tool domain provision, en processus)
+  directory CONF                 niveaux fonctionnels, schéma, rôles FSMO et contrôleurs lus dans la base locale (JSON)
+  listen-excluded OPTIONS ADRESSE   le named.conf.options déployé exclut-il cette adresse de « listen-on » ? (code 0 = oui)
+"""
+import io
+import ipaddress
+import json
+import os
+import re
+import sys
+
+MAX_FILE = 16384
+LEVELS = ("2016",)                      # B2.0 : un seul niveau proposé (celui d'un domaine Windows Server 2016 à 2022)
+RESERVED_NETBIOS = {"ANONYMOUS", "AUTHENTICATED", "BATCH", "BUILTIN", "DIALUP", "DOMAIN", "ENTERPRISE", "INTERACTIVE", "INTERNET", "LOCAL",
+                    "LOCALHOST", "NETWORK", "NULL", "PROXY", "RESTRICTED", "SELF", "SERVER", "SERVICE", "SYSTEM", "USERS", "WORLD", "WORKGROUP"}
+LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+NETBIOS = re.compile(r"^[A-Z][A-Z0-9-]{0,14}$")
+DCNAME = re.compile(r"^[a-z][a-z0-9-]{0,14}$")
+
+
+def die(msg, code=1):
+    sys.stderr.write("samba-helper: %s\n" % msg)
+    sys.exit(code)
+
+
+def read_small(path, limit=MAX_FILE):
+    """Lit un fichier déposé sans suivre de lien symbolique, taille plafonnée."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except OSError as e:
+        die("fichier illisible ou lien symbolique : %s (%s)" % (os.path.basename(path), e.strerror))
+    try:
+        st = os.fstat(fd)
+        if not (st.st_mode & 0o170000 == 0o100000):
+            die("pas un fichier ordinaire : %s" % os.path.basename(path))
+        if st.st_size > limit:
+            die("fichier trop volumineux : %s" % os.path.basename(path))
+        data = os.read(fd, limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        die("fichier trop volumineux : %s" % os.path.basename(path))
+    return data
+
+
+def load_json(path):
+    try:
+        d = json.loads(read_small(path).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        die("JSON invalide : %s" % os.path.basename(path))
+    if not isinstance(d, dict):
+        die("objet JSON attendu : %s" % os.path.basename(path))
+    return d
+
+
+# ---- Validation (mêmes règles que la console : webui/server/utils/samba.ts) ----
+def norm_realm(v):
+    if not isinstance(v, str):
+        return None
+    r = v.strip().lower().rstrip(".")
+    if not (3 <= len(r) <= 200) or "." not in r:
+        return None
+    labels = r.split(".")
+    if len(labels) > 10 or any(not LABEL.match(x) for x in labels) or labels[-1].isdigit():
+        return None
+    return r
+
+
+def norm_netbios(v):
+    if not isinstance(v, str):
+        return None
+    n = v.strip().upper()
+    if not NETBIOS.match(n) or n in RESERVED_NETBIOS or n.endswith("-"):
+        return None
+    return n
+
+
+def norm_dcname(v):
+    if not isinstance(v, str):
+        return None
+    n = v.strip().lower()
+    if not DCNAME.match(n) or n.endswith("-") or n.upper() in RESERVED_NETBIOS:
+        return None
+    return n
+
+
+def norm_address(v):
+    """Adresse IPv4 unicast d'un hôte : ni bouclage, ni lien local, ni multidiffusion, ni réservée, ni non spécifiée."""
+    if not isinstance(v, str) or len(v) > 15:
+        return None
+    try:
+        a = ipaddress.IPv4Address(v.strip())
+    except ValueError:
+        return None
+    if a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or a.is_reserved or str(a) == "255.255.255.255":
+        return None
+    return str(a)
+
+
+def norm_nets(v):
+    if not isinstance(v, list) or not (1 <= len(v) <= 50):
+        return None
+    out = []
+    for x in v:
+        if not isinstance(x, str) or len(x) > 18:
+            return None
+        try:
+            n = ipaddress.IPv4Network(x.strip(), strict=False)
+        except ValueError:
+            return None
+        if n.prefixlen < 8 or n.network_address.is_loopback or n.network_address.is_multicast or n.network_address.is_unspecified:
+            return None
+        if str(n) not in out:
+            out.append(str(n))
+    return out
+
+
+def check_provision(path):
+    d = load_json(path)
+    allowed = {"realm", "netbios", "dc", "address", "nets", "level"}
+    extra = set(d) - allowed
+    if extra:
+        die("champ inattendu : %s" % sorted(extra)[0])
+    realm, netbios, dc = norm_realm(d.get("realm")), norm_netbios(d.get("netbios")), norm_dcname(d.get("dc"))
+    address, nets = norm_address(d.get("address")), norm_nets(d.get("nets"))
+    level = d.get("level", "2016")
+    if realm is None:
+        die("nom de domaine DNS invalide")
+    if netbios is None:
+        die("nom NetBIOS du domaine invalide (1 à 15 caractères, lettres, chiffres et tirets, commence par une lettre)")
+    if dc is None:
+        die("nom du contrôleur invalide (1 à 15 caractères, lettres minuscules, chiffres et tirets)")
+    if dc.upper() == netbios:
+        die("le nom du contrôleur doit différer du nom NetBIOS du domaine")
+    if address is None:
+        die("adresse du contrôleur invalide (IPv4 unicast attendue)")
+    if nets is None:
+        die("réseaux clients invalides (1 à 50 réseaux IPv4, /8 au plus large)")
+    if level not in LEVELS:
+        die("niveau fonctionnel non proposé")
+    return {"realm": realm, "netbios": netbios, "dc": dc, "address": address, "nets": nets, "level": level}
+
+
+def check_nets(path):
+    d = load_json(path)
+    if set(d) != {"nets"}:
+        die("seul le champ « nets » est attendu")
+    nets = norm_nets(d.get("nets"))
+    if nets is None:
+        die("réseaux clients invalides (1 à 50 réseaux IPv4, /8 au plus large)")
+    return nets
+
+
+def check_password(path, meta=None):
+    raw = read_small(path, 1024)
+    try:
+        pw = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        die("mot de passe : UTF-8 attendu")
+    if pw.endswith("\n"):
+        pw = pw[:-1]
+    if not (12 <= len(pw) <= 128):
+        die("mot de passe : 12 à 128 caractères")
+    if any(ord(c) < 32 or ord(c) == 127 for c in pw):
+        die("mot de passe : caractère de contrôle refusé")
+    classes = sum([any(c.islower() for c in pw), any(c.isupper() for c in pw), any(c.isdigit() for c in pw), any(not c.isalnum() for c in pw)])
+    if classes < 3:
+        die("mot de passe : au moins trois catégories parmi minuscules, majuscules, chiffres et symboles")
+    low = pw.lower()
+    banned = ["administrator", "administrateur"]
+    if meta:
+        banned += [meta["netbios"].lower(), meta["dc"]] + [x for x in meta["realm"].split(".") if len(x) >= 4]
+    for b in banned:
+        if b and b in low:
+            die("mot de passe : ne doit contenir ni le nom du compte, ni celui du domaine ou du contrôleur")
+    return pw
+
+
+# ---- smb.conf : écrit ici, jamais repris de la console ----
+def render_conf(meta, sdir, rundir, logdir, forwarder):
+    for p in (sdir, rundir, logdir):
+        if not p.startswith("/") or any(c in p for c in "\n\r\\\"';#") or "/../" in p + "/":
+            die("chemin refusé : %r" % p)
+    fwd = norm_address(forwarder) if forwarder else None
+    realm = meta["realm"]
+    lines = [
+        "# Généré par ddibuntu-samba (Ipnoria) — ne pas modifier à la main : réécrit à chaque provisionnement.",
+        "[global]",
+        "\tnetbios name = %s" % meta["dc"].upper(),
+        "\trealm = %s" % realm.upper(),
+        "\tworkgroup = %s" % meta["netbios"],
+        "\tserver role = active directory domain controller",
+        "\tad dc functional level = %s" % meta["level"],
+        # adresses LISTÉES : « interfaces = lo » couvrirait toutes les adresses de lo, y compris celles d'autres services (vu au labo)
+        "\tinterfaces = %s" % meta["address"],
+        "\tbind interfaces only = yes",
+        "\tprivate dir = %s/private" % sdir,
+        "\tstate directory = %s/state" % sdir,
+        "\tcache directory = %s/cache" % sdir,
+        "\tlock directory = %s" % sdir,
+        "\tbinddns dir = %s/bind-dns" % sdir,
+        # pid et sockets dans un dossier propre : aucun partage avec un winbindd ou un smbd du paquet
+        "\tpid directory = %s" % rundir,
+        "\tncalrpc dir = %s/ncalrpc" % rundir,
+        "\twinbindd socket directory = %s/winbindd" % rundir,
+        "\tlog file = %s/samba.log" % logdir,
+        "\tmax log size = 10000",
+        "\tidmap_ldb:use rfc2307 = yes",
+        "\ttls enabled = yes",
+    ]
+    if fwd:
+        lines.append("\tdns forwarder = %s" % fwd)
+    lines += [
+        "",
+        "[sysvol]",
+        "\tpath = %s/state/sysvol" % sdir,
+        "\tread only = No",
+        "",
+        "[netlogon]",
+        "\tpath = %s/state/sysvol/%s/scripts" % (sdir, realm),
+        "\tread only = No",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def samba_tool(args):
+    """samba-tool dans CE processus : les arguments (dont le mot de passe) n'apparaissent dans aucune liste de processus."""
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    from samba.netcmd.main import samba_tool as st
+    out, err = io.StringIO(), io.StringIO()
+    old = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = out, err
+    try:
+        rc = st(*args)
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 1
+    except Exception as e:      # samba-tool lève parfois au lieu de rendre un code
+        err.write("%s: %s\n" % (type(e).__name__, e))
+        rc = 1
+    finally:
+        sys.stdout, sys.stderr = old
+    return rc or 0, out.getvalue(), err.getvalue()
+
+
+def provision(meta, pw, sdir, rundir, logdir, forwarder):
+    args = ["domain", "provision", "--targetdir=" + sdir, "--realm=" + meta["realm"].upper(), "--domain=" + meta["netbios"],
+            "--server-role=dc", "--dns-backend=SAMBA_INTERNAL", "--host-name=" + meta["dc"], "--host-ip=" + meta["address"],
+            "--function-level=" + meta["level"], "--use-rfc2307", "--adminpass=" + pw,
+            "--option=ad dc functional level = " + meta["level"], "--option=interfaces = " + meta["address"],
+            "--option=bind interfaces only = yes", "--option=pid directory = " + rundir,
+            "--option=ncalrpc dir = %s/ncalrpc" % rundir, "--option=winbindd socket directory = %s/winbindd" % rundir]
+    if forwarder:
+        args.append("--option=dns forwarder = " + forwarder)
+    rc, out, err = samba_tool(args)
+    text = (out + err).replace(pw, "***")
+    # dernières lignes seulement, sans le mot de passe : le reste va au journal de root
+    tail = [l for l in text.splitlines() if l.strip()][-8:]
+    sys.stdout.write("\n".join(tail) + "\n")
+    return rc
+
+
+def directory(conf):
+    """Lecture de la base locale (tdb) par root : aucun compte, aucun mot de passe."""
+    import ldb
+    from samba.auth import system_session
+    from samba.param import LoadParm
+    from samba.samdb import SamDB
+    lp = LoadParm()
+    lp.load(conf)
+    db = SamDB(url=os.path.join(lp.get("private dir"), "sam.ldb"), session_info=system_session(), lp=lp)
+    base = db.domain_dn()
+    conf_dn = str(db.get_config_basedn())
+    schema_dn = str(db.get_schema_basedn())
+
+    def one(dn, attr, scope=ldb.SCOPE_BASE, expr=None):
+        r = db.search(base=dn, scope=scope, expression=expr, attrs=[attr])
+        return str(r[0][attr][0]) if len(r) and attr in r[0] else None
+
+    def to_int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    def owner(dn):
+        v = one(dn, "fSMORoleOwner")
+        if not v:
+            return None
+        m = re.search(r"CN=NTDS Settings,CN=([^,]+),", v)
+        return m.group(1) if m else None
+
+    roles = {
+        "pdc": owner(base), "rid": owner("CN=RID Manager$,CN=System," + base), "infrastructure": owner("CN=Infrastructure," + base),
+        "schema": owner(schema_dn), "naming": owner("CN=Partitions," + conf_dn),
+    }
+    for nc, key in (("DC=DomainDnsZones," + base, "domaindns"), ("DC=ForestDnsZones," + base, "forestdns")):
+        try:
+            roles[key] = owner("CN=Infrastructure," + nc)
+        except ldb.LdbError:
+            roles[key] = None
+    dcs = sorted(str(m["cn"][0]) for m in db.search(base=base, scope=ldb.SCOPE_SUBTREE, expression="(&(objectClass=computer)(userAccountControl:1.2.840.113556.1.4.803:=8192))", attrs=["cn"]))
+    me = lp.get("netbios name").upper()
+    dc_level = None
+    ntds = db.search(base="CN=Sites," + conf_dn, scope=ldb.SCOPE_SUBTREE, expression="(&(objectClass=nTDSDSA)(distinguishedName=CN=NTDS Settings,CN=%s,*))" % me, attrs=["msDS-Behavior-Version"])
+    if not len(ntds):
+        ntds = [m for m in db.search(base="CN=Sites," + conf_dn, scope=ldb.SCOPE_SUBTREE, expression="(objectClass=nTDSDSA)", attrs=["msDS-Behavior-Version"]) if (",CN=%s," % me) in str(m.dn).upper()]
+    if len(ntds) and "msDS-Behavior-Version" in ntds[0]:
+        dc_level = to_int(ntds[0]["msDS-Behavior-Version"][0])
+    users = len(db.search(base=base, scope=ldb.SCOPE_SUBTREE, expression="(&(objectCategory=person)(objectClass=user))", attrs=["dn"]))
+    computers = len(db.search(base=base, scope=ldb.SCOPE_SUBTREE, expression="(objectClass=computer)", attrs=["dn"]))
+    gpos = len(db.search(base="CN=Policies,CN=System," + base, scope=ldb.SCOPE_ONELEVEL, expression="(objectClass=groupPolicyContainer)", attrs=["dn"]))
+    return {
+        "domain_level": to_int(one(base, "msDS-Behavior-Version")),
+        "forest_level": to_int(one("CN=Partitions," + conf_dn, "msDS-Behavior-Version")),
+        "dc_level": dc_level,
+        "schema": to_int(one(schema_dn, "objectVersion")),
+        "fsmo": {k: v for k, v in roles.items()},
+        "dcs": dcs[:32], "me": me, "users": users, "computers": computers, "gpos": gpos,
+    }
+
+
+def listen_excluded(options, address):
+    """« listen-on { !ADRESSE; … }; » dans le named.conf.options DÉPLOYÉ (pas dans un rendu de la console)."""
+    try:
+        text = read_small(options, 1 << 20).decode("utf-8", "replace")
+    except SystemExit:
+        return False
+    found = False
+    text = re.sub(r"//[^\n]*|#[^\n]*|/\*.*?\*/", " ", text, flags=re.S)      # commentaires de named.conf
+    for m in re.finditer(r"(?<![\w-])listen-on(?![\w-])(?:\s+port\s+\d+)?\s*\{([^{}]*)\}\s*;", text):
+        found = True
+        items = [x.strip() for x in m.group(1).split(";") if x.strip()]
+        if "!%s" % address in items or "! %s" % address in items:
+            continue
+        # une instruction « listen-on » qui ne l'exclut pas et qui n'est pas limitée à d'autres adresses explicites l'écouterait
+        if any(x in ("any", "0.0.0.0/0") or "/" in x or x == address for x in items):
+            return False
+    return found          # sans « listen-on », BIND écoute toutes les adresses IPv4
+
+
+def main():
+    if len(sys.argv) < 2:
+        die("usage : samba-helper.py SOUS-COMMANDE …", 2)
+    cmd, a = sys.argv[1], sys.argv[2:]
+    if cmd == "check-provision" and len(a) == 1:
+        print(json.dumps(check_provision(a[0]), sort_keys=True))
+    elif cmd == "check-nets" and len(a) == 1:
+        print(",".join(check_nets(a[0])))
+    elif cmd == "check-password" and len(a) in (1, 2):
+        check_password(a[0], json.loads(a[1]) if len(a) == 2 else None)
+    elif cmd == "check-confirm" and len(a) == 2:
+        d = load_json(a[0])
+        if set(d) != {"realm"} or norm_realm(d.get("realm")) != a[1]:
+            die("confirmation incorrecte : saisir le nom du domaine")
+    elif cmd == "render-conf" and len(a) == 5:
+        sys.stdout.write(render_conf(load_json(a[0]), a[1], a[2], a[3], a[4]))
+    elif cmd == "provision" and len(a) == 6:
+        meta = load_json(a[0])
+        pw = check_password(a[1], meta)
+        sys.exit(provision(meta, pw, a[2], a[3], a[4], norm_address(a[5]) if a[5] else None))
+    elif cmd == "directory" and len(a) == 1:
+        print(json.dumps(directory(a[0]), sort_keys=True))
+    elif cmd == "listen-excluded" and len(a) == 2:
+        sys.exit(0 if listen_excluded(a[0], a[1]) else 1)
+    else:
+        die("sous-commande inconnue ou arguments incorrects : %s" % cmd, 2)
+
+
+if __name__ == "__main__":
+    main()

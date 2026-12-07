@@ -1,0 +1,385 @@
+#!/bin/bash
+# ddibuntu-samba — contrôleur de domaine Samba AD hébergé par l'appliance (itération B2.0 : un contrôleur, domaine neuf), piloté par la console web.
+# Frontière de privilèges : la console dépose .samba-request et un dossier samba-in/ (provision.json, admin.pw, nets.json, confirm.json) ;
+# ICI, root revalide tout (samba-helper.py), écrit lui-même smb.conf, crée le domaine, pose l'adresse dédiée du contrôleur, ouvre le pare-feu
+# aux seuls réseaux déclarés et publie l'état. Le mot de passe de l'administrateur du domaine est lu une fois, jamais conservé ni journalisé.
+# Le contrôleur a SA propre adresse : le BIND d'Ipnoria garde le port 53 de l'adresse principale et doit exclure celle-ci de « listen-on »
+# (la console l'ajoute à named.conf.options ; root refuse de démarrer le contrôleur tant que ce n'est pas déployé).
+set -euo pipefail
+umask 027
+
+DDI_LIBDIR="${DDI_LIBDIR:-/usr/local/lib/ddibuntu}"
+# shellcheck source=/dev/null
+. "$DDI_LIBDIR/common.sh"
+
+GEN="${DDI_GENERATED_DIR:-/var/lib/ddibuntu/generated}"
+RUN="${DDI_RUN_DIR:-/run/ddibuntu}"
+STATE="${DDI_STATE_DIR:-/var/lib/ddibuntu}"
+SDIR="${DDI_SAMBA_DIR:-$STATE/samba}"                 # domaine : base, secrets, SYSVOL (root seul)
+CONF="$SDIR/etc/smb.conf"
+META="$SDIR/etc/ipnoria-samba.json"                   # valeurs validées du domaine (sans secret)
+SRUN="${DDI_SAMBA_RUNDIR:-/run/ddibuntu-samba}"       # pid et sockets du contrôleur (créé par l'unité)
+LOGDIR="${DDI_SAMBA_LOGDIR:-/var/log/ddibuntu-samba}"
+TRASH="$STATE/samba-removed"                          # domaines désinstallés, mis de côté 14 jours (contiennent des secrets : root seul)
+HELPER="${DDI_SAMBA_HELPER:-$DDI_LIBDIR/samba-helper.py}"
+PY="${DDI_SAMBA_PYTHON:-/usr/bin/python3}"            # le Python pour lequel les modules de Samba sont compilés
+SAMBA_BIN="${DDI_SAMBA_BIN:-/usr/sbin/samba}"
+SETUP_DIR="${DDI_SAMBA_SETUP:-/usr/share/samba/setup}"
+SYSCTL="${DDI_SAMBA_SYSTEMCTL:-systemctl}"
+DPKGQ="${DDI_DPKG_QUERY:-dpkg-query}"
+DPKG="${DDI_DPKG:-dpkg}"
+IP_BIN="${DDI_IP:-ip}"
+ARPING="${DDI_ARPING:-arping}"
+FW_BIN="${DDI_FW_BIN:-/usr/local/sbin/ddibuntu-fw}"
+BIND_OPTS="${DDI_SAMBA_BIND_OPTS:-/etc/bind/named.conf.options}"
+DDICONF="${DDI_CONF_FILE:-/etc/ddibuntu/ddibuntu.conf}"
+CLCONF="${DDI_CLUSTER_CONF:-/etc/ddibuntu-cluster/cluster.conf}"
+CLUSTER_CMD="${DDI_CLUSTER_CMD:-/usr/local/sbin/ddibuntu-cluster}"
+SERVICE="ddibuntu-samba.service"
+READY_WAIT="${DDI_SAMBA_READY_WAIT:-90}"              # secondes d'attente du LDAPS après le démarrage
+# Révision du paquet d'Ubuntu 24.04 qui corrige CVE-2026-58221 (avis USN-8621-1) : la version amont (4.19.5) ne bouge pas avec les
+# correctifs rétroportés, seule la révision compte. À relever à chaque avis Ubuntu qui concerne le contrôleur de domaine.
+CVE_MIN="2:4.19.5+dfsg-4ubuntu9.7"
+CVE_SERIES="2:4.19.5+dfsg-4ubuntu"
+
+usage() {
+  cat <<'USAGE'
+Usage : ddibuntu-samba <commande>
+  request              traite la demande déposée par la console (.samba-request + samba-in/)
+  provision DOSSIER    crée un domaine neuf à partir d'un dossier déposé (provision.json, admin.pw)
+  start | stop         démarre (et active) ou arrête (et désactive) le contrôleur ; « stop » referme le pare-feu
+  nets DOSSIER         remplace les réseaux clients autorisés (nets.json)
+  uninstall DOSSIER    supprime le contrôleur et met le domaine de côté 14 jours (confirm.json : nom du domaine)
+  status               publie l'état (/run/ddibuntu/samba-status.json), sans secret
+  check DOSSIER        valide un dossier de provisionnement sans rien installer
+  net-up | net-down    pose / retire l'adresse dédiée du contrôleur (appelé par l'unité ddibuntu-samba.service)
+USAGE
+}
+
+# journal système toujours ; sur la sortie d'erreur seulement hors demande de la console (le résultat publié ne reprend que les messages utiles)
+log() { ddi_log "samba: $*"; [[ -n "${IN_REQUEST:-}" ]] || printf 'ddibuntu-samba: %s\n' "$*" >&2; }
+helper() { "$PY" -I "$HELPER" "$@"; }
+
+publish() {   # $1 = nom de fichier, $2 = JSON
+  install -d -m 0755 "$RUN" 2>/dev/null || return 0
+  local t; t="$(mktemp "$RUN/.samba.XXXXXX")" || return 0
+  printf '%s\n' "$2" > "$t"; chmod 0644 "$t"; mv -f "$t" "$RUN/$1"
+}
+publish_result() {   # $1 = action, $2 = ok (true|false), $3 = message
+  publish samba-result.json "$(A="$1" O="$2" M="$3" python3 -c 'import json,os,time; print(json.dumps({"at": int(time.time()), "action": os.environ["A"], "ok": os.environ["O"] == "true", "message": os.environ["M"][:400]}, ensure_ascii=False))')"
+}
+svc_state() { "$SYSCTL" "$1" --quiet "$SERVICE" >/dev/null 2>&1 && echo true || echo false; }
+provisioned() { [[ -f "$CONF" && ! -L "$CONF" && -f "$META" && ! -L "$META" && -f "$SDIR/private/sam.ldb" ]]; }
+meta_get() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))[sys.argv[2]])' "$META" "$1"; }
+meta_nets() { python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1], encoding="utf-8"))["nets"]))' "$META"; }
+
+# ---- Réseau : interface et adresse principale de l'appliance ----
+cfg_value() { [[ -f "$DDICONF" ]] && sed -n "s/^$1=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}$/\1/p" "$DDICONF" | head -n1; }
+main_iface() {
+  local i="${DDI_SAMBA_IFACE:-}"
+  [[ -n "$i" ]] || i="$(cfg_value NET_IFACE || true)"
+  [[ -n "$i" ]] || i="$("$IP_BIN" -4 route show default 2>/dev/null | awk '{for (k=1;k<NF;k++) if ($k=="dev") {print $(k+1); exit}}')"
+  ddi_valid_iface "$i" || return 1
+  printf '%s' "$i"
+}
+iface_cidrs() { "$IP_BIN" -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{print $4}'; }   # adresses/masques de l'interface
+addr_present() { "$IP_BIN" -4 -o addr show 2>/dev/null | awk '{print $4}' | sed 's#/.*##' | grep -qxF "$1"; }
+# Adresse principale (celle du BIND d'Ipnoria, qui sert aussi de redirecteur DNS au contrôleur) : l'adresse de l'interface dont le réseau
+# contient celle du contrôleur, sinon l'adresse de l'assistant d'installation (NET_ADDR)
+main_address() {   # $1 = interface ; $2 = adresse du contrôleur (exclue)
+  local c
+  c="$(iface_cidrs "$1" | ADDR="$2" python3 -c '
+import ipaddress, os, sys
+a = ipaddress.IPv4Address(os.environ["ADDR"])
+for l in sys.stdin:
+    l = l.strip()
+    if not l: continue
+    i = ipaddress.IPv4Interface(l)
+    if i.ip != a and a in i.network: print(i.ip); break')"
+  [[ -n "$c" ]] || { c="$(cfg_value NET_ADDR || true)"; c="${c%/*}"; }
+  [[ -n "$c" ]] || return 1
+  printf '%s' "$c"
+}
+in_subnet() {   # $1 = adresse ; lignes « adresse/masque » sur l'entrée standard : l'adresse est-elle dans l'un de ces réseaux (sans en être une) ?
+  ADDR="$1" python3 -c '
+import ipaddress, os, sys
+a = ipaddress.IPv4Address(os.environ["ADDR"])
+for l in sys.stdin:
+    l = l.strip()
+    if not l: continue
+    i = ipaddress.IPv4Interface(l)
+    if i.ip == a: sys.exit(2)
+    if a in i.network and a != i.network.network_address and a != i.network.broadcast_address: sys.exit(0)
+sys.exit(1)'
+}
+listening() {   # $1 = adresse, $2 = port, $3 = tcp|udp : un socket écoute-t-il sur cette adresse (ou sur toutes) ?
+  local hex port
+  port="$(printf '%04X' "$2")"
+  hex="$(python3 -c 'import ipaddress,sys; print("%08X" % int.from_bytes(ipaddress.IPv4Address(sys.argv[1]).packed, "little"))' "$1")"
+  if [[ "$3" = tcp ]]; then
+    awk -v a="$hex:$port" -v z="00000000:$port" 'NR > 1 && $4 == "0A" && ($2 == a || $2 == z) { f = 1 } END { exit !f }' "${DDI_PROC_TCP:-/proc/net/tcp}"
+  else
+    awk -v a="$hex:$port" -v z="00000000:$port" 'NR > 1 && ($2 == a || $2 == z) { f = 1 } END { exit !f }' "${DDI_PROC_UDP:-/proc/net/udp}"
+  fi
+}
+vip_address() {   # adresse virtuelle du cluster, si ce nœud en fait partie (elle ne peut pas servir de contrôleur)
+  [[ -f "$CLCONF" && ! -L "$CLCONF" ]] || return 0
+  sed -n 's/^VIP=["'"'"']\{0,1\}\([0-9.]*\).*$/\1/p' "$CLCONF" | head -n1
+}
+
+# ---- Cluster : un contrôleur par nœud de données, jamais sur l'arbitre ----
+cluster_state() {
+  [[ -f "$CLCONF" && ! -L "$CLCONF" ]] || { printf standalone; return 0; }
+  local r; r="$(timeout 10 "$CLUSTER_CMD" role 2>/dev/null | head -n1 | tr -d '\r\n')" || r=""
+  case "$r" in leader|replica|witness) printf '%s' "$r" ;; *) printf unknown ;; esac
+}
+node_refusal() {   # imprime la raison et retourne 1 quand ce nœud ne doit pas héberger de contrôleur
+  case "$(cluster_state)" in
+    standalone|leader|replica) return 0 ;;
+    witness) printf "ce nœud est l'arbitre du cluster : il n'héberge pas de contrôleur de domaine" ;;
+    *) printf "le rôle de ce nœud dans le cluster est inconnu (Patroni injoignable ?) : action refusée par prudence" ;;
+  esac
+  return 1
+}
+
+# ---- État publié (sans secret) ----
+# shellcheck disable=SC2016  # ${Version} est un champ de dpkg-query, pas une variable du shell
+pkg_version() { "$DPKGQ" -W -f '${Version}' samba 2>/dev/null || true; }
+cve_state() {   # $1 = révision du paquet : true (corrigée) | false | null (série inconnue : à vérifier à la main)
+  local v="$1"
+  [[ -n "$v" && "$v" == "$CVE_SERIES"* ]] || { printf null; return 0; }
+  if "$DPKG" --compare-versions "$v" ge "$CVE_MIN" 2>/dev/null; then printf true; else printf false; fi
+}
+cmd_status() {
+  local installed=false version="" prov=false meta='null' dir='null' addr="" up=false excl=null l389=false l636=false l88=false l53=false cve=null
+  if [[ -x "$SAMBA_BIN" && -d "$SETUP_DIR" ]]; then installed=true; fi
+  version="$(pkg_version)"; cve="$(cve_state "$version")"
+  if provisioned; then
+    prov=true
+    meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(json.dumps({k: d.get(k) for k in ("realm","netbios","dc","address","nets","level","iface","at")}))' "$META" 2>/dev/null || echo null)"
+    addr="$(meta_get address 2>/dev/null || true)"
+    if [[ -n "$addr" ]]; then
+      addr_present "$addr" && up=true
+      if helper listen-excluded "$BIND_OPTS" "$addr" 2>/dev/null; then excl=true; else excl=false; fi
+      listening "$addr" 389 tcp && l389=true; listening "$addr" 636 tcp && l636=true; listening "$addr" 88 tcp && l88=true; listening "$addr" 53 udp && l53=true
+    fi
+    dir="$(timeout 30 "$PY" -I "$HELPER" directory "$CONF" 2>/dev/null || echo null)"
+  fi
+  local trash=0
+  [[ -d "$TRASH" ]] && trash="$(find "$TRASH" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)"
+  publish samba-status.json "$(I="$installed" V="$version" C="$cve" P="$prov" M="$meta" D="$dir" A="$(svc_state is-active)" E="$(svc_state is-enabled)" U="$up" X="$excl" L1="$l389" L2="$l636" L3="$l88" L4="$l53" T="$trash" R="$(cluster_state)" python3 -c '
+import json, os, time
+b = lambda k: os.environ[k] == "true"
+def j(k):
+    try: return json.loads(os.environ[k])
+    except ValueError: return None
+print(json.dumps({"at": int(time.time()), "installed": b("I"), "version": os.environ["V"][:64], "cveFixed": j("C"), "cveMin": "'"$CVE_MIN"'",
+  "provisioned": b("P"), "domain": j("M"), "directory": j("D"), "active": b("A"), "enabled": b("E"), "addressUp": b("U"), "bindExcluded": j("X"),
+  "listening": {"ldap": b("L1"), "ldaps": b("L2"), "kerberos": b("L3"), "dns": b("L4")}, "removed": int(os.environ["T"] or 0), "node": os.environ["R"]}, ensure_ascii=False))')"
+}
+
+# ---- Adresse dédiée (appelé par l'unité, sans le verrou : la demande qui démarre le service le détient déjà) ----
+cmd_net_up() {
+  provisioned || ddi_die "aucun domaine provisionné"
+  local a i; a="$(meta_get address)"; i="$(meta_get iface)"
+  ddi_valid_iface "$i" || ddi_die "interface invalide dans la description du domaine"
+  if addr_present "$a"; then return 0; fi
+  "$IP_BIN" addr add "$a/32" dev "$i" || ddi_die "impossible de poser l'adresse $a sur $i"
+  : > "$SRUN/.addr-added" 2>/dev/null || true
+}
+cmd_net_down() {
+  provisioned || return 0
+  local a i; a="$(meta_get address)"; i="$(meta_get iface)"
+  if addr_present "$a"; then "$IP_BIN" addr del "$a/32" dev "$i" 2>/dev/null || true; fi
+  rm -f "$SRUN/.addr-added" 2>/dev/null || true
+}
+
+fw_samba() {   # $1 = adresse (vide = rien), $2 = réseaux séparés par des virgules (vide = referme). Échec : avertissement.
+  if [[ ! -x "$FW_BIN" ]]; then printf ' (pare-feu non mis à jour : ddibuntu-fw absent)'; return 0; fi
+  if "$FW_BIN" set SAMBA_ADDR "$1" >/dev/null 2>&1 && "$FW_BIN" set SAMBA_NETS "$2" >/dev/null 2>&1 && "$FW_BIN" apply >/dev/null 2>&1; then return 0; fi
+  printf ' AVERTISSEMENT : pare-feu non mis à jour, les postes ne pourront pas joindre le contrôleur'
+}
+
+wait_ready() {   # $1 = adresse : LDAPS et Kerberos en écoute
+  local n=0
+  while [[ "$n" -lt "$READY_WAIT" ]]; do
+    if listening "$1" 636 tcp && listening "$1" 88 tcp; then return 0; fi
+    sleep 1; n=$((n + 1))
+  done
+  return 1
+}
+
+# Le BIND d'Ipnoria ne doit plus écouter l'adresse du contrôleur, et rien d'autre ne doit occuper ses ports : contrôlé AVANT tout démarrage.
+precheck_address() {   # $1 = adresse ; $2 = « fresh » (l'adresse ne doit pas encore exister) | « ours »
+  if ! helper listen-excluded "$BIND_OPTS" "$1" 2>/dev/null; then
+    printf "le serveur DNS d'Ipnoria écoute encore %s : déployez la configuration DNS (la console y a ajouté l'exclusion), puis recommencez" "$1"; return 1
+  fi
+  local p
+  for p in 53 88 389 445 636; do
+    if listening "$1" "$p" tcp; then printf "le port %s/tcp est déjà occupé sur %s ou sur toutes les adresses" "$p" "$1"; return 1; fi
+  done
+  if listening "$1" 53 udp; then printf "le port 53/udp est déjà occupé sur %s ou sur toutes les adresses" "$1"; return 1; fi
+  return 0
+}
+
+cmd_check() {   # $1 = dossier déposé ; sortie = JSON normalisé
+  local d="${1:-}"
+  [[ -d "$d" && ! -L "$d" ]] || ddi_die "dossier de provisionnement absent"
+  local meta; meta="$(helper check-provision "$d/provision.json")" || return 1
+  helper check-password "$d/admin.pw" "$meta" || return 1
+  printf '%s\n' "$meta"
+}
+
+cmd_provision() {   # $1 = dossier déposé (provision.json, admin.pw)
+  local d="${1:-}" meta addr iface cidrs fwd why tmp warn rc=0
+  provisioned && ddi_die "un domaine est déjà provisionné sur ce nœud (désinstaller d'abord)"
+  [[ -e "$SDIR" ]] && ddi_die "le dossier du contrôleur existe déjà ($SDIR) sans domaine complet : le retirer à la main après examen"
+  [[ -x "$SAMBA_BIN" && -d "$SETUP_DIR" ]] || ddi_die "paquets Samba absents (samba, samba-ad-provision)"
+  why="$(node_refusal)" || ddi_die "$why"
+  meta="$(cmd_check "$d")" || return 1
+  addr="$(printf '%s' "$meta" | python3 -c 'import json,sys; print(json.load(sys.stdin)["address"])')"
+  iface="$(main_iface)" || ddi_die "interface réseau principale introuvable"
+  cidrs="$(iface_cidrs "$iface")"
+  [[ -n "$cidrs" ]] || ddi_die "l'interface $iface n'a pas d'adresse IPv4"
+  if printf '%s\n' "$cidrs" | in_subnet "$addr"; then :; else
+    case $? in 2) ddi_die "$addr est déjà l'adresse de l'appliance : le contrôleur doit avoir sa propre adresse" ;; *) ddi_die "$addr n'est pas dans un réseau de l'interface $iface ($(printf '%s' "$cidrs" | tr '\n' ' '))" ;; esac
+  fi
+  addr_present "$addr" && ddi_die "$addr est déjà posée sur ce nœud : choisir une adresse libre"
+  [[ "$(vip_address)" != "$addr" ]] || ddi_die "$addr est l'adresse virtuelle du cluster"
+  if command -v "$ARPING" >/dev/null 2>&1; then
+    if ! "$ARPING" -D -q -c 2 -w 3 -I "$iface" "$addr" >/dev/null 2>&1; then ddi_die "$addr répond déjà sur le réseau (détection de doublon) : choisir une adresse libre"; fi
+  else warn=" (doublon d'adresse non vérifié : arping absent)"; fi
+  fwd="$(main_address "$iface" "$addr")" || fwd=""
+  why="$(precheck_address "$addr")" || ddi_die "$why"
+
+  # dossier neuf, root seul ; la description (sans secret) est écrite avant samba-tool pour l'unité et le rendu
+  install -d -m 0700 "$SDIR"; install -d -m 0700 "$SDIR/etc"; install -d -m 0750 "$LOGDIR"; install -d -m 0755 "$SRUN"
+  tmp="$(mktemp "$SDIR/etc/.meta.XXXXXX")"
+  printf '%s' "$meta" | IFACE="$iface" python3 -c 'import json,os,sys,time; d=json.load(sys.stdin); d["iface"]=os.environ["IFACE"]; d["at"]=int(time.time()); print(json.dumps(d, sort_keys=True))' > "$tmp"
+  mv -f "$tmp" "$META"
+  rm -f "$SDIR/etc/smb.conf"
+  log "provisionnement du domaine $(meta_get realm) (contrôleur $(meta_get dc), $addr sur $iface)"
+  local out
+  if ! out="$(helper provision "$META" "$d/admin.pw" "$SDIR" "$SRUN" "$LOGDIR" "$fwd" 2>&1)"; then
+    log "échec du provisionnement : $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+    rm -rf "$SDIR"
+    ddi_die "échec de samba-tool domain provision : $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+  fi
+  # smb.conf réécrit par root à partir des seules valeurs validées (celui de samba-tool est remplacé), puis contrôlé
+  tmp="$(mktemp "$SDIR/etc/.conf.XXXXXX")"
+  helper render-conf "$META" "$SDIR" "$SRUN" "$LOGDIR" "$fwd" > "$tmp" || { rm -f "$tmp"; rm -rf "$SDIR"; ddi_die "rendu de smb.conf impossible"; }
+  chmod 0644 "$tmp"; mv -f "$tmp" "$CONF"
+  install -d -m 0700 "$SDIR/cache" "$SDIR/state"     # samba-tool ne crée pas toujours le dossier de cache d'un « targetdir »
+  if command -v testparm >/dev/null 2>&1 && ! testparm -s "$CONF" >/dev/null 2>&1; then rm -rf "$SDIR"; ddi_die "smb.conf refusé par testparm"; fi
+  cmd_start_inner "$addr" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    "$SYSCTL" disable --now "$SERVICE" >/dev/null 2>&1 || true
+    cmd_net_down || true
+    rm -rf "$SDIR"
+    ddi_die "le contrôleur n'a pas démarré : provisionnement annulé"
+  fi
+  printf 'Domaine %s créé : contrôleur %s en service sur %s.%s%s' "$(meta_get realm)" "$(meta_get dc)" "$addr" "$(fw_samba "$addr" "$(meta_nets)")" "${warn:-}"
+}
+
+cmd_start_inner() {   # $1 = adresse ; démarre et attend LDAPS + Kerberos
+  "$SYSCTL" enable "$SERVICE" >/dev/null 2>&1 || true
+  "$SYSCTL" restart "$SERVICE" >/dev/null 2>&1 || { log "le service $SERVICE ne démarre pas"; return 1; }
+  wait_ready "$1" || { log "LDAPS / Kerberos absents sur $1 après ${READY_WAIT} s"; return 1; }
+}
+cmd_start() {
+  provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
+  local why a; why="$(node_refusal)" || ddi_die "$why"
+  a="$(meta_get address)"
+  if [[ "$(svc_state is-active)" = true ]] && wait_ready "$a"; then printf 'Contrôleur déjà en service.%s' "$(fw_samba "$a" "$(meta_nets)")"; return 0; fi
+  if ! addr_present "$a"; then why="$(precheck_address "$a")" || ddi_die "$why"; fi
+  cmd_start_inner "$a" || ddi_die "le contrôleur n'a pas démarré (voir le journal du service)"
+  printf 'Contrôleur en service sur %s.%s' "$a" "$(fw_samba "$a" "$(meta_nets)")"
+}
+cmd_stop() {
+  "$SYSCTL" disable --now "$SERVICE" >/dev/null 2>&1 || true
+  cmd_net_down || true
+  local a=""; provisioned && a="$(meta_get address 2>/dev/null || true)"
+  printf 'Contrôleur arrêté.%s' "$(fw_samba "$a" "")"
+}
+cmd_nets() {   # $1 = dossier (nets.json)
+  provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
+  local d="${1:-}" nets tmp; [[ -d "$d" && ! -L "$d" ]] || ddi_die "dossier absent"
+  nets="$(helper check-nets "$d/nets.json")" || return 1
+  tmp="$(mktemp "$SDIR/etc/.meta.XXXXXX")"
+  NETS="$nets" python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); d["nets"]=os.environ["NETS"].split(","); print(json.dumps(d, sort_keys=True))' "$META" > "$tmp"
+  mv -f "$tmp" "$META"
+  if [[ "$(svc_state is-active)" = true ]]; then printf 'Réseaux clients mis à jour.%s' "$(fw_samba "$(meta_get address)" "$nets")"; else printf 'Réseaux clients enregistrés (contrôleur arrêté : le pare-feu reste fermé).'; fi
+}
+purge_trash() { [[ -d "$TRASH" ]] && find "$TRASH" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null || true; }
+cmd_uninstall() {   # $1 = dossier (confirm.json)
+  provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
+  local d="${1:-}" realm dest; [[ -d "$d" && ! -L "$d" ]] || ddi_die "confirmation absente"
+  realm="$(meta_get realm)"
+  helper check-confirm "$d/confirm.json" "$realm" || return 1
+  cmd_stop >/dev/null || true
+  install -d -m 0700 "$TRASH"
+  dest="$TRASH/$(date -u +%Y%m%dT%H%M%SZ)-$realm"
+  mv "$SDIR" "$dest"
+  chmod 0700 "$dest"
+  printf 'Contrôleur supprimé : le domaine %s est mis de côté 14 jours (%s), puis effacé.' "$realm" "$dest"
+}
+
+# ---- Demande de la console (sans privilège) : revalidée ici en totalité ----
+# Format : {"action":"provision"|"start"|"stop"|"status"|"nets"|"uninstall"} ; fichiers dans samba-in/ selon l'action
+cmd_request() {
+  IN_REQUEST=1
+  local rq="$GEN/.samba-request" ind="$GEN/samba-in" raw="" action="" out="" rc=0 ok=false why=""
+  [[ -e "$rq" || -L "$rq" ]] || return 0
+  if [[ -f "$rq" && ! -L "$rq" ]]; then raw="$(head -c 4096 "$rq")"; fi
+  rm -f "$rq"
+  action="$(RAW="$raw" python3 - <<'PY' 2>/dev/null || true
+import json, os
+try: d = json.loads(os.environ["RAW"])
+except Exception: raise SystemExit(0)
+if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "start", "stop", "status", "nets", "uninstall"): print(d["action"])
+PY
+)"
+  [[ -d "$ind" && ! -L "$ind" ]] || ind=""
+  case "$action" in provision|start|nets|uninstall) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
+  [[ "$rc" -ne 0 ]] || case "$action" in
+    provision) if [[ -n "$ind" ]]; then out="$( ( cmd_provision "$ind" ) 2>&1)" || rc=$?; else out="dossier de provisionnement non déposé"; rc=1; fi ;;
+    start) out="$( ( cmd_start ) 2>&1)" || rc=$? ;;
+    stop) out="$( ( cmd_stop ) 2>&1)" || rc=$? ;;
+    nets) if [[ -n "$ind" ]]; then out="$( ( cmd_nets "$ind" ) 2>&1)" || rc=$?; else out="réseaux non déposés"; rc=1; fi ;;
+    uninstall) if [[ -n "$ind" ]]; then out="$( ( cmd_uninstall "$ind" ) 2>&1)" || rc=$?; else out="confirmation non déposée"; rc=1; fi ;;
+    status) out="état publié" ;;
+    *) out="demande invalide"; rc=1 ;;
+  esac
+  # le mot de passe déposé ne reste jamais sur le disque, même en cas de refus
+  if [[ -e "$GEN/samba-in" || -L "$GEN/samba-in" ]]; then
+    if [[ -d "$GEN/samba-in" && ! -L "$GEN/samba-in" ]]; then find "$GEN/samba-in" -type f -exec shred -u {} + 2>/dev/null || true; fi
+    rm -rf "$GEN/samba-in"
+  fi
+  [[ "$rc" -eq 0 ]] && ok=true
+  out="$(printf '%s' "$out" | tr '\n\r' '  ' | sed -e 's/ddibuntu-samba: //g' -e 's/ddibuntu: //g' -e 's/samba-helper: //g')"
+  log "demande de la console (${action:-invalide}) : ${out:-ok}"
+  publish_result "${action:-invalide}" "$ok" "$out"
+  purge_trash
+  cmd_status || true
+  [[ "$ok" = true ]]
+}
+
+# validation seule : aucun effet (tests, diagnostic)
+if [[ "${1:-}" = check ]]; then cmd_check "${2:-}"; exit $?; fi
+[[ "$(id -u)" -eq 0 ]] || ddi_die "à lancer en root"
+# l'unité pose et retire l'adresse pendant qu'une demande (qui détient le verrou) la démarre : pas de verrou ici
+if [[ "${1:-}" = net-up ]]; then cmd_net_up; exit $?; fi
+if [[ "${1:-}" = net-down ]]; then cmd_net_down; exit $?; fi
+exec 9>"${DDI_SAMBA_LOCK:-/run/ddibuntu-samba.lock}"
+flock -w 120 9 || ddi_die "une autre demande Samba est en cours depuis plus de 2 minutes"
+cmd="${1:-}"; [[ $# -gt 0 ]] && shift
+case "$cmd" in
+  provision) cmd_provision "${1:-}"; echo; cmd_status ;;
+  start) cmd_start; echo; cmd_status ;;
+  stop) cmd_stop; echo; cmd_status ;;
+  nets) cmd_nets "${1:-}"; echo; cmd_status ;;
+  uninstall) cmd_uninstall "${1:-}"; echo; cmd_status ;;
+  status) cmd_status ;;
+  request) cmd_request ;;
+  *) usage >&2; exit 2 ;;
+esac

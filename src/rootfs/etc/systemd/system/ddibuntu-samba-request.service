@@ -1,0 +1,10 @@
+[Unit]
+Description=Ipnoria : demande de contrôleur de domaine de la console (validée par root)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ddibuntu-samba request
+# le provisionnement d'un domaine et le premier démarrage du contrôleur prennent une à deux minutes
+TimeoutStartSec=600
+PrivateTmp=yes
+ProtectHome=yes

@@ -1,0 +1,226 @@
+<script setup lang="ts">
+// Annuaire — contrôleur de domaine Samba AD hébergé par CE nœud (B2.0 : un contrôleur, domaine neuf). Parcours en trois étapes :
+// réserver le domaine et l'adresse dédiée du contrôleur, déployer la configuration DNS (le BIND d'Ipnoria cesse d'écouter cette adresse),
+// créer le domaine. Le service est piloté par root (ddibuntu-samba) à partir d'une demande déposée par la console : après chaque action on
+// attend la publication du résultat. Le mot de passe de l'administrateur du domaine n'est montré qu'une fois et n'est jamais conservé.
+const { t } = useT(); const api = useApi(); const toast = useToast(); const { ask } = useConfirm(); const fmt = useFmt()
+const { isAdmin } = useRole()
+
+const data = ref<any>(null), busy = ref(''), err = ref('')
+const status = computed(() => data.value?.status ?? null)
+const settings = computed(() => data.value?.settings ?? null)
+const result = computed(() => data.value?.result ?? null)
+const provisioned = computed(() => !!status.value?.provisioned)
+const waiting = computed(() => !!busy.value || !!data.value?.requestPending)
+async function load() { try { data.value = await api.call('GET', '/samba', undefined, { silent: true }) } catch (e: any) { err.value = e?.info?.message ?? '' } }
+async function settle() {   // attend que root ait traité la demande (le résultat est publié, la demande disparaît) : 4 minutes au plus
+  for (let i = 0; i < 160; i++) { await new Promise((r) => setTimeout(r, 1500)); await load(); if (!data.value?.requestPending) return }
+}
+async function run(kind: string, fn: () => Promise<unknown>, wait = true) {
+  if (waiting.value) return
+  busy.value = kind; err.value = ''
+  try { await fn(); if (wait) { toast.add({ title: t('samba.sent'), color: 'success' }); await settle() } else await load() }
+  catch (e: any) { err.value = e?.info?.message ?? t('err.internal') } finally { busy.value = '' }
+}
+
+// ---- Étape 1 : réservation ----
+const form = reactive({ realm: '', netbios: '', dc: '', address: '', nets: '' })
+const split = (v: string) => v.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean)
+watch(settings, (s) => { if (s) Object.assign(form, { realm: s.realm, netbios: s.netbios, dc: s.dc, address: s.address, nets: s.nets.join(', ') }) }, { immediate: true })
+function suggestNetbios() { if (!form.netbios && form.realm) form.netbios = (form.realm.split('.')[0] ?? '').toUpperCase().slice(0, 15) }
+const reserve = () => run('reserve', async () => {
+  await api.call('PUT', '/samba/settings', { realm: form.realm, netbios: form.netbios, dc: form.dc, address: form.address, nets: split(form.nets), level: '2016' })
+  toast.add({ title: t('samba.reserved'), color: 'success' })
+}, false)
+async function release() {
+  if (!(await ask(t('samba.release_title'), t('samba.release_body'), true))) return
+  await run('release', () => api.call('DELETE', '/samba/settings'), false)
+}
+
+// ---- Étape 2 : déploiement DNS (toute la configuration en attente part avec) ----
+async function deployDns() {
+  if (!(await ask(t('samba.dns_title'), t('samba.dns_body'), false))) return
+  await run('dns', async () => {
+    const r: any = await api.call('POST', '/system/apply', { deploy: true })
+    if (!r?.deployed) throw Object.assign(new Error('apply'), { info: { message: t('samba.dns_failed') } })
+    await new Promise((res) => setTimeout(res, 3000))   // le rechargement de BIND par root est asynchrone
+  }, false)
+}
+
+// ---- Étape 3 : création du domaine ----
+const pw = reactive({ text: '', show: false })
+const shown = reactive({ open: false, password: '' })
+async function provision() {
+  if (!(await ask(t('samba.provision_title'), t('samba.provision_body', { realm: settings.value?.realm ?? '', address: settings.value?.address ?? '' }), false))) return
+  await run('provision', async () => {
+    const r: any = await api.call('POST', '/samba/provision', { password: pw.text || null })
+    pw.text = ''
+    if (r?.password) Object.assign(shown, { open: true, password: r.password })
+  })
+}
+async function copy(v: string) { try { await navigator.clipboard.writeText(v); toast.add({ title: t('common.copied'), color: 'success' }) } catch { /* presse-papiers indisponible */ } }
+
+// ---- Exploitation ----
+async function stop() { if (await ask(t('samba.stop_title'), t('samba.stop_body'), true)) await run('stop', () => api.call('POST', '/samba/stop', {})) }
+const start = () => run('start', () => api.call('POST', '/samba/start', {}))
+const refresh = () => run('refresh', () => api.call('POST', '/samba/refresh', {}))
+const netsEdit = ref('')
+watch(status, (s) => { if (s?.domain && !netsEdit.value) netsEdit.value = s.domain.nets.join(', ') }, { immediate: true })
+const saveNets = () => run('nets', () => api.call('PUT', '/samba/nets', { nets: split(netsEdit.value) }))
+const un = reactive({ open: false, realm: '' })
+async function uninstall() {
+  un.open = false
+  await run('uninstall', () => api.call('POST', '/samba/uninstall', { realm: un.realm }))
+  un.realm = ''
+}
+
+const LEVELS: Record<number, string> = { 2: '2003', 3: '2008', 4: '2008 R2', 5: '2012', 6: '2012 R2', 7: '2016' }
+const lvl = (n: number | null | undefined) => (n == null ? '—' : LEVELS[n] ?? String(n))
+const rolesHere = computed(() => { const d = status.value?.directory; return d ? Object.values(d.fsmo).filter((v) => v === d.me).length : 0 })
+const state = computed(() => {
+  const s = status.value
+  if (!s) return { color: 'neutral', label: t('samba.never') }
+  if (!s.installed) return { color: 'warning', label: t('samba.absent') }
+  if (!s.provisioned) return { color: 'neutral', label: t('samba.none') }
+  if (s.active && s.listening.ldaps) return { color: 'success', label: t('samba.running') }
+  if (s.active) return { color: 'warning', label: t('samba.starting') }
+  return { color: 'neutral', label: t('samba.stopped') }
+})
+const resultText = computed(() => (result.value ? `${result.value.ok ? '✔' : '✖'} ${result.value.message}` : ''))
+
+await load()
+let poll: ReturnType<typeof setInterval> | undefined
+onMounted(() => { poll = setInterval(() => { if (!document.hidden && !busy.value) void load() }, 10000) })
+onBeforeUnmount(() => { if (poll) clearInterval(poll) })
+</script>
+
+<template>
+  <div class="flex flex-col gap-3">
+    <p class="text-sm text-muted">{{ t('samba.intro') }}</p>
+    <UAlert v-if="!isAdmin" color="neutral" variant="subtle" icon="i-lucide-lock" :title="t('samba.admin_only')" />
+    <UAlert v-if="data?.witness" color="neutral" variant="subtle" icon="i-lucide-scale" :title="t('samba.witness')" data-test="samba-witness" />
+    <UAlert v-if="data?.otherNode" color="info" variant="subtle" icon="i-lucide-server" :title="t('samba.other_node', { node: settings?.node ?? '?' })" data-test="samba-other-node" />
+    <UAlert v-if="status && !status.installed" color="warning" variant="subtle" icon="i-lucide-package-x" :title="t('samba.absent_title')" :description="t('samba.absent_body')" data-test="samba-absent" />
+    <UAlert v-if="status?.provisioned && status.cveFixed === false" color="error" variant="subtle" icon="i-lucide-shield-alert" :title="t('samba.cve_title')" :description="t('samba.cve_body', { version: status.version, min: status.cveMin })" data-test="samba-cve" />
+
+    <UCard>
+      <template #header>
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-medium">{{ t('samba.state') }}</span>
+          <UBadge :color="(state.color as any)" variant="subtle" :label="state.label" data-test="samba-state" />
+        </div>
+      </template>
+      <dl v-if="status?.provisioned && status.domain" class="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-3 text-sm" data-test="samba-domain">
+        <div><dt class="text-muted">{{ t('samba.realm') }}</dt><dd class="font-mono">{{ status.domain.realm }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.netbios') }}</dt><dd class="font-mono">{{ status.domain.netbios }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.dc') }}</dt><dd class="font-mono">{{ status.domain.dc }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.address') }}</dt><dd class="font-mono">{{ status.domain.address }} <span class="text-dimmed">({{ status.domain.iface }})</span></dd></div>
+        <div><dt class="text-muted">{{ t('samba.levels') }}</dt><dd data-test="samba-levels">{{ t('samba.levels_value', { d: lvl(status.directory?.domainLevel), f: lvl(status.directory?.forestLevel) }) }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.schema') }}</dt><dd class="num">{{ status.directory?.schema ?? '—' }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.fsmo') }}</dt><dd>{{ t('samba.fsmo_value', { n: rolesHere }) }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.objects') }}</dt><dd>{{ t('samba.objects_value', { u: status.directory?.users ?? 0, c: status.directory?.computers ?? 0, g: status.directory?.gpos ?? 0 }) }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.version') }}</dt><dd class="font-mono text-xs">{{ status.version || '—' }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.listening') }}</dt><dd>{{ ['ldaps', 'kerberos', 'dns'].filter((k) => status.listening[k]).map((k) => t(`samba.port_${k}`)).join(', ') || '—' }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.bind') }}</dt><dd>{{ status.bindExcluded === true ? t('samba.bind_ok') : status.bindExcluded === false ? t('samba.bind_ko') : '—' }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.read_at') }}</dt><dd>{{ fmt.dateTime(status.at * 1000) }}</dd></div>
+      </dl>
+      <p v-else class="text-sm text-muted">{{ t('samba.none_hint') }}</p>
+      <p v-if="result" class="text-xs mt-3" :class="result.ok ? 'text-muted' : 'text-error'" data-test="samba-result">{{ t('samba.last') }} {{ fmt.dateTime(result.at * 1000) }} — {{ resultText }}</p>
+      <p v-if="data?.requestPending" class="text-xs text-muted mt-2" role="status"><UIcon name="i-lucide-loader-circle" class="animate-spin align-middle" /> {{ t('samba.pending') }}</p>
+      <p v-if="err" class="text-sm text-error mt-2" role="alert">{{ err }}</p>
+      <div v-if="isAdmin && provisioned" class="flex flex-wrap gap-2 mt-4">
+        <UButton icon="i-lucide-play" :label="t('samba.start')" :loading="busy === 'start'" :disabled="waiting || status?.active" data-test="samba-start" @click="start" />
+        <UButton icon="i-lucide-power" color="neutral" variant="outline" :label="t('samba.stop')" :loading="busy === 'stop'" :disabled="waiting || !status?.active" data-test="samba-stop" @click="stop" />
+        <UButton icon="i-lucide-refresh-cw" color="neutral" variant="outline" :label="t('samba.refresh')" :loading="busy === 'refresh'" :disabled="waiting" data-test="samba-refresh" @click="refresh" />
+        <UButton icon="i-lucide-trash-2" color="error" variant="outline" :label="t('samba.uninstall')" :disabled="waiting" data-test="samba-uninstall" @click="un.open = true" />
+      </div>
+    </UCard>
+
+    <UCard v-if="isAdmin && provisioned">
+      <template #header><span class="font-medium">{{ t('samba.nets') }}</span></template>
+      <p class="text-sm text-muted mb-3">{{ t('samba.nets_help') }}</p>
+      <div class="flex flex-wrap gap-2 items-end">
+        <UFormField :label="t('samba.nets_label')" class="flex-1 min-w-64"><UInput v-model="netsEdit" class="w-full font-mono" placeholder="10.10.0.0/16, 192.168.1.0/24" data-test="samba-nets" /></UFormField>
+        <UButton icon="i-lucide-save" :label="t('common.save')" :loading="busy === 'nets'" :disabled="waiting" data-test="samba-nets-save" @click="saveNets" />
+      </div>
+    </UCard>
+
+    <template v-if="isAdmin && !provisioned && !data?.witness">
+      <UCard data-test="samba-step1">
+        <template #header><span class="font-medium">{{ t('samba.step1') }}</span></template>
+        <p class="text-sm text-muted mb-3">{{ t('samba.step1_help') }}</p>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <UFormField :label="t('samba.realm')" :help="t('samba.realm_hint')" required><UInput v-model="form.realm" class="w-full font-mono" placeholder="corp.example.test" :disabled="!!settings" data-test="samba-realm" @blur="suggestNetbios" /></UFormField>
+          <UFormField :label="t('samba.netbios')" :help="t('samba.netbios_hint')" required><UInput v-model="form.netbios" class="w-full font-mono" placeholder="CORP" :disabled="!!settings" data-test="samba-netbios" /></UFormField>
+          <UFormField :label="t('samba.dc')" :help="t('samba.dc_hint')" required><UInput v-model="form.dc" class="w-full font-mono" placeholder="dc1" :disabled="!!settings" data-test="samba-dc" /></UFormField>
+          <UFormField :label="t('samba.address')" :help="t('samba.address_hint')" required><UInput v-model="form.address" class="w-full font-mono" placeholder="192.0.2.50" :disabled="!!settings" data-test="samba-address" /></UFormField>
+          <UFormField :label="t('samba.nets_label')" :help="t('samba.nets_hint')" required class="sm:col-span-2"><UInput v-model="form.nets" class="w-full font-mono" placeholder="192.0.2.0/24" :disabled="!!settings" data-test="samba-form-nets" /></UFormField>
+        </div>
+        <p class="text-xs text-dimmed mt-3">{{ t('samba.level_note') }}</p>
+        <div class="flex flex-wrap gap-2 mt-4">
+          <UButton v-if="!settings" icon="i-lucide-bookmark-check" :label="t('samba.reserve')" :loading="busy === 'reserve'" :disabled="waiting" data-test="samba-reserve" @click="reserve" />
+          <UButton v-else icon="i-lucide-bookmark-x" color="neutral" variant="outline" :label="t('samba.release')" :loading="busy === 'release'" :disabled="waiting || data?.otherNode" data-test="samba-release" @click="release" />
+        </div>
+      </UCard>
+
+      <UCard v-if="settings && !data?.otherNode" data-test="samba-step2">
+        <template #header>
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-medium">{{ t('samba.step2') }}</span>
+            <UBadge :color="data?.dns?.reservationDeployed ? 'success' : 'warning'" variant="subtle" :label="data?.dns?.reservationDeployed ? t('samba.dns_done') : t('samba.dns_todo')" data-test="samba-dns-state" />
+          </div>
+        </template>
+        <p class="text-sm text-muted mb-3">{{ t('samba.step2_help', { address: settings.address }) }}</p>
+        <UButton icon="i-lucide-rocket" :color="data?.dns?.reservationDeployed ? 'neutral' : 'primary'" :variant="data?.dns?.reservationDeployed ? 'outline' : 'solid'" :label="t('samba.dns_deploy')" :loading="busy === 'dns'" :disabled="waiting" data-test="samba-dns-deploy" @click="deployDns" />
+      </UCard>
+
+      <UCard v-if="settings && !data?.otherNode" data-test="samba-step3">
+        <template #header><span class="font-medium">{{ t('samba.step3') }}</span></template>
+        <p class="text-sm text-muted mb-3">{{ t('samba.step3_help') }}</p>
+        <UFormField :label="t('samba.password')" :help="t('samba.password_hint')">
+          <UInput v-model="pw.text" :type="pw.show ? 'text' : 'password'" class="w-full font-mono" autocomplete="new-password" data-test="samba-password">
+            <template #trailing><UButton size="xs" color="neutral" variant="link" :icon="pw.show ? 'i-lucide-eye-off' : 'i-lucide-eye'" :aria-label="t('samba.password_toggle')" @click="pw.show = !pw.show" /></template>
+          </UInput>
+        </UFormField>
+        <div class="flex flex-wrap gap-2 mt-4">
+          <UButton icon="i-lucide-building-2" :label="t('samba.provision')" :loading="busy === 'provision'" :disabled="waiting || !data?.dns?.reservationDeployed || !status?.installed" data-test="samba-provision" @click="provision" />
+        </div>
+        <p v-if="!data?.dns?.reservationDeployed" class="text-xs text-warning mt-2">{{ t('samba.provision_needs_dns') }}</p>
+      </UCard>
+    </template>
+
+    <UCard>
+      <template #header><span class="font-medium">{{ t('samba.limits') }}</span></template>
+      <ul class="text-sm text-muted list-disc ps-5 space-y-1">
+        <li>{{ t('samba.limit_one') }}</li>
+        <li>{{ t('samba.limit_sysvol') }}</li>
+        <li>{{ t('samba.limit_dns') }}</li>
+        <li>{{ t('samba.limit_windows') }}</li>
+      </ul>
+    </UCard>
+
+    <UModal v-model:open="shown.open" :title="t('samba.pw_title')" :description="t('samba.pw_desc')" :dismissible="false">
+      <template #body>
+        <div class="flex flex-col gap-3">
+          <p class="text-sm">{{ t('samba.pw_account') }} <code>Administrator</code></p>
+          <div class="flex gap-2 items-center"><code class="flex-1 break-all text-sm" data-test="samba-generated-password">{{ shown.password }}</code><UButton size="xs" icon="i-lucide-copy" color="neutral" variant="outline" :label="t('common.copy')" @click="copy(shown.password)" /></div>
+          <UAlert color="warning" variant="subtle" icon="i-lucide-eye-off" :title="t('samba.pw_once')" />
+          <div class="flex justify-end"><UButton color="neutral" variant="outline" :label="t('common.close')" data-test="samba-pw-close" @click="shown.open = false; shown.password = ''" /></div>
+        </div>
+      </template>
+    </UModal>
+
+    <UModal v-model:open="un.open" :title="t('samba.un_title')" :description="t('samba.un_desc', { realm: status?.domain?.realm ?? '' })">
+      <template #body>
+        <div class="flex flex-col gap-3">
+          <UAlert color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="t('samba.un_warn')" />
+          <UFormField :label="t('samba.un_label')"><UInput v-model="un.realm" class="w-full font-mono" :placeholder="status?.domain?.realm ?? ''" data-test="samba-un-realm" /></UFormField>
+          <div class="flex justify-end gap-2">
+            <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="un.open = false" />
+            <UButton color="error" icon="i-lucide-trash-2" :label="t('samba.uninstall')" :disabled="un.realm.trim().toLowerCase() !== (status?.domain?.realm ?? '#')" data-test="samba-un-confirm" @click="uninstall" />
+          </div>
+        </div>
+      </template>
+    </UModal>
+  </div>
+</template>

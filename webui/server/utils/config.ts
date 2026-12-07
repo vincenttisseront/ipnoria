@@ -44,6 +44,9 @@ export function cfg() {
     radiusAuthLogMaxBytes: Math.max(10_000, num(e.DDI_RADIUS_AUTHLOG_MAX_BYTES, 4_000_000)),
     radiusResultFile: e.DDI_RADIUS_RESULT ?? '/run/ddibuntu/radius-result.json',
     radiusPort: num(e.DDI_RADIUS_PORT, 1812),
+    // contrôleur de domaine Samba AD (ddibuntu-samba, root) : état du contrôleur de CE nœud et résultat de la dernière demande
+    sambaStatusFile: e.DDI_SAMBA_STATUS ?? '/run/ddibuntu/samba-status.json',
+    sambaResultFile: e.DDI_SAMBA_RESULT ?? '/run/ddibuntu/samba-result.json',
     // service PKI (ddibuntu-pki, root) : état de l'instance EJBCA et résultat de la dernière demande
     pkiStatusFile: e.DDI_PKI_STATUS ?? '/run/ddibuntu/pki-status.json',
     pkiResultFile: e.DDI_PKI_RESULT ?? '/run/ddibuntu/pki-result.json',

@@ -23,6 +23,8 @@ export interface DnsSettings {
   rrlEnabled: boolean; rrlResponsesPerSecond: number; rrlWindow: number; rrlSlip: number; rrlLogOnly: boolean; rrlExempt: string[]
   /** Domaine Kerberos configuré par root (ddibuntu-ad) : jamais saisi ici, relu de son état publié. Vide = aucune mise à jour sécurisée possible. */
   kerberosRealm?: string
+  /** Adresses que le BIND ne doit pas écouter (adresse dédiée du contrôleur de domaine Samba AD, réservée dans la console) : jamais saisies ici. */
+  listenExclude?: string[]
 }
 export const DNS_DEFAULTS: DnsSettings = {
   listenOn: [], allowRecursion: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'], allowQuery: [], forwarders: [],
@@ -45,7 +47,8 @@ export function renderNamedOptions(s: DnsSettings, anyDdns: boolean): string {
     anyDdns ? `include "${s.ddnsKeyFile}";` : '',
     'options {',
     '  directory "/var/cache/bind";',
-    `  listen-on { ${acl(s.listenOn)} };`,
+    // « !adresse; » en tête : le contrôleur de domaine hébergé garde le port 53 de son adresse (le premier élément qui correspond l'emporte)
+    `  listen-on { ${(s.listenExclude ?? []).map((x) => `!${x}; `).join('')}${acl(s.listenOn)} };`,
     `  listen-on-v6 { any; };`,
     '  recursion yes;',
     `  allow-recursion { ${acl(s.allowRecursion, 'none')} };`,

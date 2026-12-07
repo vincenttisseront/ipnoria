@@ -25,7 +25,10 @@ export async function loadViews(): Promise<ViewInfo[]> {
 
 export async function buildConfig(): Promise<{ files: OutFile[]; bumps: Array<{ id: number; serial: number }>; warnings: string[] }> {
   // le domaine Kerberos vient de l'état publié par root, jamais d'un réglage de la console : le rendu ne peut pas diverger de ce que root acceptera
-  const dns: DnsSettings = { ...(await loadDns()), kerberosRealm: (await readAdState())?.realm ?? '' }
+  const samba = await getSetting<{ address?: unknown } | null>('samba', null)
+  // l'adresse réservée au contrôleur de domaine hébergé n'est jamais écoutée par BIND (root refuse de démarrer le contrôleur sinon)
+  const listenExclude = samba && typeof samba.address === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(samba.address) ? [samba.address] : []
+  const dns: DnsSettings = { ...(await loadDns()), kerberosRealm: (await readAdState())?.realm ?? '', listenExclude }
   const warnings: string[] = []
   const views = await loadViews()
   const zones = await query<any>(`select z.id, z.name, z.type, z.masters, z.forwarders, z.allow_transfer, z.ddns_enabled, z.ddns_secure, z.disabled, z.soa_mname, z.soa_rname, z.soa_refresh, z.soa_retry, z.soa_expire,

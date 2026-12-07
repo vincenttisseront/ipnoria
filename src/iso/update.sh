@@ -191,11 +191,14 @@ deploy_files() {
   in_target groupadd -f ddiadmin || { fail "groupe ddiadmin impossible à créer"; return; }
   in_target bash -c 'id ddiconsole >/dev/null 2>&1 || useradd --system --gid ddiconsole --home-dir /var/lib/ddibuntu --shell /usr/sbin/nologin ddiconsole' || { fail "compte ddiconsole impossible"; return; }
   in_target systemctl enable ddibuntu-firstboot.service nftables.service postgresql.service named.service \
-    ddibuntu-db-init.service ddibuntu-console.service ddibuntu-reload.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-radius-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer ddibuntu-cluster-setup.path ddibuntu-backup-request.path ddibuntu-backup.timer ddibuntu-health.timer ddibuntu-selfupdate.path ddibuntu-update-check.timer >/dev/null 2>&1 || { fail "activation des services impossible"; return; }
+    ddibuntu-db-init.service ddibuntu-console.service ddibuntu-reload.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-radius-request.path ddibuntu-samba-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer ddibuntu-cluster-setup.path ddibuntu-backup-request.path ddibuntu-backup.timer ddibuntu-health.timer ddibuntu-selfupdate.path ddibuntu-update-check.timer >/dev/null 2>&1 || { fail "activation des services impossible"; return; }
   # le paquet freeradius (nouveau) s'active seul : il ne doit tourner que sur ordre de la console, jamais avec la configuration du paquet
   [ -d "$TARGET/etc/ddibuntu/radius" ] || in_target systemctl disable freeradius.service >/dev/null 2>&1 || true
   # 0.16.0 : le paquet winbind s'active seul aussi ; RADIUS utilise sa propre unité (ddibuntu-radius-winbind)
   in_target systemctl disable --now winbind.service nmbd.service smbd.service >/dev/null 2>&1 || true
+  # B2.0 : le contrôleur du paquet (samba-ad-dc, posé avec samba) ne doit jamais tourner ; ddibuntu-samba a sa propre unité
+  in_target systemctl disable --now samba-ad-dc.service >/dev/null 2>&1 || true
+  in_target systemctl mask samba-ad-dc.service >/dev/null 2>&1 || true
   # dépôt des sauvegardes : propriété de postgres (l'archivage des journaux WAL s'y écrit sous ce compte)
   mkdir -p "$TARGET/var/lib/ddibuntu/backup/base" "$TARGET/var/lib/ddibuntu/backup/wal"
   in_target chown -R postgres:postgres /var/lib/ddibuntu/backup 2>/dev/null || say "avertissement : dépôt de sauvegarde non attribué à postgres (sera corrigé par le minuteur)"

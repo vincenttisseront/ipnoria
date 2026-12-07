@@ -113,6 +113,18 @@ La PKI est **EJBCA Community** (image officielle `keyfactor/ejbca-ce`, Podman + 
 | 22b | 0.17.1 | **Ce qui attend un déploiement est affiché clairement** : bandeau sur tous les onglets (quoi : clients, certificats, règles), pastilles sur les onglets, bouton « Déployer » orange, empreintes par morceau (`radius_deploy_pushed`) | ✅ 0.17.1 (e2e) |
 | 23 | 0.18.0 | **Certificats de postes émis par la DDI, sans AD CS** : point d'enrôlement authentifié par Kerberos (SPN + keytab de la DDI, SPNEGO côté console), script PowerShell déployé par GPO, autorisation par groupe AD, limitation de débit et journal ; l'identité vient du compte Kerberos authentifié, jamais de la requête ; certificats émis par EJBCA ; renouvellement et révocation depuis la console. Les certificats déjà émis par AD CS restent valides mais la DDI ne peut pas les révoquer pendant la transition | ✅ 0.18.0 (e2e réel Samba AD ; **poste Windows réel non essayé**) |
 
+## Remplacement d'Active Directory : contrôleur de domaine Samba AD hébergé (demande du 2026-12-07)
+Objectif : sortir de Microsoft côté serveurs (AD, AD CS, NPS), les postes Windows restent joints au domaine. Voie retenue : **Samba AD** (paquet d'Ubuntu, pour rester compatible avec l'appliance), un contrôleur par nœud de données, aucun sur l'arbitre. Le contrôleur a **sa propre adresse** : le BIND d'Ipnoria garde le port 53 de l'adresse principale et exclut celle du contrôleur de `listen-on`. Détail : `docs/SAMBA-AD.md`.
+
+| # | Itération | Évolution | État |
+|---|---|---|---|
+| 1 | B1 | Rapport de compatibilité de la source (lecture seule) : niveaux, schéma, postes par système, GPO, LAPS / BitLocker, rôles | ⬜ |
+| 2 | B2.0 | Un contrôleur, **domaine neuf** au niveau 2016 (schéma 88) : réservation (domaine, adresse dédiée, réseaux), exclusion de l'adresse dans BIND, création (`ddibuntu-samba`, mot de passe jamais en ligne de commande ni conservé), adresse posée par l'unité, pare-feu limité à l'adresse et aux réseaux déclarés, état (niveaux, schéma, rôles, ports, révision du paquet et correctif CVE-2026-58221), arrêt, démarrage, désinstallation confirmée (domaine mis de côté 14 jours) | 🟡 écrite et testée sur banc (`b47`, `e2e-iter65`, `unit-samba`) ; **aucun poste Windows essayé** ; non livrée |
+| 3 | B2.1 | Second contrôleur (jonction du nœud 2), santé de la réplication, transfert et reprise des rôles | ⬜ |
+| 4 | B2.2 | Jonction à un domaine existant (Samba, puis Windows après essai sur copie) | ⬜ |
+| 5 | B3 | SYSVOL : copie à sens unique (SSH restreint, `rrsync -ro`), détection de conflit, contrôle de dérive | ⬜ |
+| 6 | B4 | DNS et DHCP : renvoi BIND ↔ Samba, options DHCP, zones inverses | ⬜ |
+
 ## Série 0.10.x — gestion complète DNS ↔ IPAM ↔ DHCP (validée le 2026-11-13)
 Dix évolutions, une version chacune, chacune testée (unitaires, e2e, batteries réelles) avant publication. Ordre retenu : les deux plus rentables d'abord, puis celles qui s'appuient dessus.
 | # | Version | Évolution | État |
