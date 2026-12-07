@@ -94,9 +94,9 @@ docs/                    architecture, installation, tests, publication
 
 Principes de travail : une fonction n'est « faite » que si un test réel l'a prouvée ; un test qui échoue est d'abord soupçonné d'être faux, puis vérifié ; aucune donnée réelle (messages, clients, secrets) dans les tests.
 
-## Cluster (en construction — itération 5 sur 6)
+## Cluster
 
-Deux nœuds de données + un arbitre, sur un réseau dédié (tous les nœuds de données portent les données ; l'arbitre n'est qu'un membre etcd sans données, facultatif, mais **sans lui un cluster à deux nœuds ne tolère aucune panne** : la perte d'un nœud fait perdre le quorum) ; architecture et décisions : [docs/ARCHITECTURE-CLUSTER.md](docs/ARCHITECTURE-CLUSTER.md).
+Deux nœuds de données + un arbitre, sur un réseau dédié (tous les nœuds de données portent les données ; l'arbitre n'est qu'un membre etcd sans données, facultatif, mais **sans lui un cluster à deux nœuds ne tolère aucune panne** : la perte d'un nœud fait perdre le quorum). Le quorum est unique et partagé : c'est la majorité des membres votants d'etcd, et Patroni n'y élit qu'**un seul** primaire PostgreSQL à la fois ; un nœud isolé de la majorité perd son rôle de primaire et n'accepte plus d'écriture. Le comportement lors de vraies coupures réseau entre machines n'est pas encore démontré en conditions réelles (section « Limites et points non éprouvés ») ; architecture et décisions : [docs/ARCHITECTURE-CLUSTER.md](docs/ARCHITECTURE-CLUSTER.md).
 
 ```
 # nœud 1 (celui qui porte déjà la base)

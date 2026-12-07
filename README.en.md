@@ -95,9 +95,9 @@ docs/                    architecture, installation, tests, release (in French)
 
 Working principles: a feature is only "done" when a real test has proven it; a failing test is first suspected of being wrong, then verified; no real data (messages, customers, secrets) in tests.
 
-## Cluster (under construction — iteration 5 of 6)
+## Cluster
 
-Two data nodes + a witness, on a dedicated network (every data node holds the data; the witness is just an etcd member without data, optional, but **without it a two-node cluster tolerates no failure**: losing one node loses the quorum); architecture and decisions: [docs/ARCHITECTURE-CLUSTER.md](docs/ARCHITECTURE-CLUSTER.md).
+Two data nodes + a witness, on a dedicated network (every data node holds the data; the witness is just an etcd member without data, optional, but **without it a two-node cluster tolerates no failure**: losing one node loses the quorum). There is one shared quorum: the majority of etcd's voting members, and Patroni elects **a single** PostgreSQL primary through it; a node cut off from the majority loses the primary role and accepts no writes. Behaviour under real network cuts between machines is not yet demonstrated under real conditions (section "Limites et points non éprouvés", in French); architecture and decisions: [docs/ARCHITECTURE-CLUSTER.md](docs/ARCHITECTURE-CLUSTER.md).
 
 ```
 # node 1 (the one that already holds the database)
