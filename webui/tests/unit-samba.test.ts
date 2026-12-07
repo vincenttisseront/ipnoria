@@ -140,3 +140,60 @@ describe('named.conf.options : exclusion de l\'adresse du contrôleur', () => {
     expect(spawnSync('python3', ['-I', HELPER, 'listen-excluded', f, '10.77.5.50']).status).toBe(1)
   })
 })
+
+describe('B2.1 : plusieurs contrôleurs', () => {
+  const S = { realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: ['10.77.5.0/24'], level: '2016', node: 'n1', at: 1, generation: 1 }
+  it('toutes les adresses réservées sont exclues, sans doublon ni valeur piégée', () => {
+    expect(s.reservedAddresses(null)).toEqual([])
+    expect(s.reservedAddresses({ ...S, members: [{ node: 'n2', dc: 'dc2', address: '10.77.5.51', nets: [], at: 1, generation: 2 }, { node: 'n3', dc: 'dc3', address: '10.77.5.51; any', nets: [], at: 1, generation: 3 }] }))
+      .toEqual(['10.77.5.50', '10.77.5.51'])
+  })
+  it('memberBody : nœud, nom et adresse validés', () => {
+    expect(s.memberBody.safeParse({ node: 'n2', dc: 'DC2', address: '10.77.5.51' }).success).toBe(true)
+    for (const bad of [{ node: 'N2' }, { node: '../x' }, { dc: 'dc 2' }, { address: '127.0.0.1' }, { nets: ['0.0.0.0/0'] }, { extra: 1 }])
+      expect(s.memberBody.safeParse({ node: 'n2', dc: 'dc2', address: '10.77.5.51', ...bad }).success).toBe(false)
+  })
+  it('mot de passe d\'un compte existant : pas de complexité, mais aucun caractère de contrôle (comme root)', () => {
+    expect(s.existingPassword.safeParse('court').success).toBe(true)
+    expect(s.existingPassword.safeParse('a\tb').success).toBe(false)
+    expect(s.existingPassword.safeParse('').success).toBe(false)
+  })
+})
+
+describe('B2.1 : krb5.conf et /etc/hosts écrits par root', () => {
+  const meta = { realm: 'corp.example.test', netbios: 'CORP', dc: 'dc2', address: '10.77.5.51', nets: ['10.77.5.0/24'], level: '2016' }
+  const peersFile = (peers: unknown[]) => { const f = join(TMP, 'peers.json'); writeFileSync(f, JSON.stringify({ peers })); return f }
+  const metaFile = () => { const f = join(TMP, 'meta.json'); writeFileSync(f, JSON.stringify(meta)); return f }
+  const G1 = '5dbf7308-4397-427c-9543-b1dc980b48b6', G2 = '16ab0e91-846b-4ba3-9ca7-e3ababa6fd23'
+  it('krb5.conf : KDC du contrôleur local d\'abord (même absent du DNS), puis les pairs ; aucune recherche DNS', () => {
+    const r = spawnSync('python3', ['-I', HELPER, 'render-krb5', metaFile(), peersFile([{ fqdn: 'dc1.corp.example.test', guid: G1, addresses: ['10.77.5.50'] }, { fqdn: 'dc2.corp.example.test', guid: G2, addresses: [] }])], { encoding: 'utf8' })
+    expect(r.status).toBe(0)
+    expect(r.stdout.match(/kdc = [0-9.]+/g)).toEqual(['kdc = 10.77.5.51', 'kdc = 10.77.5.50'])
+    expect(r.stdout).toContain('dns_lookup_kdc = false')
+    expect(r.stdout).toContain('default_realm = CORP.EXAMPLE.TEST')
+  })
+  it('krb5.conf : pair piégé ignoré (nom hors du domaine, GUID invalide, adresse invalide)', () => {
+    const r = spawnSync('python3', ['-I', HELPER, 'render-krb5', metaFile(), peersFile([{ fqdn: 'x.evil.test\nkdc = 6.6.6.6', guid: G1, addresses: ['10.0.0.1'] }, { fqdn: 'dc3.corp.example.test', guid: 'pas-un-guid', addresses: ['10.0.0.2'] }, { fqdn: 'dc4.corp.example.test', guid: G2, addresses: ['10.0.0.3; x', '127.0.0.1'] }])], { encoding: 'utf8' })
+    expect(r.status).toBe(0)
+    expect(r.stdout.match(/kdc = [0-9.]+/g)).toEqual(['kdc = 10.77.5.51'])
+    expect(r.stdout).not.toContain('6.6.6.6')
+  })
+  it('/etc/hosts : bloc géré réécrit, reste du fichier conservé, bloc retiré quand il n\'y a plus de contrôleur', () => {
+    const hosts = join(TMP, 'hosts'); writeFileSync(hosts, '127.0.0.1 localhost\n10.0.0.9 autre.example.test\n')
+    const env = { ...process.env, DDI_SAMBA_HELPER_FILES: hosts }
+    const run = (peers: unknown[]) => spawnSync('python3', ['-I', HELPER, 'hosts-sync', hosts, peersFile(peers), 'corp.example.test', metaFile()], { encoding: 'utf8', env }).status
+    expect(run([{ fqdn: 'dc1.corp.example.test', guid: G1, addresses: ['10.77.5.50'] }, { fqdn: 'dc2.corp.example.test', guid: G2, addresses: [] }])).toBe(3)
+    const t1 = readFileSync(hosts, 'utf8')
+    expect(t1.startsWith('127.0.0.1 localhost\n10.0.0.9 autre.example.test\n# BEGIN ipnoria-samba')).toBe(true)
+    expect(t1).toContain(`10.77.5.50\tdc1.corp.example.test dc1 ${G1}._msdcs.corp.example.test`)
+    expect(t1).toContain(`10.77.5.51\tdc2.corp.example.test dc2 ${G2}._msdcs.corp.example.test`)   // contrôleur local : adresse de sa description
+    expect(run([{ fqdn: 'dc1.corp.example.test', guid: G1, addresses: ['10.77.5.50'] }, { fqdn: 'dc2.corp.example.test', guid: G2, addresses: [] }])).toBe(0)   // inchangé
+    expect(run([])).toBe(3)
+    expect(readFileSync(hosts, 'utf8')).toBe('127.0.0.1 localhost\n10.0.0.9 autre.example.test\n')
+  })
+  it('/etc/hosts : un autre fichier hors des dossiers autorisés est refusé', () => {
+    const other = join(tmpdir(), `hosts-${process.pid}`); writeFileSync(other, 'x\n')
+    const r = spawnSync('python3', ['-I', HELPER, 'hosts-sync', other, peersFile([]), 'corp.example.test'], { encoding: 'utf8', env: { ...process.env, DDI_SAMBA_HELPER_ROOTS: TMP, DDI_SAMBA_HELPER_FILES: '/nonexistent' } })
+    expect(r.status).not.toBe(0); rmSync(other)
+  })
+})

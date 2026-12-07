@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# b48-samba-join-live.sh — second contrôleur (B2.1) sur deux « nœuds » simulés sur la même machine, avec un VRAI Samba chacun et un résolveur
+# DNS ÉTRANGER et injoignable (comme les serveurs DNS de l'installation d'une appliance, qui ne connaissent pas le domaine) : jonction refusée
+# (dépôts piégés, mauvais mot de passe : rien ne reste, ni sur le nœud ni dans l'annuaire), jonction réelle, krb5.conf propre à chaque contrôleur
+# (KDC nommés) et bloc géré de /etc/hosts (noms et noms GUID._msdcs), réplication dans les deux sens SANS commande manuelle, état de
+# réplication lu avec le compte machine, entretien du premier nœud (nouveau KDC, redémarrage), transfert des sept rôles, désinstallation
+# d'un contrôleur parmi deux (rétrogradation), puis du dernier ; aucun mot de passe dans les fichiers, l'état ou les journaux.
+# Prérequis : ceux de b47 ; /etc/hosts et /etc/resolv.conf sont modifiés pendant l'essai et restaurés à la fin.
+set -u
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+
+SMB_CMD="$RFS/usr/local/sbin/ddibuntu-samba"
+skip() { echo "SKIP: $*"; printf 'RESULT %s pass=0 fail=0 (ignorée)\n' "$T_NAME"; exit 0; }
+[[ "$(id -u)" -eq 0 ]] || skip "root requis"
+for b in /usr/sbin/samba samba-tool ldapsearch ip; do command -v "$b" >/dev/null || skip "$b absent"; done
+[[ -d /usr/share/samba/setup ]] || skip "paquet samba-ad-provision absent"
+PY=""; for p in /usr/bin/python3.12 /usr/bin/python3; do [[ -x "$p" ]] && "$p" -c 'import ldb, samba' 2>/dev/null && { PY="$p"; break; }; done
+[[ -n "$PY" ]] || skip "aucun Python avec les modules de Samba"
+
+MAIN=10.77.7.1; A1=10.77.7.50; A2=10.77.7.51; REALM=lab2.example.test
+T="$T_TMP"; cp /etc/hosts "$T/hosts.orig"; cp /etc/resolv.conf "$T/resolv.orig"
+ip addr add "$MAIN/24" dev lo || skip "adresse de test impossible à poser"
+printf 'nameserver 192.0.2.254\noptions timeout:1 attempts:1\n' > /etc/resolv.conf
+
+# un « nœud » = un jeu de dossiers et sa doublure de systemctl (ExecStartPre, samba avec KRB5_CONFIG, ExecStopPost)
+mknode() {   # $1 = nom
+  local n="$1" D="$T/$1"; mkdir -p "$D/gen" "$D/run" "$D/state" "$D/srun" "$D/log" "$D/bin"
+  cat > "$D/bin/systemctl" <<'EOF'
+#!/bin/bash
+S="$DDI_STATE_DIR/fake-systemd"; mkdir -p "$S"; act="$1"; [[ "${2:-}" = --quiet ]] && shift; [[ "${2:-}" = --now ]] && { now=1; shift; } || now=0
+pid() { cat "$DDI_SAMBA_RUNDIR/samba.pid" 2>/dev/null; }
+alive() { local p; p="$(pid)"; [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; }
+stop() { local p; p="$(pid)"; if [[ -n "$p" ]]; then kill "$p" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$p" 2>/dev/null || break; sleep 0.3; done; fi; rm -f "$DDI_SAMBA_RUNDIR/samba.pid"; "$SMB_CMD" net-down; }
+echo "$act" >> "$S/calls"
+case "$act" in
+  enable) touch "$S/enabled" ;;
+  disable) rm -f "$S/enabled"; [[ "$now" = 1 ]] && stop ;;
+  restart) stop; "$SMB_CMD" net-up || exit 1; ( KRB5_CONFIG="$DDI_STATE_DIR/samba/etc/krb5.conf" RESOLV_CONF="$DDI_STATE_DIR/samba/etc/resolv.conf" setsid nohup /usr/sbin/samba -s "$DDI_STATE_DIR/samba/etc/smb.conf" -D </dev/null >/dev/null 2>&1 9>&- & ); for _ in $(seq 1 40); do alive && exit 0; sleep 0.25; done; exit 1 ;;
+  is-active) alive ;;
+  is-enabled) [[ -f "$S/enabled" ]] ;;
+esac
+EOF
+  printf '#!/bin/bash\necho "fw $*" >> "%s/fw.log"\n' "$D" > "$D/bin/fw"; chmod +x "$D/bin/"*
+  printf 'options {\n  listen-on { !%s; !%s; any; };\n};\n' "$A1" "$A2" > "$D/named.conf.options"
+}
+mknode n1; mknode n2
+on() {   # $1 = nœud, puis la commande, avec l'environnement de ce nœud
+  local n="$1" D="$T/$1"; shift
+  env DDI_LIBDIR="$RFS/usr/local/lib/ddibuntu" DDI_GENERATED_DIR="$D/gen" DDI_RUN_DIR="$D/run" DDI_STATE_DIR="$D/state" DDI_SAMBA_RUNDIR="$D/srun" \
+    DDI_SAMBA_LOGDIR="$D/log" DDI_SAMBA_SYSTEMCTL="$D/bin/systemctl" DDI_FW_BIN="$D/bin/fw" DDI_SAMBA_BIND_OPTS="$D/named.conf.options" DDI_SAMBA_IFACE=lo \
+    DDI_CLUSTER_CONF="$D/cluster.conf" DDI_SAMBA_LOCK="$D/lock" DDI_ARPING=/nonexistent DDI_SAMBA_PYTHON="$PY" DDI_CONF_FILE="$D/ddibuntu.conf" \
+    DDI_SAMBA_READY_WAIT=90 DDI_SAMBA_HELPER_ROOTS="$D" SMB_CMD="$SMB_CMD" "$@"
+}
+cleanup() {
+  for n in n1 n2; do on "$n" "$T/$n/bin/systemctl" disable --now ddibuntu-samba.service >/dev/null 2>&1; done
+  cp "$T/hosts.orig" /etc/hosts; cp "$T/resolv.orig" /etc/resolv.conf
+  ip addr del "$MAIN/24" dev lo >/dev/null 2>&1; ip addr del "$A1/32" dev lo >/dev/null 2>&1; ip addr del "$A2/32" dev lo >/dev/null 2>&1; rm -rf "$T_TMP"
+}
+trap cleanup EXIT
+
+export LDAPTLS_REQCERT=never   # certificat auto-signé de Samba (le LDAPS par la PKI d'Ipnoria n'est pas encore branché)
+PW='Kx7-Ctrl-Passw0rd-9!'   # sans le nom du domaine (LAB2) ni des contrôleurs : la règle de root le refuserait
+request() { printf '{"action":"%s"}' "$2" > "$T/$1/gen/.samba-request"; on "$1" "$SMB_CMD" request >/dev/null 2>&1; }
+res() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(("ok" if d["ok"] else "ko") + " " + d["action"] + " " + d["message"])' "$T/$1/run/samba-result.json"; }
+st() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))
+for k in sys.argv[2].split("."): v = v.get(k) if isinstance(v, dict) else (v[int(k)] if isinstance(v, list) and k.isdigit() and int(k) < len(v) else None)
+print(json.dumps(v) if not isinstance(v, str) else v)' "$T/$1/run/samba-status.json" "$2"; }
+deposit() {   # $1 = nœud, $2 = fichier, $3 = contenu, [$4 = mot de passe]
+  rm -rf "$T/$1/gen/samba-in"; mkdir -p "$T/$1/gen/samba-in"; printf '%s' "$3" > "$T/$1/gen/samba-in/$2"
+  [[ -n "${4:-}" ]] && printf '%s' "$4" > "$T/$1/gen/samba-in/admin.pw"; return 0
+}
+JOIN='{"realm":"lab2.example.test","netbios":"LAB2","dc":"dc2","address":"10.77.7.51","nets":["10.77.7.0/24"],"level":"2016","server":"10.77.7.50"}'
+SAM() { "$PY" "$(command -v samba-tool)" "$@"; }
+has_user() { ldbsearch -H "$T/$1/state/samba/private/sam.ldb" "(sAMAccountName=$2)" dn 2>/dev/null | grep -c '^dn:'; }
+wait_user() { local _i; for _i in $(seq 1 "${3:-90}"); do [[ "$(has_user "$1" "$2")" = 1 ]] && return 0; sleep 1; done; return 1; }
+
+echo "== nœud 1 : domaine neuf"
+deposit n1 provision.json '{"realm":"lab2.example.test","netbios":"LAB2","dc":"dc1","address":"10.77.7.50","nets":["10.77.7.0/24"],"level":"2016"}' "$PW"
+request n1 provision; expect_grep "provisionnement du nœud 1" '^ok provision Domaine lab2' <(res n1)
+expect_grep "krb5.conf du contrôleur 1 : KDC nommé" "^		kdc = $A1\$" "$T/n1/state/samba/etc/krb5.conf"
+expect_grep "krb5.conf : aucune recherche DNS du KDC" 'dns_lookup_kdc = false' "$T/n1/state/samba/etc/krb5.conf"
+expect_grep "/etc/hosts : bloc géré avec dc1 et son nom GUID._msdcs" "^$A1	dc1\.$REALM dc1 [0-9a-f-]{36}\._msdcs\.$REALM\$" /etc/hosts
+expect_grep "/etc/hosts : le reste du fichier est conservé" "$(head -n1 "$T/hosts.orig" | sed 's/[.[\*^$]/\\&/g')" /etc/hosts
+check_fail "/etc/krb5.conf jamais modifié" grep -q "$REALM" /etc/krb5.conf
+
+echo "== nœud 2 : jonctions refusées"
+for case in 'd["server"]="10.77.7.51"' 'd["server"]="127.0.0.1"' 'd["realm"]="lab2"' 'd["extra"]=1' 'd["address"]="10.77.7.1"'; do
+  deposit n2 join.json "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); exec(sys.argv[2]); print(json.dumps(d))' "$JOIN" "$case")" "$PW"
+  request n2 join; expect_grep "jonction refusée : $case" '^ko join' <(res n2)
+done
+deposit n2 join.json "$JOIN"; request n2 join; expect_grep "jonction refusée sans mot de passe" '^ko join' <(res n2)
+deposit n2 join.json "$JOIN" "$PW"; ln -sf /etc/hostname "$T/n2/gen/samba-in/admin.pw"; request n2 join; expect_grep "mot de passe en lien symbolique refusé" '^ko join' <(res n2)
+deposit n2 join.json "$JOIN" "mauvais-$PW"; request n2 join
+expect_grep "mauvais mot de passe : jonction refusée par le domaine" '^ko join .*échec de samba-tool domain join' <(res n2)
+check_fail "rien ne reste sur le nœud 2" test -e "$T/n2/state/samba"
+expect_eq "l'annuaire ne connaît toujours qu'un contrôleur" '["DC1"]' "$(on n1 "$SMB_CMD" status >/dev/null 2>&1; st n1 directory.dcs)"
+
+echo "== nœud 2 : jonction réelle (résolveur étranger)"
+deposit n2 join.json "$JOIN" "$PW"; t0=$(date +%s); request n2 join; t1=$(date +%s)
+expect_grep "jonction réussie" '^ok join Contrôleur dc2 joint au domaine lab2\.example\.test' <(res n2)
+note "durée de la jonction et du premier démarrage : $((t1 - t0)) s"
+check_fail "dépôt (mot de passe) effacé" test -e "$T/n2/gen/samba-in"
+expect_eq "nœud 2 : mode « join »" join "$(st n2 domain.mode)"
+expect_eq "nœud 2 : deux contrôleurs dans l'annuaire" '["DC1", "DC2"]' "$(st n2 directory.dcs)"
+expect_eq "nœud 2 : en service" true "$(st n2 active)"
+expect_eq "nœud 2 : LDAPS en écoute" true "$(st n2 listening.ldaps)"
+expect_eq "nœud 2 : les deux pairs avec leur adresse" "[[\"$A1\"], [\"$A2\"]]" "$(python3 -c 'import json,sys; print(json.dumps([p["addresses"] for p in json.load(open(sys.argv[1]))["peers"]]))' "$T/n2/run/samba-status.json")"
+expect_grep "krb5.conf du nœud 2 : son KDC d'abord" "^		kdc = $A2\$" "$T/n2/state/samba/etc/krb5.conf"
+expect_grep "krb5.conf du nœud 2 : le KDC du nœud 1 ensuite" "^		kdc = $A1\$" "$T/n2/state/samba/etc/krb5.conf"
+expect_grep "/etc/hosts : dc2 et son nom GUID._msdcs" "^$A2	dc2\.$REALM dc2 [0-9a-f-]{36}\._msdcs\.$REALM\$" /etc/hosts
+expect_eq "/etc/hosts : un seul bloc géré" 1 "$(grep -c '^# BEGIN ipnoria-samba' /etc/hosts)"
+
+echo "== nœud 1 : entretien (nouveau KDC, redémarrage)"
+on n1 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_grep "krb5.conf du nœud 1 : KDC du nœud 2 ajouté" "^		kdc = $A2\$" "$T/n1/state/samba/etc/krb5.conf"
+expect_eq "nœud 1 : redémarré une fois par l'entretien" 1 "$(grep -c '^restart$' "$T/n1/state/fake-systemd/calls" | awk '{print $1-1}')"
+on n1 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "second entretien sans changement : pas de redémarrage" 1 "$(grep -c '^restart$' "$T/n1/state/fake-systemd/calls" | awk '{print $1-1}')"
+for _ in $(seq 1 30); do listening_ok=$(on n1 "$SMB_CMD" status >/dev/null 2>&1; st n1 listening.ldaps); [[ "$listening_ok" = true ]] && break; sleep 1; done
+expect_eq "nœud 1 de nouveau en service après l'entretien" true "$listening_ok"
+
+echo "== réplication sans commande manuelle"
+SAM user create r-from-dc1 'R1-Passw0rd-123!' -H "ldap://$A1" -U Administrator --password="$PW" >/dev/null 2>&1
+t0=$(date +%s); if wait_user n2 r-from-dc1 120; then ok "dc1 → dc2 en $(( $(date +%s) - t0 )) s"; else ko "dc1 → dc2 : utilisateur absent après 120 s"; fi
+SAM user create r-from-dc2 'R2-Passw0rd-123!' -H "ldap://$A2" -U Administrator --password="$PW" >/dev/null 2>&1
+t0=$(date +%s); if wait_user n1 r-from-dc2 120; then ok "dc2 → dc1 en $(( $(date +%s) - t0 )) s"; else ko "dc2 → dc1 : utilisateur absent après 120 s"; fi
+on n2 "$SMB_CMD" status >/dev/null 2>&1
+expect_eq "état de réplication lu (compte machine)" true "$(st n2 replication.ok)"
+if [[ "$(st n2 replication.ok)" != true ]]; then note "diagnostic : $(on n2 env KRB5_CONFIG="$T/n2/state/samba/etc/krb5.conf" "$PY" -I "$RFS/usr/local/lib/ddibuntu/samba-helper.py" replication "$T/n2/state/samba/etc/smb.conf" 2>&1 | tail -n 3 | tr '\n' ' ' | cut -c1-400) ; actif=$(st n2 active)"; fi
+# un échec peut rester compté sur une partition sans modification (tirage tombé pendant le redémarrage du nœud 1 par l'entretien) :
+# il disparaît au succès suivant de CETTE partition ; ce qui compte est un dernier succès pour chacune (la console regarde son âge)
+expect_eq "chaque partition du nœud 2 a un dernier succès" 0 "$(python3 -c 'import json,sys; print(sum(1 for p in json.load(open(sys.argv[1]))["replication"]["partitions"] if not p["lastSuccess"] or "NTTIME(0)" in p["lastSuccess"]))' "$T/n2/run/samba-status.json")"
+note "échecs consécutifs encore comptés sur le nœud 2 : $(python3 -c 'import json,sys; print(sum(p["failures"] for p in json.load(open(sys.argv[1]))["replication"]["partitions"]))' "$T/n2/run/samba-status.json")"
+expect_eq "cinq partitions répliquées" 5 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["replication"]["partitions"]))' "$T/n2/run/samba-status.json")"
+
+echo "== rôles FSMO vers le nœud 2"
+rm -rf "$T/n2/gen/samba-in"; mkdir -p "$T/n2/gen/samba-in"; printf '%s' "mauvais-$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
+expect_grep "mauvais mot de passe : transfert refusé" '^ko fsmo' <(res n2)
+mkdir -p "$T/n2/gen/samba-in"; printf '%s' "$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
+expect_grep "transfert des rôles" '^ok fsmo Rôles FSMO transférés vers dc2' <(res n2)
+expect_eq "sept rôles sur DC2" 7 "$(python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["directory"]["fsmo"]; print(sum(1 for v in f.values() if v=="DC2"))' "$T/n2/run/samba-status.json")"
+
+echo "== désinstallation du nœud 1 (rétrogradation)"
+mkdir -p "$T/n1/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n1/gen/samba-in/confirm.json"; request n1 uninstall
+expect_grep "sans mot de passe : refus (d'autres contrôleurs existent)" "^ko uninstall .*mot de passe du compte Administrator" <(res n1)
+mkdir -p "$T/n1/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n1/gen/samba-in/confirm.json"; printf '%s' "$PW" > "$T/n1/gen/samba-in/admin.pw"; request n1 uninstall
+expect_grep "nœud 1 rétrogradé puis supprimé" "^ok uninstall Contrôleur rétrogradé" <(res n1)
+on n2 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "l'annuaire du nœud 2 ne connaît plus que DC2" '["DC2"]' "$(st n2 directory.dcs)"
+expect_nogrep "/etc/hosts : dc1 retiré" "dc1\.$REALM" /etc/hosts
+expect_grep "/etc/hosts : dc2 toujours présent" "^$A2	dc2\.$REALM" /etc/hosts
+for _ in $(seq 1 40); do ldapsearch -H "ldaps://$A2" -x -b "" -s base >/dev/null 2>&1 && break; sleep 1; done   # l'entretien a pu redémarrer le contrôleur (KDC retiré)
+if ! ldapsearch -H "ldaps://$A2" -x -b "" -s base >/dev/null 2>&1; then on n2 "$SMB_CMD" status >/dev/null 2>&1; note "diagnostic : actif=$(st n2 active) adresse=$(st n2 addressUp) ldaps=$(st n2 listening.ldaps) appels=$(tr '\n' ' ' < "$T/n2/state/fake-systemd/calls" | tail -c 200)"; fi
+check "le domaine répond toujours sur le nœud 2" ldapsearch -H "ldaps://$A2" -x -D "Administrator@$REALM" -w "$PW" -b "" -s base defaultNamingContext
+
+echo "== désinstallation du dernier contrôleur"
+mkdir -p "$T/n2/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n2/gen/samba-in/confirm.json"; request n2 uninstall
+expect_grep "dernier contrôleur supprimé" "^ok uninstall Contrôleur supprimé" <(res n2)
+expect_nogrep "/etc/hosts : bloc géré retiré" '^# BEGIN ipnoria-samba' /etc/hosts
+if grep -rqF -- "$PW" "$T"/n1/run "$T"/n2/run "$T"/n1/gen "$T"/n2/gen "$T"/n1/log "$T"/n2/log "$T"/n1/state/samba-removed/*/etc "$T"/n2/state/samba-removed/*/etc /etc/hosts 2>/dev/null; then
+  ko "aucun mot de passe dans l'état, les dépôts, les journaux, la configuration ni /etc/hosts"
+else ok "aucun mot de passe dans l'état, les dépôts, les journaux, la configuration ni /etc/hosts"; fi
+finish

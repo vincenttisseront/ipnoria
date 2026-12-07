@@ -15,6 +15,8 @@ import type { ViewInfo } from './views'
 import { keaClasses } from './dhcp-classes'
 import { DNS_DEFAULTS, KEA_DEFAULTS, deployFiles, fileSums, renderKea, renderNamedOptions, renderNamedZones, renderRpz, rpzBase, validateFiles, zoneFile } from './render'
 import type { CheckResult, DnsSettings, KeaScope, KeaSettings, OutFile, ZoneRow } from './render'
+import { reservedAddresses } from './samba'
+import type { SambaSettings } from './samba'
 
 export async function loadDns(): Promise<DnsSettings> { return { ...DNS_DEFAULTS, ...(await getSetting<Partial<DnsSettings>>('dns', {})) } }
 export async function loadKea(): Promise<any> { return { ...KEA_DEFAULTS, ...(await getSetting<any>('dhcp', {})) } }
@@ -25,9 +27,8 @@ export async function loadViews(): Promise<ViewInfo[]> {
 
 export async function buildConfig(): Promise<{ files: OutFile[]; bumps: Array<{ id: number; serial: number }>; warnings: string[] }> {
   // le domaine Kerberos vient de l'état publié par root, jamais d'un réglage de la console : le rendu ne peut pas diverger de ce que root acceptera
-  const samba = await getSetting<{ address?: unknown } | null>('samba', null)
-  // l'adresse réservée au contrôleur de domaine hébergé n'est jamais écoutée par BIND (root refuse de démarrer le contrôleur sinon)
-  const listenExclude = samba && typeof samba.address === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(samba.address) ? [samba.address] : []
+  // les adresses réservées aux contrôleurs de domaine hébergés (tous les nœuds) ne sont jamais écoutées par BIND (root refuse de démarrer un contrôleur sinon)
+  const listenExclude = reservedAddresses(await getSetting<SambaSettings | null>('samba', null))
   const dns: DnsSettings = { ...(await loadDns()), kerberosRealm: (await readAdState())?.realm ?? '', listenExclude }
   const warnings: string[] = []
   const views = await loadViews()

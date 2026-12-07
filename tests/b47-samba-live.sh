@@ -45,7 +45,7 @@ echo "$*" >> "$S/calls"
 case "$act" in
   enable) touch "$S/enabled" ;;
   disable) rm -f "$S/enabled"; [[ "$now" = 1 ]] && stop ;;
-  restart) stop; "$SMB_CMD" net-up || exit 1; ( setsid nohup /usr/sbin/samba -s "$DDI_STATE_DIR/samba/etc/smb.conf" -D </dev/null >/dev/null 2>&1 9>&- & ); for _ in $(seq 1 40); do alive && exit 0; sleep 0.25; done; exit 1 ;;
+  restart) stop; "$SMB_CMD" net-up || exit 1; ( KRB5_CONFIG="$DDI_STATE_DIR/samba/etc/krb5.conf" RESOLV_CONF="$DDI_STATE_DIR/samba/etc/resolv.conf" setsid nohup /usr/sbin/samba -s "$DDI_STATE_DIR/samba/etc/smb.conf" -D </dev/null >/dev/null 2>&1 9>&- & ); for _ in $(seq 1 40); do alive && exit 0; sleep 0.25; done; exit 1 ;;
   is-active) alive ;;
   is-enabled) [[ -f "$S/enabled" ]] ;;
 esac

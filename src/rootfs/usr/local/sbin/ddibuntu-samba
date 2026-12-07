@@ -1,5 +1,8 @@
 #!/bin/bash
-# ddibuntu-samba — contrôleur de domaine Samba AD hébergé par l'appliance (itération B2.0 : un contrôleur, domaine neuf), piloté par la console web.
+# ddibuntu-samba — contrôleur de domaine Samba AD hébergé par l'appliance (B2.0 : domaine neuf ; B2.1 : second contrôleur qui rejoint le domaine), piloté par la console web.
+# B2.1 : la réplication entre contrôleurs passe par le résolveur de l'appliance, qui ne connaît pas le domaine (vérifié au labo : WERR_NO_LOGON_SERVERS,
+# puis WERR_FILE_NOT_FOUND). Chaque contrôleur reçoit donc un krb5.conf PROPRE (KRB5_CONFIG de l'unité : KDC nommés, aucune recherche SRV) et un
+# bloc géré de /etc/hosts (noms des contrôleurs et leurs noms GUID._msdcs), recalculés depuis l'annuaire par « maintain » (minuterie).
 # Frontière de privilèges : la console dépose .samba-request et un dossier samba-in/ (provision.json, admin.pw, nets.json, confirm.json) ;
 # ICI, root revalide tout (samba-helper.py), écrit lui-même smb.conf, crée le domaine, pose l'adresse dédiée du contrôleur, ouvre le pare-feu
 # aux seuls réseaux déclarés et publie l'état. Le mot de passe de l'administrateur du domaine est lu une fois, jamais conservé ni journalisé.
@@ -18,6 +21,9 @@ STATE="${DDI_STATE_DIR:-/var/lib/ddibuntu}"
 SDIR="${DDI_SAMBA_DIR:-$STATE/samba}"                 # domaine : base, secrets, SYSVOL (root seul)
 CONF="$SDIR/etc/smb.conf"
 META="$SDIR/etc/ipnoria-samba.json"                   # valeurs validées du domaine (sans secret)
+KRB5="$SDIR/etc/krb5.conf"                            # Kerberos du contrôleur (jamais /etc/krb5.conf, qui sert à l'AD externe)
+HOSTS="${DDI_SAMBA_HOSTS:-/etc/hosts}"
+RESOLV="$SDIR/etc/resolv.conf"                        # résolveur des scripts de Samba (samba_dnsupdate) : le DNS du contrôleur lui-même
 SRUN="${DDI_SAMBA_RUNDIR:-/run/ddibuntu-samba}"       # pid et sockets du contrôleur (créé par l'unité)
 LOGDIR="${DDI_SAMBA_LOGDIR:-/var/log/ddibuntu-samba}"
 TRASH="$STATE/samba-removed"                          # domaines désinstallés, mis de côté 14 jours (contiennent des secrets : root seul)
@@ -28,6 +34,7 @@ SETUP_DIR="${DDI_SAMBA_SETUP:-/usr/share/samba/setup}"
 SYSCTL="${DDI_SAMBA_SYSTEMCTL:-systemctl}"
 DPKGQ="${DDI_DPKG_QUERY:-dpkg-query}"
 DPKG="${DDI_DPKG:-dpkg}"
+DNSUPDATE="${DDI_SAMBA_DNSUPDATE:-/usr/sbin/samba_dnsupdate}"
 IP_BIN="${DDI_IP:-ip}"
 ARPING="${DDI_ARPING:-arping}"
 FW_BIN="${DDI_FW_BIN:-/usr/local/sbin/ddibuntu-fw}"
@@ -47,6 +54,9 @@ usage() {
 Usage : ddibuntu-samba <commande>
   request              traite la demande déposée par la console (.samba-request + samba-in/)
   provision DOSSIER    crée un domaine neuf à partir d'un dossier déposé (provision.json, admin.pw)
+  join DOSSIER         (B2.1) joint ce nœud au domaine comme contrôleur (join.json, admin.pw : mot de passe d'Administrator, utilisé puis effacé)
+  fsmo DOSSIER         (B2.1) transfère les sept rôles FSMO vers ce contrôleur (admin.pw)
+  maintain             (B2.1) recalcule krb5.conf et le bloc de /etc/hosts depuis l'annuaire, puis publie l'état (minuterie)
   start | stop         démarre (et active) ou arrête (et désactive) le contrôleur ; « stop » referme le pare-feu
   nets DOSSIER         remplace les réseaux clients autorisés (nets.json)
   uninstall DOSSIER    supprime le contrôleur et met le domaine de côté 14 jours (confirm.json : nom du domaine)
@@ -58,7 +68,7 @@ USAGE
 
 # journal système toujours ; sur la sortie d'erreur seulement hors demande de la console (le résultat publié ne reprend que les messages utiles)
 log() { ddi_log "samba: $*"; [[ -n "${IN_REQUEST:-}" ]] || printf 'ddibuntu-samba: %s\n' "$*" >&2; }
-helper() { "$PY" -I "$HELPER" "$@"; }
+helper() { KRB5_CONFIG="$KRB5" "$PY" -I "$HELPER" "$@"; }
 
 publish() {   # $1 = nom de fichier, $2 = JSON
   install -d -m 0755 "$RUN" 2>/dev/null || return 0
@@ -151,12 +161,12 @@ cve_state() {   # $1 = révision du paquet : true (corrigée) | false | null (s�
   if "$DPKG" --compare-versions "$v" ge "$CVE_MIN" 2>/dev/null; then printf true; else printf false; fi
 }
 cmd_status() {
-  local installed=false version="" prov=false meta='null' dir='null' addr="" up=false excl=null l389=false l636=false l88=false l53=false cve=null
+  local installed=false version="" prov=false meta='null' dir='null' peers='null' repl='null' addr="" up=false excl=null l389=false l636=false l88=false l53=false cve=null
   if [[ -x "$SAMBA_BIN" && -d "$SETUP_DIR" ]]; then installed=true; fi
   version="$(pkg_version)"; cve="$(cve_state "$version")"
   if provisioned; then
     prov=true
-    meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(json.dumps({k: d.get(k) for k in ("realm","netbios","dc","address","nets","level","iface","at")}))' "$META" 2>/dev/null || echo null)"
+    meta="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(json.dumps({k: d.get(k) for k in ("realm","netbios","dc","address","nets","level","iface","at","mode","server")}))' "$META" 2>/dev/null || echo null)"
     addr="$(meta_get address 2>/dev/null || true)"
     if [[ -n "$addr" ]]; then
       addr_present "$addr" && up=true
@@ -164,10 +174,12 @@ cmd_status() {
       listening "$addr" 389 tcp && l389=true; listening "$addr" 636 tcp && l636=true; listening "$addr" 88 tcp && l88=true; listening "$addr" 53 udp && l53=true
     fi
     dir="$(timeout 30 "$PY" -I "$HELPER" directory "$CONF" 2>/dev/null || echo null)"
+    peers="$(timeout 30 "$PY" -I "$HELPER" peers "$CONF" 2>/dev/null || echo null)"
+    if [[ "$(svc_state is-active)" = true ]]; then repl="$(timeout 40 env KRB5_CONFIG="$KRB5" "$PY" -I "$HELPER" replication "$CONF" 2>/dev/null || echo null)"; fi
   fi
   local trash=0
   [[ -d "$TRASH" ]] && trash="$(find "$TRASH" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)"
-  publish samba-status.json "$(I="$installed" V="$version" C="$cve" P="$prov" M="$meta" D="$dir" A="$(svc_state is-active)" E="$(svc_state is-enabled)" U="$up" X="$excl" L1="$l389" L2="$l636" L3="$l88" L4="$l53" T="$trash" R="$(cluster_state)" python3 -c '
+  publish samba-status.json "$(I="$installed" V="$version" C="$cve" P="$prov" M="$meta" D="$dir" A="$(svc_state is-active)" E="$(svc_state is-enabled)" U="$up" X="$excl" L1="$l389" L2="$l636" L3="$l88" L4="$l53" T="$trash" R="$(cluster_state)" PE="$peers" RP="$repl" python3 -c '
 import json, os, time
 b = lambda k: os.environ[k] == "true"
 def j(k):
@@ -175,7 +187,8 @@ def j(k):
     except ValueError: return None
 print(json.dumps({"at": int(time.time()), "installed": b("I"), "version": os.environ["V"][:64], "cveFixed": j("C"), "cveMin": "'"$CVE_MIN"'",
   "provisioned": b("P"), "domain": j("M"), "directory": j("D"), "active": b("A"), "enabled": b("E"), "addressUp": b("U"), "bindExcluded": j("X"),
-  "listening": {"ldap": b("L1"), "ldaps": b("L2"), "kerberos": b("L3"), "dns": b("L4")}, "removed": int(os.environ["T"] or 0), "node": os.environ["R"]}, ensure_ascii=False))')"
+  "listening": {"ldap": b("L1"), "ldaps": b("L2"), "kerberos": b("L3"), "dns": b("L4")}, "removed": int(os.environ["T"] or 0), "node": os.environ["R"],
+  "peers": (j("PE") or {}).get("peers"), "replication": j("RP")}, ensure_ascii=False))')"
 }
 
 # ---- Adresse dédiée (appelé par l'unité, sans le verrou : la demande qui démarre le service le détient déjà) ----
@@ -192,6 +205,30 @@ cmd_net_down() {
   local a i; a="$(meta_get address)"; i="$(meta_get iface)"
   if addr_present "$a"; then "$IP_BIN" addr del "$a/32" dev "$i" 2>/dev/null || true; fi
   rm -f "$SRUN/.addr-added" 2>/dev/null || true
+}
+
+# ---- Pairs (B2.1) : krb5.conf du contrôleur et bloc géré de /etc/hosts, recalculés depuis l'annuaire local ----
+cmd_sync() {   # $1 = « restart » : redémarre le contrôleur si son krb5.conf a changé (nouveau contrôleur dans le domaine)
+  provisioned || return 0
+  local pf tmp changed=false rc=0 msg=""
+  pf="$(mktemp "$SDIR/etc/.peers.XXXXXX")"
+  if ! timeout 30 "$PY" -I "$HELPER" peers "$CONF" > "$pf" 2>/dev/null; then rm -f "$pf"; printf ' (contrôleurs du domaine illisibles : krb5.conf et /etc/hosts inchangés)'; return 0; fi
+  tmp="$(mktemp "$SDIR/etc/.krb5.XXXXXX")"
+  helper render-krb5 "$META" "$pf" > "$tmp" || { rm -f "$tmp" "$pf"; printf ' (krb5.conf non rendu)'; return 0; }
+  if ! cmp -s "$tmp" "$KRB5"; then chmod 0644 "$tmp"; mv -f "$tmp" "$KRB5"; changed=true; else rm -f "$tmp"; fi
+  helper hosts-sync "$HOSTS" "$pf" "$(meta_get realm)" "$META" 2>/dev/null || rc=$?
+  case "$rc" in 0) ;; 3) msg=" (/etc/hosts : noms des contrôleurs mis à jour)" ;; *) msg=" (AVERTISSEMENT : /etc/hosts non mis à jour)" ;; esac
+  rm -f "$pf"
+  if [[ "$changed" = true && "${1:-}" = restart && "$(svc_state is-active)" = true ]]; then
+    "$SYSCTL" restart "$SERVICE" >/dev/null 2>&1 && msg="$msg (contrôleur redémarré : nouveaux KDC)" || msg="$msg (AVERTISSEMENT : redémarrage du contrôleur impossible)"
+  fi
+  printf '%s' "$msg"
+}
+# retire le bloc géré de /etc/hosts ; le fichier vide passé à samba-helper.py doit être dans un dossier qu'il accepte (celui du domaine)
+hosts_clear() {
+  local f; f="$(mktemp "$SDIR/etc/.peers.XXXXXX" 2>/dev/null)" || return 0
+  printf '{"peers": []}' > "$f"; helper hosts-sync "$HOSTS" "$f" "$(meta_get realm)" >/dev/null 2>&1 || log "AVERTISSEMENT : bloc de /etc/hosts non retiré"
+  rm -f "$f"
 }
 
 fw_samba() {   # $1 = adresse (vide = rien), $2 = réseaux séparés par des virgules (vide = referme). Échec : avertissement.
@@ -255,7 +292,7 @@ cmd_provision() {   # $1 = dossier déposé (provision.json, admin.pw)
   # dossier neuf, root seul ; la description (sans secret) est écrite avant samba-tool pour l'unité et le rendu
   install -d -m 0700 "$SDIR"; install -d -m 0700 "$SDIR/etc"; install -d -m 0750 "$LOGDIR"; install -d -m 0755 "$SRUN"
   tmp="$(mktemp "$SDIR/etc/.meta.XXXXXX")"
-  printf '%s' "$meta" | IFACE="$iface" python3 -c 'import json,os,sys,time; d=json.load(sys.stdin); d["iface"]=os.environ["IFACE"]; d["at"]=int(time.time()); print(json.dumps(d, sort_keys=True))' > "$tmp"
+  printf '%s' "$meta" | IFACE="$iface" python3 -c 'import json,os,sys,time; d=json.load(sys.stdin); d["iface"]=os.environ["IFACE"]; d["at"]=int(time.time()); d["mode"]="provision"; print(json.dumps(d, sort_keys=True))' > "$tmp"
   mv -f "$tmp" "$META"
   rm -f "$SDIR/etc/smb.conf"
   log "provisionnement du domaine $(meta_get realm) (contrôleur $(meta_get dc), $addr sur $iface)"
@@ -271,14 +308,120 @@ cmd_provision() {   # $1 = dossier déposé (provision.json, admin.pw)
   chmod 0644 "$tmp"; mv -f "$tmp" "$CONF"
   install -d -m 0700 "$SDIR/cache" "$SDIR/state"     # samba-tool ne crée pas toujours le dossier de cache d'un « targetdir »
   if command -v testparm >/dev/null 2>&1 && ! testparm -s "$CONF" >/dev/null 2>&1; then rm -rf "$SDIR"; ddi_die "smb.conf refusé par testparm"; fi
+  printf '# Généré par ddibuntu-samba : résolveur de samba_dnsupdate (RESOLV_CONF de ddibuntu-samba.service).\nnameserver %s\n' "$addr" > "$RESOLV"; chmod 0644 "$RESOLV"
+  local sync; sync="$(cmd_sync)"
   cmd_start_inner "$addr" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     "$SYSCTL" disable --now "$SERVICE" >/dev/null 2>&1 || true
     cmd_net_down || true
+    hosts_clear
     rm -rf "$SDIR"
     ddi_die "le contrôleur n'a pas démarré : provisionnement annulé"
   fi
-  printf 'Domaine %s créé : contrôleur %s en service sur %s.%s%s' "$(meta_get realm)" "$(meta_get dc)" "$addr" "$(fw_samba "$addr" "$(meta_nets)")" "${warn:-}"
+  printf 'Domaine %s créé : contrôleur %s en service sur %s.%s%s%s' "$(meta_get realm)" "$(meta_get dc)" "$addr" "$(fw_samba "$addr" "$(meta_nets)")" "${warn:-}" "$sync"
+}
+
+check_address_for_dc() {   # $1 = adresse ; imprime « interface|redirecteur|avertissement » ; mêmes refus que le provisionnement
+  local addr="$1" iface cidrs fwd warn=""
+  iface="$(main_iface)" || ddi_die "interface réseau principale introuvable"
+  cidrs="$(iface_cidrs "$iface")"
+  [[ -n "$cidrs" ]] || ddi_die "l'interface $iface n'a pas d'adresse IPv4"
+  if printf '%s\n' "$cidrs" | in_subnet "$addr"; then :; else
+    case $? in 2) ddi_die "$addr est déjà l'adresse de l'appliance : le contrôleur doit avoir sa propre adresse" ;; *) ddi_die "$addr n'est pas dans un réseau de l'interface $iface ($(printf '%s' "$cidrs" | tr '\n' ' '))" ;; esac
+  fi
+  addr_present "$addr" && ddi_die "$addr est déjà posée sur ce nœud : choisir une adresse libre"
+  [[ "$(vip_address)" != "$addr" ]] || ddi_die "$addr est l'adresse virtuelle du cluster"
+  if command -v "$ARPING" >/dev/null 2>&1; then
+    if ! "$ARPING" -D -q -c 2 -w 3 -I "$iface" "$addr" >/dev/null 2>&1; then ddi_die "$addr répond déjà sur le réseau (détection de doublon) : choisir une adresse libre"; fi
+  else warn=" (doublon d'adresse non vérifié : arping absent)"; fi
+  fwd="$(main_address "$iface" "$addr")" || fwd=""
+  local why; why="$(precheck_address "$addr")" || ddi_die "$why"
+  printf '%s|%s|%s' "$iface" "$fwd" "$warn"
+}
+
+cmd_join() {   # $1 = dossier déposé (join.json, admin.pw)
+  local d="${1:-}" meta addr server info iface fwd warn tmp out rc=0 sync
+  provisioned && ddi_die "un domaine est déjà provisionné sur ce nœud (désinstaller d'abord)"
+  [[ -e "$SDIR" ]] && ddi_die "le dossier du contrôleur existe déjà ($SDIR) sans domaine complet : le retirer à la main après examen"
+  [[ -x "$SAMBA_BIN" && -d "$SETUP_DIR" ]] || ddi_die "paquets Samba absents (samba, samba-ad-provision)"
+  local why; why="$(node_refusal)" || ddi_die "$why"
+  [[ -d "$d" && ! -L "$d" ]] || ddi_die "dossier de jonction absent"
+  meta="$(helper check-join "$d/join.json")" || return 1
+  helper check-secret "$d/admin.pw" || return 1
+  addr="$(printf '%s' "$meta" | python3 -c 'import json,sys; print(json.load(sys.stdin)["address"])')"
+  server="$(printf '%s' "$meta" | python3 -c 'import json,sys; print(json.load(sys.stdin)["server"])')"
+  info="$(check_address_for_dc "$addr")" || return 1
+  iface="${info%%|*}"; fwd="${info#*|}"; warn="${fwd#*|}"; fwd="${fwd%%|*}"
+  install -d -m 0700 "$SDIR"; install -d -m 0700 "$SDIR/etc"; install -d -m 0750 "$LOGDIR"; install -d -m 0755 "$SRUN"
+  tmp="$(mktemp "$SDIR/etc/.meta.XXXXXX")"
+  printf '%s' "$meta" | IFACE="$iface" python3 -c 'import json,os,sys,time; d=json.load(sys.stdin); d["iface"]=os.environ["IFACE"]; d["at"]=int(time.time()); d["mode"]="join"; print(json.dumps(d, sort_keys=True))' > "$tmp"
+  mv -f "$tmp" "$META"
+  # Kerberos de la jonction : le contrôleur existant comme KDC (le résolveur de l'appliance ne connaît pas le domaine)
+  tmp="$(mktemp "$SDIR/etc/.peers.XXXXXX")"; printf '{"peers": [{"fqdn": "%s", "guid": "00000000-0000-0000-0000-000000000000", "addresses": ["%s"]}]}' "$(meta_get realm)" "$server" > "$tmp"
+  helper render-krb5 "$META" "$tmp" > "$KRB5"; rm -f "$tmp"
+  log "jonction au domaine $(meta_get realm) depuis $server (contrôleur $(meta_get dc), $addr sur $iface)"
+  if ! out="$(helper join "$META" "$d/admin.pw" "$SDIR" "$SRUN" "$LOGDIR" "$fwd" 2>&1)"; then
+    log "échec de la jonction : $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+    rm -rf "$SDIR"
+    ddi_die "échec de samba-tool domain join : $(printf '%s' "$out" | grep -v '^INFO' | tail -n 2 | tr '\n' ' ')"
+  fi
+  tmp="$(mktemp "$SDIR/etc/.conf.XXXXXX")"
+  helper render-conf "$META" "$SDIR" "$SRUN" "$LOGDIR" "$fwd" > "$tmp" || { rm -f "$tmp"; ddi_die "rendu de smb.conf impossible après la jonction (le contrôleur existe dans le domaine : le retirer depuis l'autre contrôleur)"; }
+  chmod 0644 "$tmp"; mv -f "$tmp" "$CONF"
+  install -d -m 0700 "$SDIR/cache" "$SDIR/state"
+  printf '# Généré par ddibuntu-samba : résolveur de samba_dnsupdate (RESOLV_CONF de ddibuntu-samba.service).\nnameserver %s\n' "$addr" > "$RESOLV"; chmod 0644 "$RESOLV"
+  sync="$(cmd_sync)"
+  cmd_start_inner "$addr" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    # le domaine connaît désormais ce contrôleur : on le rétrograde avec le compte encore déposé, puis on efface tout
+    out="$(helper demote "$CONF" "$d/admin.pw" "$server" 2>&1)" || log "rétrogradation après échec impossible : $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+    "$SYSCTL" disable --now "$SERVICE" >/dev/null 2>&1 || true
+    cmd_net_down || true
+    hosts_clear
+    rm -rf "$SDIR"
+    ddi_die "le contrôleur n'a pas démarré après la jonction : jonction annulée (rétrogradation demandée au contrôleur $server)"
+  fi
+  # enregistrements DNS du nouveau contrôleur (A, GUID._msdcs, SRV) publiés tout de suite auprès de lui-même ; ils partent vers le pair par réplication
+  local du
+  if du="$(RESOLV_CONF="$RESOLV" KRB5_CONFIG="$KRB5" timeout 120 "$PY" "$DNSUPDATE" --use-samba-tool --rpc-server-ip="$addr" --current-ip="$addr" -s "$CONF" 2>&1)"; then :; else log "samba_dnsupdate après jonction : $(printf '%s' "$du" | tail -n 2 | tr '\n' ' ')"; fi
+  sync="$sync$(cmd_sync)"
+  # topologie de réplication tout de suite : KCC local, puis chaque partition répliquée dans les deux sens avec le compte machine (crée les
+  # références « repsTo » : sans elles aucune notification de changement ne part, et une modification attend le tirage périodique)
+  local k1 k2 pfq
+  k1="$(helper kcc "$CONF" 2>&1 | tail -n1)" || true
+  pfq="$(timeout 30 "$PY" -I "$HELPER" peers "$CONF" 2>/dev/null | SERVER="$server" python3 -c 'import json,os,sys; print(next((p["fqdn"] for p in json.load(sys.stdin)["peers"] if os.environ["SERVER"] in p["addresses"]), ""))' 2>/dev/null || true)"
+  if [[ -n "$pfq" ]]; then k2="$(helper replicate-all "$CONF" "$pfq" 2>&1 | tail -n1)" || true; else k2="pair introuvable dans l'annuaire"; fi
+  log "après jonction : KCC « $k1 », réplication initiale « $k2 »"
+  printf 'Contrôleur %s joint au domaine %s, en service sur %s. SYSVOL reste vide sur ce contrôleur tant que la copie (B3) n'\''existe pas.%s%s%s' "$(meta_get dc)" "$(meta_get realm)" "$addr" "$(fw_samba "$addr" "$(meta_nets)")" "${warn:-}" "$sync"
+}
+
+cmd_fsmo() {   # $1 = dossier (admin.pw) : les sept rôles vers CE contrôleur
+  provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
+  local d="${1:-}" out; [[ -d "$d" && ! -L "$d" ]] || ddi_die "dossier absent"
+  [[ "$(svc_state is-active)" = true ]] || ddi_die "le contrôleur doit être en service"
+  helper check-secret "$d/admin.pw" || return 1
+  out="$(helper fsmo-transfer "$CONF" "$d/admin.pw" "$(meta_get address)" 2>&1)" || ddi_die "transfert des rôles refusé : $(printf '%s' "$out" | grep -v '^INFO' | tail -n 2 | tr '\n' ' ')"
+  printf 'Rôles FSMO transférés vers %s : %s' "$(meta_get dc)" "$(printf '%s' "$out" | grep -c 'successful') rôle(s) transféré(s), les autres étaient déjà ici"
+}
+
+cmd_maintain() {   # minuterie : pairs, références de réplication, puis état ; jamais d'attente longue derrière une demande de la console
+  provisioned || { cmd_status; return 0; }
+  local m; m="$(cmd_sync restart)"
+  # deux contrôleurs ou plus, mais moins de références « repsTo » que de partitions : réplication initiale rejouée avec chaque pair
+  if [[ "$(svc_state is-active)" = true ]]; then
+    local pf peersf n refs
+    pf="$(mktemp)"; timeout 30 "$PY" -I "$HELPER" peers "$CONF" > "$pf" 2>/dev/null || printf '{"peers": []}' > "$pf"
+    peersf="$(ME="$(meta_get dc)" python3 -c 'import json,os,sys; print(" ".join(p["fqdn"] for p in json.load(open(sys.argv[1]))["peers"] if p["name"] != os.environ["ME"].upper()))' "$pf" 2>/dev/null || true)"; rm -f "$pf"
+    n="$(printf '%s' "$peersf" | wc -w)"
+    if [[ "$n" -gt 0 ]]; then
+      refs="$(timeout 40 env KRB5_CONFIG="$KRB5" "$PY" -I "$HELPER" reps-to "$CONF" 2>/dev/null || echo -1)"
+      if [[ "$refs" -ge 0 && "$refs" -lt $((5 * n)) ]]; then
+        local p; for p in $peersf; do m="$m (réplication initiale avec $p : $(helper replicate-all "$CONF" "$p" 2>/dev/null | tail -n1))"; done
+      fi
+    fi
+  fi
+  [[ -z "$m" ]] || log "entretien :$m"
+  cmd_status
 }
 
 cmd_start_inner() {   # $1 = adresse ; démarre et attend LDAPS + Kerberos
@@ -316,12 +459,23 @@ cmd_uninstall() {   # $1 = dossier (confirm.json)
   local d="${1:-}" realm dest; [[ -d "$d" && ! -L "$d" ]] || ddi_die "confirmation absente"
   realm="$(meta_get realm)"
   helper check-confirm "$d/confirm.json" "$realm" || return 1
+  # d'autres contrôleurs dans le domaine : celui-ci est rétrogradé (retiré de l'annuaire) avant d'être supprimé, avec le compte Administrator déposé
+  local others pf
+  pf="$(mktemp)"; timeout 30 "$PY" -I "$HELPER" peers "$CONF" > "$pf" 2>/dev/null || printf '{"peers": []}' > "$pf"
+  others="$(ME="$(meta_get dc)" python3 -c 'import json,os,sys; print(" ".join(a for p in json.load(open(sys.argv[1]))["peers"] if p["name"] != os.environ["ME"].upper() for a in p["addresses"][:1]))' "$pf" 2>/dev/null || true)"
+  rm -f "$pf"
+  if [[ -n "$others" ]]; then
+    [[ -f "$d/admin.pw" && ! -L "$d/admin.pw" ]] || ddi_die "d'autres contrôleurs existent ($others) : le mot de passe du compte Administrator est nécessaire pour retirer celui-ci du domaine"
+    local out; out="$(helper demote "$CONF" "$d/admin.pw" "${others%% *}" 2>&1)" || ddi_die "rétrogradation refusée (transférer d'abord les rôles FSMO vers un autre contrôleur ?) : $(printf '%s' "$out" | grep -v '^INFO' | tail -n 2 | tr '\n' ' ')"
+  fi
   cmd_stop >/dev/null || true
+  hosts_clear
   install -d -m 0700 "$TRASH"
   dest="$TRASH/$(date -u +%Y%m%dT%H%M%SZ)-$realm"
   mv "$SDIR" "$dest"
   chmod 0700 "$dest"
-  printf 'Contrôleur supprimé : le domaine %s est mis de côté 14 jours (%s), puis effacé.' "$realm" "$dest"
+  if [[ -n "$others" ]]; then printf 'Contrôleur rétrogradé puis supprimé de ce nœud (le domaine %s continue sur %s) ; ses fichiers sont mis de côté 14 jours (%s).' "$realm" "$others" "$dest"
+  else printf 'Contrôleur supprimé : le domaine %s est mis de côté 14 jours (%s), puis effacé.' "$realm" "$dest"; fi
 }
 
 # ---- Demande de la console (sans privilège) : revalidée ici en totalité ----
@@ -336,13 +490,15 @@ cmd_request() {
 import json, os
 try: d = json.loads(os.environ["RAW"])
 except Exception: raise SystemExit(0)
-if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "start", "stop", "status", "nets", "uninstall"): print(d["action"])
+if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "join", "fsmo", "start", "stop", "status", "nets", "uninstall"): print(d["action"])
 PY
 )"
   [[ -d "$ind" && ! -L "$ind" ]] || ind=""
-  case "$action" in provision|start|nets|uninstall) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
+  case "$action" in provision|join|fsmo|start|nets|uninstall) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
   [[ "$rc" -ne 0 ]] || case "$action" in
     provision) if [[ -n "$ind" ]]; then out="$( ( cmd_provision "$ind" ) 2>&1)" || rc=$?; else out="dossier de provisionnement non déposé"; rc=1; fi ;;
+    join) if [[ -n "$ind" ]]; then out="$( ( cmd_join "$ind" ) 2>&1)" || rc=$?; else out="dossier de jonction non déposé"; rc=1; fi ;;
+    fsmo) if [[ -n "$ind" ]]; then out="$( ( cmd_fsmo "$ind" ) 2>&1)" || rc=$?; else out="mot de passe non déposé"; rc=1; fi ;;
     start) out="$( ( cmd_start ) 2>&1)" || rc=$? ;;
     stop) out="$( ( cmd_stop ) 2>&1)" || rc=$? ;;
     nets) if [[ -n "$ind" ]]; then out="$( ( cmd_nets "$ind" ) 2>&1)" || rc=$?; else out="réseaux non déposés"; rc=1; fi ;;
@@ -371,7 +527,8 @@ if [[ "${1:-}" = check ]]; then cmd_check "${2:-}"; exit $?; fi
 if [[ "${1:-}" = net-up ]]; then cmd_net_up; exit $?; fi
 if [[ "${1:-}" = net-down ]]; then cmd_net_down; exit $?; fi
 exec 9>"${DDI_SAMBA_LOCK:-/run/ddibuntu-samba.lock}"
-flock -w 120 9 || ddi_die "une autre demande Samba est en cours depuis plus de 2 minutes"
+if [[ "${1:-}" = maintain ]]; then flock -w 5 9 || exit 0; else   # la minuterie passe son tour quand une demande est en cours
+flock -w 120 9 || ddi_die "une autre demande Samba est en cours depuis plus de 2 minutes"; fi
 cmd="${1:-}"; [[ $# -gt 0 ]] && shift
 case "$cmd" in
   provision) cmd_provision "${1:-}"; echo; cmd_status ;;
@@ -379,6 +536,9 @@ case "$cmd" in
   stop) cmd_stop; echo; cmd_status ;;
   nets) cmd_nets "${1:-}"; echo; cmd_status ;;
   uninstall) cmd_uninstall "${1:-}"; echo; cmd_status ;;
+  join) cmd_join "${1:-}"; echo; cmd_status ;;
+  fsmo) cmd_fsmo "${1:-}"; echo; cmd_status ;;
+  maintain) cmd_maintain ;;
   status) cmd_status ;;
   request) cmd_request ;;
   *) usage >&2; exit 2 ;;

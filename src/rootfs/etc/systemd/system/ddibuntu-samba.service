@@ -13,6 +13,10 @@ RuntimeDirectory=ddibuntu-samba
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 LimitNOFILE=16384
+# B2.1 : Kerberos propre au contrôleur (KDC nommés) ; /etc/krb5.conf reste celui de l'intégration à un AD externe
+Environment=KRB5_CONFIG=/var/lib/ddibuntu/samba/etc/krb5.conf
+# samba_dnsupdate (tâche interne de Samba) interroge le DNS du contrôleur lui-même, pas le résolveur de l'appliance
+Environment=RESOLV_CONF=/var/lib/ddibuntu/samba/etc/resolv.conf
 # l'adresse du contrôleur n'existe que pendant qu'il tourne : aucun autre service ne peut la prendre au démarrage de la machine
 ExecStartPre=/usr/local/sbin/ddibuntu-samba net-up
 ExecStart=/usr/sbin/samba --foreground --no-process-group -s /var/lib/ddibuntu/samba/etc/smb.conf

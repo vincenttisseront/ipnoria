@@ -17,6 +17,18 @@ Sous-commandes :
   provision META PWFILE SDIR RUNDIR LOGDIR FORWARDER   crée le domaine (samba-tool domain provision, en processus)
   directory CONF                 niveaux fonctionnels, schéma, rôles FSMO et contrôleurs lus dans la base locale (JSON)
   listen-excluded OPTIONS ADRESSE   le named.conf.options déployé exclut-il cette adresse de « listen-on » ? (code 0 = oui)
+  check-secret FICHIER           (B2.1) mot de passe d'un compte existant : 1 à 128 caractères, sans caractère de contrôle
+  check-join FICHIER             (B2.1) valide join.json (contrôleur qui rejoint un domaine existant) ; sortie = JSON normalisé
+  join META PWFILE SDIR RUNDIR LOGDIR FORWARDER   (B2.1) joint ce nœud au domaine comme contrôleur (samba-tool domain join, en processus)
+  demote CONF PWFILE SERVEUR     (B2.1) retire ce contrôleur du domaine (après une jonction dont le démarrage a échoué)
+  fsmo-transfer CONF PWFILE ADRESSE   (B2.1) transfère les sept rôles FSMO vers ce contrôleur
+  peers CONF                     (B2.1) contrôleurs du domaine lus dans la base locale : nom, FQDN, GUID, adresses (JSON)
+  render-krb5 META PEERS         (B2.1) krb5.conf propre au contrôleur (KDC nommés : aucune recherche DNS)
+  hosts-sync FICHIER PEERS ROYAUME [META]   (B2.1) réécrit le bloc géré de /etc/hosts (noms des contrôleurs et leurs noms GUID._msdcs)
+  replication CONF               (B2.1) état de réplication entrant par partition (samba-tool drs showrepl, compte machine)
+  replicate-all CONF PAIR         (B2.1) réplique chaque partition dans les deux sens avec le pair (compte machine) : crée les références
+                                 « repsTo » sans lesquelles aucune notification de changement ne part (vu au labo : 2 à 4 s ensuite)
+  kcc CONF [SERVEUR]             (B2.1) contrôle de cohérence (KCC) du contrôleur local ou d'un pair, compte machine
 """
 import io
 import ipaddress
@@ -50,6 +62,9 @@ def confined(path):
     if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
         die("chemin refusé : absolu attendu")
     full = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    # fichiers isolés autorisés en plus des dossiers : /etc/hosts (bloc géré des noms des contrôleurs)
+    if full in [os.path.realpath(f) for f in os.environ.get("DDI_SAMBA_HELPER_FILES", "/etc/hosts").split(":") if f.startswith("/")]:
+        return full
     for r in roots:
         if os.path.commonpath([r, full]) == r and full != r:
             return full
@@ -155,6 +170,10 @@ def check_provision(path):
     extra = set(d) - allowed
     if extra:
         die("champ inattendu : %s" % sorted(extra)[0])
+    return _validate(d)
+
+
+def _validate(d):
     realm, netbios, dc = norm_realm(d.get("realm")), norm_netbios(d.get("netbios")), norm_dcname(d.get("dc"))
     address, nets = norm_address(d.get("address")), norm_nets(d.get("nets"))
     level = d.get("level", "2016")
@@ -173,6 +192,24 @@ def check_provision(path):
     if level not in LEVELS:
         die("niveau fonctionnel non proposé")
     return {"realm": realm, "netbios": netbios, "dc": dc, "address": address, "nets": nets, "level": level}
+
+
+def check_join(path):
+    d = load_json(path)
+    allowed = {"realm", "netbios", "dc", "address", "nets", "level", "server"}
+    extra = set(d) - allowed
+    if extra:
+        die("champ inattendu : %s" % sorted(extra)[0])
+    base = {k: d.get(k) for k in ("realm", "netbios", "dc", "address", "nets", "level") if k in d}
+    tmp = dict(base)
+    meta = _validate(tmp)
+    server = norm_address(d.get("server"))
+    if server is None:
+        die("adresse du contrôleur existant invalide")
+    if server == meta["address"]:
+        die("le contrôleur existant et celui qui rejoint ont la même adresse")
+    meta["server"] = server
+    return meta
 
 
 def check_nets(path):
@@ -241,6 +278,9 @@ def render_conf(meta, sdir, rundir, logdir, forwarder):
         "\tmax log size = 10000",
         "\tidmap_ldb:use rfc2307 = yes",
         "\ttls enabled = yes",
+        # enregistrements DNS du contrôleur publiés par RPC auprès de lui-même : par défaut samba_dnsupdate cherche le serveur primaire de la
+        # zone par le résolveur de l'appliance, qui ne connaît pas le domaine, et échoue sans bruit (vu au labo sur le second contrôleur)
+        "\tdns update command = /usr/sbin/samba_dnsupdate --use-samba-tool --rpc-server-ip=%s" % meta["address"],
     ]
     if fwd:
         lines.append("\tdns forwarder = %s" % fwd)
@@ -259,23 +299,39 @@ def render_conf(meta, sdir, rundir, logdir, forwarder):
 
 
 def samba_tool(args):
-    """samba-tool dans CE processus : les arguments (dont le mot de passe) n'apparaissent dans aucune liste de processus."""
+    """samba-tool dans CE processus : les arguments (dont le mot de passe) n'apparaissent dans aucune liste de processus.
+    Sorties capturées au niveau des descripteurs 1 et 2 : samba-tool et la journalisation de Samba écrivent sur les descripteurs d'origine,
+    pas sur sys.stdout remplacé (vu au labo : la sortie JSON de « drs showrepl » échappait à la capture)."""
     import signal
+    import tempfile
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     from samba.netcmd.main import samba_tool as st
-    out, err = io.StringIO(), io.StringIO()
-    old = sys.stdout, sys.stderr
-    sys.stdout, sys.stderr = out, err
-    try:
-        rc = st(*args)
-    except SystemExit as e:
-        rc = e.code if isinstance(e.code, int) else 1
-    except Exception as e:      # samba-tool lève parfois au lieu de rendre un code
-        err.write("%s: %s\n" % (type(e).__name__, e))
-        rc = 1
-    finally:
-        sys.stdout, sys.stderr = old
-    return rc or 0, out.getvalue(), err.getvalue()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = os.dup(1), os.dup(2)
+    with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
+        os.dup2(fo.fileno(), 1)
+        os.dup2(fe.fileno(), 2)
+        try:
+            try:
+                rc = st(*args)
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+            except Exception as e:      # samba-tool lève parfois au lieu de rendre un code
+                sys.stderr.write("%s: %s\n" % (type(e).__name__, e))
+                rc = 1
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            os.close(saved[0])
+            os.close(saved[1])
+        fo.seek(0)
+        fe.seek(0)
+        out = fo.read().decode("utf-8", "replace")
+        err = fe.read().decode("utf-8", "replace")
+    return rc or 0, out, err
 
 
 def provision(meta, pw, sdir, rundir, logdir, forwarder):
@@ -292,6 +348,212 @@ def provision(meta, pw, sdir, rundir, logdir, forwarder):
     # dernières lignes seulement, sans le mot de passe : le reste va au journal de root
     tail = [l for l in text.splitlines() if l.strip()][-8:]
     sys.stdout.write("\n".join(tail) + "\n")
+    return rc
+
+
+def join(meta, pw, sdir, rundir, logdir, forwarder):
+    args = ["domain", "join", meta["realm"], "DC", "--server=" + meta["server"], "--username=Administrator", "--password=" + pw,
+            "--targetdir=" + sdir, "--option=netbios name = " + meta["dc"].upper(), "--option=ad dc functional level = " + meta["level"],
+            "--option=interfaces = " + meta["address"], "--option=bind interfaces only = yes", "--option=pid directory = " + rundir,
+            "--option=ncalrpc dir = %s/ncalrpc" % rundir, "--option=winbindd socket directory = %s/winbindd" % rundir,
+            "--dns-backend=SAMBA_INTERNAL"]
+    if forwarder:
+        args.append("--option=dns forwarder = " + forwarder)
+    rc, out, err = samba_tool(args)
+    tail = [l for l in (out + err).replace(pw, "***").splitlines() if l.strip()][-8:]
+    sys.stdout.write("\n".join(tail) + "\n")
+    return rc
+
+
+def demote(conf, pw, server):
+    rc, out, err = samba_tool(["domain", "demote", "-s", conf, "--server=" + server, "--username=Administrator", "--password=" + pw])
+    sys.stdout.write("\n".join([l for l in (out + err).replace(pw, "***").splitlines() if l.strip()][-4:]) + "\n")
+    return rc
+
+
+def fsmo_transfer(conf, pw, address):
+    rc, out, err = samba_tool(["fsmo", "transfer", "--role=all", "-s", conf, "-H", "ldap://" + address, "--username=Administrator", "--password=" + pw])
+    sys.stdout.write("\n".join([l for l in (out + err).replace(pw, "***").splitlines() if l.strip()][-8:]) + "\n")
+    return rc
+
+
+def _samdb(conf):
+    from samba.auth import system_session
+    from samba.param import LoadParm
+    from samba.samdb import SamDB
+    lp = LoadParm()
+    lp.load(conf)
+    return lp, SamDB(url=os.path.join(lp.get("private dir"), "sam.ldb"), session_info=system_session(), lp=lp)
+
+
+def peers(conf):
+    """Contrôleurs du domaine (objets nTDSDSA) avec leur nom DNS et leurs adresses A, lus dans la base locale (aucun réseau)."""
+    import ldb
+    import uuid
+    from samba.dcerpc import dnsp
+    from samba.ndr import ndr_unpack
+    lp, db = _samdb(conf)
+    base, cfg, realm = db.domain_dn(), str(db.get_config_basedn()), lp.get("realm").lower()
+    out = []
+    for m in db.search(base="CN=Sites," + cfg, scope=ldb.SCOPE_SUBTREE, expression="(objectClass=nTDSDSA)", attrs=["objectGUID"]):
+        guid = str(uuid.UUID(bytes_le=bytes(m["objectGUID"][0])))
+        srv = db.search(base=m.dn.parent(), scope=ldb.SCOPE_BASE, attrs=["dNSHostName", "cn"])[0]
+        fqdn = str(srv["dNSHostName"][0]).lower() if "dNSHostName" in srv else ""
+        host = fqdn.split(".")[0]
+        addrs = []
+        if host and LABEL.match(host):
+            try:
+                r = db.search(base="DC=%s,DC=%s,CN=MicrosoftDNS,DC=DomainDnsZones,%s" % (host, realm, base), scope=ldb.SCOPE_BASE, attrs=["dnsRecord"])
+                for v in r[0].get("dnsRecord", []):
+                    rec = ndr_unpack(dnsp.DnssrvRpcRecord, bytes(v))
+                    if rec.wType == dnsp.DNS_TYPE_A and norm_address(str(rec.data)):
+                        addrs.append(str(rec.data))
+            except ldb.LdbError:
+                pass
+        if not fqdn.endswith("." + realm) or not DCNAME.match(host):
+            continue      # nom inattendu : jamais écrit dans /etc/hosts
+        out.append({"name": str(srv["cn"][0]).upper()[:15], "fqdn": fqdn, "guid": guid, "addresses": sorted(set(addrs))[:4]})
+    return sorted(out, key=lambda x: x["name"])
+
+
+def _peers_arg(path):
+    raw = load_json(path)
+    items = raw.get("peers") if isinstance(raw.get("peers"), list) else None
+    if items is None:
+        die("liste de contrôleurs attendue")
+    ok = []
+    for p in items[:16]:
+        if not isinstance(p, dict):
+            continue
+        fqdn, guid = str(p.get("fqdn", "")), str(p.get("guid", ""))
+        addrs = [a for a in p.get("addresses", []) if isinstance(a, str) and norm_address(a)]
+        if norm_realm(fqdn) != fqdn or not re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", guid):
+            continue
+        ok.append({"fqdn": fqdn, "guid": guid, "addresses": addrs})
+    return ok
+
+
+def with_self(meta, peer_list, me_fqdn=None):
+    """L'adresse du contrôleur local vient de sa description (sûre), même si son enregistrement A n'est pas encore dans le DNS du domaine."""
+    me = (me_fqdn or "%s.%s" % (meta["dc"], meta["realm"])).lower()
+    out = []
+    for p in peer_list:
+        if p["fqdn"] == me and meta["address"] not in p["addresses"]:
+            p = dict(p, addresses=[meta["address"]] + p["addresses"])
+        out.append(p)
+    return out
+
+
+def render_krb5(meta, peer_list):
+    realm = meta["realm"].upper()
+    kdcs = [meta["address"]] + [a for p in peer_list for a in p["addresses"] if a != meta["address"]]
+    seen = []
+    for k in kdcs:
+        if k not in seen:
+            seen.append(k)
+    lines = ["# Généré par ddibuntu-samba (Ipnoria) : Kerberos du contrôleur de domaine (KRB5_CONFIG de ddibuntu-samba.service).",
+             "# Les KDC sont nommés : le résolveur de l'appliance ne connaît pas les enregistrements SRV du domaine.",
+             "[libdefaults]", "\tdefault_realm = %s" % realm, "\tdns_lookup_realm = false", "\tdns_lookup_kdc = false", "",
+             "[realms]", "\t%s = {" % realm] + ["\t\tkdc = %s" % k for k in seen] + ["\t}", "", "[domain_realm]",
+             "\t.%s = %s" % (meta["realm"], realm), "\t%s = %s" % (meta["realm"], realm), ""]
+    return "\n".join(lines)
+
+
+HOSTS_BEGIN = "# BEGIN ipnoria-samba (bloc géré par ddibuntu-samba : ne pas modifier)"
+HOSTS_END = "# END ipnoria-samba"
+
+
+def hosts_sync(path, peer_list, realm):
+    """Réécrit le seul bloc géré de /etc/hosts ; le reste du fichier est conservé octet pour octet. Code 0 = inchangé, 3 = modifié."""
+    try:
+        cur = read_small(path, 1 << 20).decode("utf-8", "replace")
+    except SystemExit:
+        cur = ""
+    keep, inside = [], False
+    for l in cur.split("\n"):
+        if l == HOSTS_BEGIN:
+            inside = True
+            continue
+        if l == HOSTS_END:
+            inside = False
+            continue
+        if not inside:
+            keep.append(l)
+    while keep and keep[-1] == "":
+        keep.pop()
+    block = []
+    for p in peer_list:
+        if not p["fqdn"].endswith("." + realm):
+            continue
+        for a in p["addresses"][:1]:
+            block.append("%s\t%s %s %s._msdcs.%s" % (a, p["fqdn"], p["fqdn"].split(".")[0], p["guid"], realm))
+    new = "\n".join(keep + ([HOSTS_BEGIN] + block + [HOSTS_END] if block else [])) + "\n"
+    if new == cur:
+        return 0
+    full = confined(path)
+    tmp = full + ".ipnoria-samba.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new)
+    st = os.stat(full) if os.path.exists(full) else None
+    os.chmod(tmp, st.st_mode & 0o777 if st else 0o644)
+    os.replace(tmp, full)
+    return 3
+
+
+def _local_address(conf):
+    from samba.param import LoadParm
+    lp = LoadParm()
+    lp.load(conf)
+    a = (lp.get("interfaces") or [""])
+    a = a[0] if isinstance(a, list) else str(a).split()[0]
+    return norm_address(a) or die("adresse du contrôleur introuvable dans smb.conf")
+
+
+def replication(conf):
+    """Voisins entrants par partition : échecs consécutifs, dernier succès, dernier essai, résultat (compte machine, aucun mot de passe).
+    Le contrôleur est joint par SON ADRESSE (sans argument, samba-tool le cherche par son nom, inconnu du résolveur de l'appliance)."""
+    rc, out, err = samba_tool(["drs", "showrepl", _local_address(conf), "--json", "-P", "-s", conf])
+    if rc != 0:
+        return {"ok": False, "error": (err or out).strip().splitlines()[-1][:200] if (err or out).strip() else "showrepl"}
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return {"ok": False, "error": "réponse illisible"}
+    parts = []
+    for r in d.get("repsFrom", [])[:32]:
+        parts.append({"nc": str(r.get("NC dn", ""))[:200], "peer": str(r.get("DSA objectGUID", ""))[:36], "failures": int(r.get("consecutive failures", 0) or 0),
+                      "lastSuccess": str(r.get("last success", ""))[:64], "lastAttempt": str(r.get("last attempt time", ""))[:64], "result": str(r.get("last attempt message", ""))[:120]})
+    return {"ok": True, "partitions": parts}
+
+
+def replicate_all(conf, peer):
+    lp, db = _samdb(conf)
+    me = "%s.%s" % (lp.get("netbios name").lower(), lp.get("realm").lower())
+    base = str(db.domain_dn())
+    ncs = [base, str(db.get_config_basedn()), str(db.get_schema_basedn()), "DC=DomainDnsZones," + base, "DC=ForestDnsZones," + base]
+    bad = 0
+    for nc in ncs:
+        for dst, src in ((me, peer), (peer, me)):
+            rc, out, err = samba_tool(["drs", "replicate", dst, src, nc, "-P", "-s", conf])
+            if rc != 0:
+                bad += 1
+                sys.stderr.write("%s ← %s %s : %s\n" % (dst, src, nc.split(",")[0], ((err or out).strip().splitlines() or ["?"])[-1][:160]))
+    print("%d/%d réplications réussies" % (2 * len(ncs) - bad, 2 * len(ncs)))
+    return 1 if bad else 0
+
+
+def reps_to(conf):
+    rc, out, err = samba_tool(["drs", "showrepl", _local_address(conf), "--json", "-P", "-s", conf])
+    try:
+        return len(json.loads(out).get("repsTo", [])) if rc == 0 else -1
+    except ValueError:
+        return -1
+
+
+def kcc(conf, server=None):
+    args = ["drs", "kcc", server or _local_address(conf), "-P", "-s", conf]
+    rc, out, err = samba_tool(args)
+    sys.stdout.write(((out + err).strip().splitlines() or [""])[-1][:200] + "\n")
     return rc
 
 
@@ -394,6 +656,40 @@ def main():
         meta = load_json(a[0])
         pw = check_password(a[1], meta)
         sys.exit(provision(meta, pw, a[2], a[3], a[4], norm_address(a[5]) if a[5] else None))
+    elif cmd == "check-secret" and len(a) == 1:
+        # mot de passe d'un compte EXISTANT (jonction, rôles) : pas de règle de complexité, seulement une forme sûre
+        pw = read_small(a[0], 1024).decode("utf-8", "replace").rstrip("\n")
+        if not (1 <= len(pw) <= 128) or any(ord(c) < 32 or ord(c) == 127 for c in pw):
+            die("mot de passe : 1 à 128 caractères, sans caractère de contrôle")
+    elif cmd == "check-join" and len(a) == 1:
+        print(json.dumps(check_join(a[0]), sort_keys=True))
+    elif cmd == "join" and len(a) == 6:
+        meta = load_json(a[0])
+        pw = read_small(a[1], 1024).decode("utf-8").rstrip("\n")
+        sys.exit(join(meta, pw, a[2], a[3], a[4], norm_address(a[5]) if a[5] else None))
+    elif cmd == "demote" and len(a) == 3:
+        sys.exit(demote(a[0], read_small(a[1], 1024).decode("utf-8").rstrip("\n"), norm_address(a[2]) or die("serveur invalide")))
+    elif cmd == "fsmo-transfer" and len(a) == 3:
+        sys.exit(fsmo_transfer(a[0], read_small(a[1], 1024).decode("utf-8").rstrip("\n"), norm_address(a[2]) or die("adresse invalide")))
+    elif cmd == "peers" and len(a) == 1:
+        print(json.dumps({"peers": peers(a[0])}, sort_keys=True))
+    elif cmd == "render-krb5" and len(a) == 2:
+        meta = load_json(a[0])
+        sys.stdout.write(render_krb5(meta, with_self(meta, _peers_arg(a[1]))))
+    elif cmd == "hosts-sync" and len(a) in (3, 4):
+        realm = norm_realm(a[2]) or die("domaine invalide")
+        lst = _peers_arg(a[1])
+        if len(a) == 4:
+            lst = with_self(load_json(a[3]), lst)
+        sys.exit(hosts_sync(a[0], lst, realm))
+    elif cmd == "replication" and len(a) == 1:
+        print(json.dumps(replication(a[0]), sort_keys=True))
+    elif cmd == "replicate-all" and len(a) == 2:
+        sys.exit(replicate_all(a[0], norm_realm(a[1]) or die("pair invalide")))
+    elif cmd == "reps-to" and len(a) == 1:
+        print(reps_to(a[0]))
+    elif cmd == "kcc" and len(a) in (1, 2):
+        sys.exit(kcc(a[0], (norm_realm(a[1]) or die("serveur invalide")) if len(a) == 2 else None))
     elif cmd == "directory" and len(a) == 1:
         print(json.dumps(directory(a[0]), sort_keys=True))
     elif cmd == "listen-excluded" and len(a) == 2:

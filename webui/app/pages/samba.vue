@@ -3,6 +3,7 @@
 // réserver le domaine et l'adresse dédiée du contrôleur, déployer la configuration DNS (le BIND d'Ipnoria cesse d'écouter cette adresse),
 // créer le domaine. Le service est piloté par root (ddibuntu-samba) à partir d'une demande déposée par la console : après chaque action on
 // attend la publication du résultat. Le mot de passe de l'administrateur du domaine n'est montré qu'une fois et n'est jamais conservé.
+// B2.1 : depuis le leader, un contrôleur de plus est réservé sur un autre nœud de données ; la jonction se lance depuis la console de CE nœud.
 const { t } = useT(); const api = useApi(); const toast = useToast(); const { ask } = useConfirm(); const fmt = useFmt()
 const { isAdmin } = useRole()
 
@@ -11,6 +12,9 @@ const status = computed(() => data.value?.status ?? null)
 const settings = computed(() => data.value?.settings ?? null)
 const result = computed(() => data.value?.result ?? null)
 const provisioned = computed(() => !!status.value?.provisioned)
+const mine = computed(() => data.value?.mine ?? null)
+const isMember = computed(() => mine.value?.kind === 'member')
+const canWriteDb = computed(() => data.value?.role !== 'replica')   // un secondaire du cluster ne réserve rien et ne déploie rien (base en lecture seule)
 const waiting = computed(() => !!busy.value || !!data.value?.requestPending)
 async function load() { try { data.value = await api.call('GET', '/samba', undefined, { silent: true }) } catch (e: any) { err.value = e?.info?.message ?? '' } }
 async function settle() {   // attend que root ait traité la demande (le résultat est publié, la demande disparaît) : 4 minutes au plus
@@ -60,6 +64,26 @@ async function provision() {
 }
 async function copy(v: string) { try { await navigator.clipboard.writeText(v); toast.add({ title: t('common.copied'), color: 'success' }) } catch { /* presse-papiers indisponible */ } }
 
+// ---- B2.1 : contrôleurs supplémentaires (réservés depuis le leader) ----
+const mf = reactive({ node: '', dc: '', address: '' })
+const addMember = () => run('member', async () => {
+  await api.call('POST', '/samba/members', { node: mf.node, dc: mf.dc, address: mf.address })
+  Object.assign(mf, { node: '', dc: '', address: '' }); toast.add({ title: t('samba.member_reserved'), color: 'success' })
+}, false)
+async function removeMember(n: string) {
+  if (!(await ask(t('samba.member_remove_title'), t('samba.member_remove_body', { node: n }), true))) return
+  await run('member', () => api.call('DELETE', `/samba/members/${encodeURIComponent(n)}`), false)
+}
+const jp = reactive({ text: '', show: false })
+async function joinDomain() {
+  if (!(await ask(t('samba.join_title'), t('samba.join_body', { realm: settings.value?.realm ?? '', address: mine.value?.address ?? '' }), false))) return
+  await run('join', async () => { try { await api.call('POST', '/samba/join', { password: jp.text }) } finally { jp.text = '' } })
+}
+const fs = reactive({ open: false, text: '' })
+async function fsmo() { fs.open = false; await run('fsmo', async () => { try { await api.call('POST', '/samba/fsmo', { password: fs.text }) } finally { fs.text = '' } }) }
+const otherDcs = computed(() => (status.value?.peers ?? []).filter((p: any) => p.name.toUpperCase() !== (status.value?.domain?.dc ?? '').toUpperCase()).length)
+const replRows = computed(() => (status.value?.replication?.partitions ?? []).map((p: any) => ({ ...p, nc: p.nc.split(',')[0] })))
+
 // ---- Exploitation ----
 async function stop() { if (await ask(t('samba.stop_title'), t('samba.stop_body'), true)) await run('stop', () => api.call('POST', '/samba/stop', {})) }
 const start = () => run('start', () => api.call('POST', '/samba/start', {}))
@@ -67,11 +91,10 @@ const refresh = () => run('refresh', () => api.call('POST', '/samba/refresh', {}
 const netsEdit = ref('')
 watch(status, (s) => { if (s?.domain && !netsEdit.value) netsEdit.value = s.domain.nets.join(', ') }, { immediate: true })
 const saveNets = () => run('nets', () => api.call('PUT', '/samba/nets', { nets: split(netsEdit.value) }))
-const un = reactive({ open: false, realm: '' })
+const un = reactive({ open: false, realm: '', password: '' })
 async function uninstall() {
   un.open = false
-  await run('uninstall', () => api.call('POST', '/samba/uninstall', { realm: un.realm }))
-  un.realm = ''
+  try { await run('uninstall', () => api.call('POST', '/samba/uninstall', { realm: un.realm, password: un.password || null })) } finally { Object.assign(un, { realm: '', password: '' }) }
 }
 
 const LEVELS: Record<number, string> = { 2: '2003', 3: '2008', 4: '2008 R2', 5: '2012', 6: '2012 R2', 7: '2016' }
@@ -100,6 +123,7 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
     <UAlert v-if="!isAdmin" color="neutral" variant="subtle" icon="i-lucide-lock" :title="t('samba.admin_only')" />
     <UAlert v-if="data?.witness" color="neutral" variant="subtle" icon="i-lucide-scale" :title="t('samba.witness')" data-test="samba-witness" />
     <UAlert v-if="data?.otherNode" color="info" variant="subtle" icon="i-lucide-server" :title="t('samba.other_node', { node: settings?.node ?? '?' })" data-test="samba-other-node" />
+    <UAlert v-if="isMember && !provisioned" color="info" variant="subtle" icon="i-lucide-git-merge" :title="t('samba.member_here', { dc: mine?.dc ?? '', realm: settings?.realm ?? '' })" data-test="samba-member-here" />
     <UAlert v-if="status && !status.installed" color="warning" variant="subtle" icon="i-lucide-package-x" :title="t('samba.absent_title')" :description="t('samba.absent_body')" data-test="samba-absent" />
     <UAlert v-if="status?.provisioned && status.cveFixed === false" color="error" variant="subtle" icon="i-lucide-shield-alert" :title="t('samba.cve_title')" :description="t('samba.cve_body', { version: status.version, min: status.cveMin })" data-test="samba-cve" />
 
@@ -132,7 +156,60 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
         <UButton icon="i-lucide-play" :label="t('samba.start')" :loading="busy === 'start'" :disabled="waiting || status?.active" data-test="samba-start" @click="start" />
         <UButton icon="i-lucide-power" color="neutral" variant="outline" :label="t('samba.stop')" :loading="busy === 'stop'" :disabled="waiting || !status?.active" data-test="samba-stop" @click="stop" />
         <UButton icon="i-lucide-refresh-cw" color="neutral" variant="outline" :label="t('samba.refresh')" :loading="busy === 'refresh'" :disabled="waiting" data-test="samba-refresh" @click="refresh" />
+        <UButton v-if="otherDcs > 0" icon="i-lucide-crown" color="neutral" variant="outline" :label="t('samba.fsmo_take')" :loading="busy === 'fsmo'" :disabled="waiting || !status?.active" data-test="samba-fsmo" @click="fs.open = true" />
         <UButton icon="i-lucide-trash-2" color="error" variant="outline" :label="t('samba.uninstall')" :disabled="waiting" data-test="samba-uninstall" @click="un.open = true" />
+      </div>
+    </UCard>
+
+    <UCard v-if="isAdmin && provisioned && (status?.peers?.length ?? 0) > 1" data-test="samba-replication">
+      <template #header>
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-medium">{{ t('samba.repl') }}</span>
+          <UBadge :color="status?.replication?.ok && !replRows.some((r: any) => r.failures) ? 'success' : 'warning'" variant="subtle" :label="status?.replication?.ok ? t('samba.repl_read') : t('samba.repl_unread')" />
+        </div>
+      </template>
+      <p class="text-sm text-muted mb-2">{{ t('samba.repl_help', { dcs: (status?.peers ?? []).map((p: any) => `${p.name} (${p.addresses.join(', ') || '?'})`).join(', ') }) }}</p>
+      <p v-if="status?.replication && !status.replication.ok" class="text-sm text-error">{{ status.replication.error }}</p>
+      <table v-else class="w-full text-sm">
+        <thead><tr class="text-left text-muted"><th class="py-1">{{ t('samba.repl_nc') }}</th><th>{{ t('samba.repl_last') }}</th><th class="num">{{ t('samba.repl_failures') }}</th></tr></thead>
+        <tbody><tr v-for="r in replRows" :key="r.nc" class="border-t border-default"><td class="py-1 font-mono text-xs">{{ r.nc }}</td><td class="text-xs">{{ r.lastSuccess || '—' }}</td><td class="num" :class="r.failures ? 'text-warning' : ''">{{ r.failures }}</td></tr></tbody>
+      </table>
+      <p class="text-xs text-dimmed mt-2">{{ t('samba.repl_note') }}</p>
+    </UCard>
+
+    <UCard v-if="isAdmin && mine?.kind === 'first' && data?.clustered && canWriteDb" data-test="samba-members">
+      <template #header><span class="font-medium">{{ t('samba.members') }}</span></template>
+      <p class="text-sm text-muted mb-3">{{ t('samba.members_help') }}</p>
+      <ul v-if="settings?.members?.length" class="text-sm mb-3 space-y-1">
+        <li v-for="m in settings.members" :key="m.node" class="flex items-center gap-2"><span class="font-mono">{{ m.dc }}</span><span class="text-muted">{{ t('samba.member_on', { node: m.node, address: m.address }) }}</span>
+          <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-x" :aria-label="t('samba.member_remove_title')" :disabled="waiting" @click="removeMember(m.node)" /></li>
+      </ul>
+      <div v-if="data?.candidates?.length" class="grid gap-3 sm:grid-cols-4 items-end">
+        <UFormField :label="t('samba.member_node')"><USelect v-model="mf.node" :items="data.candidates" class="w-full" data-test="samba-member-node" /></UFormField>
+        <UFormField :label="t('samba.dc')"><UInput v-model="mf.dc" class="w-full font-mono" placeholder="dc2" data-test="samba-member-dc" /></UFormField>
+        <UFormField :label="t('samba.address')"><UInput v-model="mf.address" class="w-full font-mono" placeholder="192.0.2.51" data-test="samba-member-address" /></UFormField>
+        <UButton icon="i-lucide-bookmark-plus" :label="t('samba.member_add')" :loading="busy === 'member'" :disabled="waiting || !mf.node" data-test="samba-member-add" @click="addMember" />
+      </div>
+      <p v-else class="text-xs text-dimmed">{{ t('samba.members_none') }}</p>
+      <p class="text-xs text-dimmed mt-2">{{ t('samba.members_dns') }}</p>
+    </UCard>
+
+    <UCard v-if="isAdmin && isMember && !provisioned" data-test="samba-join">
+      <template #header>
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-medium">{{ t('samba.join_step') }}</span>
+          <UBadge :color="data?.dns?.reservationDeployed ? 'success' : 'warning'" variant="subtle" :label="data?.dns?.reservationDeployed ? t('samba.dns_done') : t('samba.dns_todo')" />
+        </div>
+      </template>
+      <p class="text-sm text-muted mb-3">{{ t('samba.join_help', { address: mine?.address ?? '', server: settings?.address ?? '' }) }}</p>
+      <p v-if="!data?.dns?.reservationDeployed" class="text-sm text-warning mb-3">{{ t('samba.join_needs_dns') }}</p>
+      <UFormField :label="t('samba.join_password')" :help="t('samba.join_password_hint')">
+        <UInput v-model="jp.text" :type="jp.show ? 'text' : 'password'" class="w-full font-mono" autocomplete="off" data-test="samba-join-password">
+          <template #trailing><UButton size="xs" color="neutral" variant="link" :icon="jp.show ? 'i-lucide-eye-off' : 'i-lucide-eye'" :aria-label="t('samba.password_toggle')" @click="jp.show = !jp.show" /></template>
+        </UInput>
+      </UFormField>
+      <div class="flex flex-wrap gap-2 mt-4">
+        <UButton icon="i-lucide-git-merge" :label="t('samba.join')" :loading="busy === 'join'" :disabled="waiting || !jp.text || !data?.dns?.reservationDeployed || !status?.installed" data-test="samba-join-run" @click="joinDomain" />
       </div>
     </UCard>
 
@@ -145,7 +222,7 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
       </div>
     </UCard>
 
-    <template v-if="isAdmin && !provisioned && !data?.witness">
+    <template v-if="isAdmin && !provisioned && !data?.witness && !isMember && canWriteDb && (!settings || mine?.kind === 'first')">
       <UCard data-test="samba-step1">
         <template #header><span class="font-medium">{{ t('samba.step1') }}</span></template>
         <p class="text-sm text-muted mb-3">{{ t('samba.step1_help') }}</p>
@@ -193,6 +270,7 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
       <template #header><span class="font-medium">{{ t('samba.limits') }}</span></template>
       <ul class="text-sm text-muted list-disc ps-5 space-y-1">
         <li>{{ t('samba.limit_one') }}</li>
+        <li>{{ t('samba.limit_failover') }}</li>
         <li>{{ t('samba.limit_sysvol') }}</li>
         <li>{{ t('samba.limit_dns') }}</li>
         <li>{{ t('samba.limit_windows') }}</li>
@@ -210,14 +288,27 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
       </template>
     </UModal>
 
+    <UModal v-model:open="fs.open" :title="t('samba.fsmo_title')" :description="t('samba.fsmo_desc', { dc: status?.domain?.dc ?? '' })">
+      <template #body>
+        <div class="flex flex-col gap-3">
+          <UFormField :label="t('samba.join_password')"><UInput v-model="fs.text" type="password" class="w-full font-mono" autocomplete="off" data-test="samba-fsmo-password" /></UFormField>
+          <div class="flex justify-end gap-2">
+            <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="fs.open = false; fs.text = ''" />
+            <UButton icon="i-lucide-crown" :label="t('samba.fsmo_take')" :disabled="!fs.text" data-test="samba-fsmo-confirm" @click="fsmo" />
+          </div>
+        </div>
+      </template>
+    </UModal>
+
     <UModal v-model:open="un.open" :title="t('samba.un_title')" :description="t('samba.un_desc', { realm: status?.domain?.realm ?? '' })">
       <template #body>
         <div class="flex flex-col gap-3">
           <UAlert color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="t('samba.un_warn')" />
           <UFormField :label="t('samba.un_label')"><UInput v-model="un.realm" class="w-full font-mono" :placeholder="status?.domain?.realm ?? ''" data-test="samba-un-realm" /></UFormField>
+          <UFormField v-if="otherDcs > 0" :label="t('samba.join_password')" :help="t('samba.un_password_hint')"><UInput v-model="un.password" type="password" class="w-full font-mono" autocomplete="off" data-test="samba-un-password" /></UFormField>
           <div class="flex justify-end gap-2">
             <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="un.open = false" />
-            <UButton color="error" icon="i-lucide-trash-2" :label="t('samba.uninstall')" :disabled="un.realm.trim().toLowerCase() !== (status?.domain?.realm ?? '#')" data-test="samba-un-confirm" @click="uninstall" />
+            <UButton color="error" icon="i-lucide-trash-2" :label="t('samba.uninstall')" :disabled="un.realm.trim().toLowerCase() !== (status?.domain?.realm ?? '#') || (otherDcs > 0 && !un.password)" data-test="samba-un-confirm" @click="uninstall" />
           </div>
         </div>
       </template>

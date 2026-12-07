@@ -1,6 +1,6 @@
-# Contrôleur de domaine Samba AD hébergé (itération B2.0)
+# Contrôleurs de domaine Samba AD hébergés (itérations B2.0 et B2.1)
 
-Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). Cette première itération crée **un domaine neuf** avec **un seul contrôleur** sur le nœud où l'on travaille. Le second contrôleur, la jonction à un domaine existant, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
+Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
 ## Parcours dans la console (Exploitation › Contrôleur de domaine, administrateur)
 
@@ -15,6 +15,23 @@ Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un 
 - `smb.conf` est écrit par root à partir des seules valeurs validées (jamais repris de la console), avec `interfaces = <adresse>` et `bind interfaces only = yes` (jamais `interfaces = lo`, qui couvre toutes les adresses de `lo`), des dossiers de pid et de sockets propres (`/run/ddibuntu-samba`) et `dns forwarder` = adresse principale (BIND d'Ipnoria).
 - Le domaine vit dans `/var/lib/ddibuntu/samba` (root, 0700). L'unité `ddibuntu-samba.service` pose l'adresse (`ExecStartPre`), lance `samba --foreground` et retire l'adresse à l'arrêt (`ExecStopPost`).
 - Le paquet `samba-ad-dc` d'Ubuntu (`samba-ad-dc.service`) est désactivé et masqué : seul `ddibuntu-samba` démarre un contrôleur.
+
+## Second contrôleur (B2.1)
+
+1. **Depuis la console du leader** (la base n'est inscriptible que là) : *Contrôleurs supplémentaires* → nœud de données, nom du contrôleur, adresse dédiée. L'adresse est ajoutée à l'exclusion de `listen-on` sur tous les nœuds.
+2. **Déployer la configuration DNS** depuis le leader.
+3. **Depuis la console du nœud réservé** (secondaire du cluster) : *Rejoindre le domaine*, avec le mot de passe du compte `Administrator` du domaine (utilisé une fois par root, effacé, jamais conservé). Les routes du contrôleur qui ne font que déposer une demande pour root (`join`, `fsmo`, `start`, `stop`, `refresh`, `uninstall`) sont autorisées sur un secondaire ; tout ce qui écrit en base reste réservé au leader.
+
+**Pourquoi un `krb5.conf` et un bloc `/etc/hosts` propres au contrôleur.** Le résolveur de l'appliance (serveurs DNS de l'installation) ne connaît pas le domaine. Au labo : jonction possible par adresse (`--server`), mais réplication impossible (`WERR_NO_LOGON_SERVERS` faute de KDC trouvé, puis `WERR_FILE_NOT_FOUND` faute de résoudre `GUID._msdcs`). D'où :
+- `/var/lib/ddibuntu/samba/etc/krb5.conf` (`Environment=KRB5_CONFIG` de l'unité) : KDC **nommés** (le contrôleur local d'abord), `dns_lookup_kdc = false` ; `/etc/krb5.conf` (intégration à un AD externe) n'est jamais touché ;
+- un **bloc géré de `/etc/hosts`** (`# BEGIN ipnoria-samba` … `# END ipnoria-samba`) : nom, nom court et `GUID._msdcs` de chaque contrôleur ; le reste du fichier est conservé octet pour octet ;
+- `/var/lib/ddibuntu/samba/etc/resolv.conf` (`Environment=RESOLV_CONF`) et `dns update command = samba_dnsupdate --use-samba-tool --rpc-server-ip=<adresse>` : les enregistrements DNS du contrôleur sont publiés par RPC auprès de lui-même (sinon `samba_dnsupdate` cherche le serveur primaire par le résolveur de l'appliance et échoue sans bruit).
+
+Après la jonction, root lance `samba_dnsupdate`, le KCC local, puis **réplique chaque partition dans les deux sens** avec le compte machine : c'est ce qui crée les références `repsTo`, sans lesquelles aucune notification de changement ne part (une modification attend alors le tirage périodique). Mesuré au labo : 2 à 5 s dans chaque sens ensuite.
+
+**Entretien** (`ddibuntu-samba-maint.timer`, toutes les 2 minutes) : recalcule `krb5.conf` et le bloc de `/etc/hosts` depuis l'annuaire local (redémarre le contrôleur si ses KDC changent, par exemple quand un autre nœud vient de rejoindre), et rejoue la réplication initiale s'il manque des `repsTo`. L'état publie les contrôleurs du domaine et la réplication entrante par partition (lue avec le compte machine, aucun mot de passe).
+
+**Rôles et retrait** : *Prendre les rôles FSMO* transfère les sept rôles vers le contrôleur local (mot de passe `Administrator`, l'autre contrôleur doit répondre). Supprimer un contrôleur parmi plusieurs le **rétrograde** d'abord (mot de passe exigé ; refusé s'il détient encore des rôles), puis efface ses fichiers après 14 jours.
 
 ## Contrôles de root avant tout démarrage
 
@@ -33,7 +50,9 @@ Paquet **Samba d'Ubuntu 24.04** (4.19.5), corrigé par rétroportage : la versio
 
 ## Limites de B2.0
 
-- Un seul contrôleur ; aucune jonction du second nœud, aucune jonction à un domaine existant.
+- Un contrôleur par nœud de données ; aucune jonction à un domaine existant hors d'Ipnoria (Samba ou Windows).
+- Perte d'un nœud : aucun transfert automatique des rôles, aucune saisie des rôles d'un contrôleur disparu depuis la console.
+- Un contrôleur qui rejoint le domaine a un SYSVOL vide tant que la copie (B3) n'existe pas.
 - Pas de copie de SYSVOL (B3), pas de renvoi DNS ni d'options DHCP automatiques (B4) : la zone du domaine est servie par le contrôleur, à régler à la main dans le BIND d'Ipnoria si les postes l'interrogent.
 - LDAPS avec le certificat auto-signé de Samba ; certificat de la PKI d'Ipnoria non encore branché (essai de labo : le renouvellement demande un redémarrage de Samba).
 - Domaine absent des sauvegardes de l'appliance.
@@ -41,4 +60,4 @@ Paquet **Samba d'Ubuntu 24.04** (4.19.5), corrigé par rétroportage : la versio
 
 ## Tests
 
-`tests/b47-samba-live.sh` (vrai Samba), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts` : voir `TESTING.md`.
+`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts` : voir `TESTING.md`.

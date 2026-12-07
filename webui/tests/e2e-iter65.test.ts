@@ -202,8 +202,66 @@ describe('cluster', () => {
     code(await admin.put('/api/samba/settings', RES), 409, 'samba_other_node')
     await markDeployed()
     code(await admin.post('/api/samba/provision', {}), 409, 'samba_other_node')
-    code(await admin.put('/api/samba/nets', { nets: ['10.30.0.0/24'] }), 409, 'samba_other_node')
+    code(await admin.put('/api/samba/nets', { nets: ['10.30.0.0/24'] }), 409, 'samba_not_reserved')
+  })
+  it('B2.1 : contrôleur supplémentaire réservé depuis le leader, refusé sur l\'arbitre, un nœud inconnu ou en doublon', async () => {
+    cl({ node: 'n1' })
+    code(await admin.post('/api/samba/members', { node: 'n3', dc: 'dc2', address: '10.77.5.51' }), 409, 'samba_member_node')
+    code(await admin.post('/api/samba/members', { node: 'n9', dc: 'dc2', address: '10.77.5.51' }), 409, 'samba_member_node')
+    code(await admin.post('/api/samba/members', { node: 'n1', dc: 'dc2', address: '10.77.5.51' }), 409, 'samba_member_node')
+    code(await admin.post('/api/samba/members', { node: 'n2', dc: 'dc1', address: '10.77.5.51' }), 409, 'samba_member_conflict')
+    code(await admin.post('/api/samba/members', { node: 'n2', dc: 'dc2', address: '10.77.5.50' }), 409, 'samba_member_conflict')
+    code(await admin.post('/api/samba/members', { node: 'n2', dc: 'dc 2', address: '10.77.5.51' }), 400, 'validation')
+    const r = await admin.post('/api/samba/members', { node: 'n2', dc: 'DC2', address: '10.77.5.51' })
+    expect(r.status, r.text).toBe(200); expect(r.json).toMatchObject({ node: 'n2', dc: 'dc2', address: '10.77.5.51', nets: ['10.77.5.0/24'] })
+    code(await admin.post('/api/samba/members', { node: 'n2', dc: 'dc3', address: '10.77.5.52' }), 409, 'samba_member_node')
+    const opts = (await admin.get('/api/system/render')).json.files.find((f: any) => f.path === 'named.conf.options')
+    expect(opts.content).toContain('listen-on { !10.77.5.50; !10.77.5.51; any; };')
+    expect((await admin.get('/api/samba')).json.candidates).toEqual([])
+    code(await admin.delete('/api/samba/settings'), 409, 'samba_members_left')
+  })
+  it('B2.1 : jonction depuis le nœud réservé, après le déploiement, mot de passe déposé en 0600 et absent de l\'audit', async () => {
+    cl({ node: 'n2', local_role: 'replica' })
+    const g = (await admin.get('/api/samba')).json
+    expect(g.mine).toMatchObject({ kind: 'member', dc: 'dc2', address: '10.77.5.51' }); expect(g.otherNode).toBe(false)
+    code(await admin.post('/api/samba/provision', {}), 409, 'samba_other_node')
+    code(await admin.post('/api/samba/join', { password: 'Exist1ng-Admin-Pw' }), 409, 'samba_dns_not_deployed')
+    await markDeployed()
+    code(await admin.post('/api/samba/join', {}), 400, 'validation')
+    code(await admin.post('/api/samba/join', { password: 'avec\tcontrôle' }), 400, 'validation')
+    const r = await admin.post('/api/samba/join', { password: 'Exist1ng-Admin-Pw' })
+    expect(r.status, r.text).toBe(200)
+    expect(JSON.parse(readFileSync(REQ, 'utf8'))).toEqual({ action: 'join' })
+    expect(JSON.parse(readFileSync(join(IN, 'join.json'), 'utf8'))).toEqual({ realm: 'corp.example.test', netbios: 'CORP', dc: 'dc2', address: '10.77.5.51', nets: ['10.77.5.0/24'], level: '2016', server: '10.77.5.50' })
+    expect(statSync(join(IN, 'admin.pw')).mode & 0o777).toBe(0o600)
+    expect(await passwordSeen('Exist1ng-Admin-Pw')).toBe(false)
+    rootDone()
+    cl({ node: 'n1' })
+    code(await admin.post('/api/samba/join', { password: 'Exist1ng-Admin-Pw' }), 409, 'samba_not_member')
+  })
+  it('B2.1 : rôles FSMO et retrait d\'un contrôleur parmi deux (mot de passe exigé)', async () => {
+    provisioned({ peers: [{ name: 'DC1', fqdn: 'dc1.corp.example.test', addresses: ['10.77.5.50'] }, { name: 'DC2', fqdn: 'dc2.corp.example.test', addresses: ['10.77.5.51'] }],
+      replication: { ok: true, partitions: [{ nc: 'DC=corp,DC=example,DC=test', failures: 0, lastSuccess: 'Mon Dec  7 15:00:00 2026 CET', lastAttempt: '', result: 'was successful' }] } })
+    const s = (await admin.get('/api/samba')).json.status
+    expect(s.peers).toHaveLength(2); expect(s.replication.partitions[0].failures).toBe(0)
+    code(await admin.post('/api/samba/fsmo', {}), 400, 'validation')
+    expect((await admin.post('/api/samba/fsmo', { password: 'Exist1ng-Admin-Pw' })).status).toBe(200)
+    expect(readFileSync(join(IN, 'admin.pw'), 'utf8')).toBe('Exist1ng-Admin-Pw'); expect(JSON.parse(readFileSync(REQ, 'utf8'))).toEqual({ action: 'fsmo' })
+    rootDone()
+    code(await admin.post('/api/samba/uninstall', { realm: 'corp.example.test' }), 400, 'samba_password_needed')
+    expect((await admin.post('/api/samba/uninstall', { realm: 'corp.example.test', password: 'Exist1ng-Admin-Pw' })).status).toBe(200)
+    expect(readFileSync(join(IN, 'admin.pw'), 'utf8')).toBe('Exist1ng-Admin-Pw')
+    expect(await passwordSeen('Exist1ng-Admin-Pw')).toBe(false)
+    rootDone(); setStatus()
+    expect((await admin.delete('/api/samba/members/n2')).status).toBe(200)
+    expect((await admin.get('/api/system/render')).json.files.find((f: any) => f.path === 'named.conf.options').content).toContain('listen-on { !10.77.5.50; any; };')
     rmSync(CLUSTER, { force: true })
+  })
+  it('B2.1 : le routeur autorise sur un secondaire les seules actions qui n\'écrivent rien en base', async () => {
+    const src = readFileSync(join(__dirname, '../server/utils/router.ts'), 'utf8')
+    const set = /const REPLICA_WRITABLE = new Set\(\[([^\]]*)\]\)/.exec(src)![1]!
+    for (const p of ['/samba/join', '/samba/fsmo', '/samba/start', '/samba/stop', '/samba/refresh', '/samba/uninstall']) expect(set).toContain(`'${p}'`)
+    for (const p of ['/samba/settings', '/samba/members', '/samba/provision', '/samba/nets']) expect(set).not.toContain(`'${p}'`)
   })
 })
 
@@ -217,7 +275,8 @@ describe('état publié par root', () => {
   })
   it('codes d\'erreur traduits', async () => {
     const fr = (await import('../app/i18n/fr')).default as Record<string, string>, en = (await import('../app/i18n/en')).default as Record<string, string>
-    for (const c of ['samba_witness', 'samba_busy', 'samba_other_node', 'samba_provisioned', 'samba_password_not_here', 'samba_not_reserved', 'samba_dns_not_deployed', 'samba_not_provisioned', 'samba_confirm_mismatch']) {
+    for (const c of ['samba_witness', 'samba_busy', 'samba_other_node', 'samba_provisioned', 'samba_password_not_here', 'samba_not_reserved', 'samba_dns_not_deployed', 'samba_not_provisioned', 'samba_confirm_mismatch',
+      'samba_not_clustered', 'samba_member_node', 'samba_member_conflict', 'samba_members_left', 'samba_not_member', 'samba_password_needed']) {
       expect(fr[`err.${c}`], c).toBeTruthy(); expect(en[`err.${c}`], c).toBeTruthy()
     }
   })

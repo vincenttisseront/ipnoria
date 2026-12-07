@@ -63,7 +63,7 @@ chmod 0750 "$TARGET/var/lib/ddibuntu/backup" "$TARGET/var/lib/ddibuntu/backup/ba
 log "services et durcissement"
 in_target groupadd -f ddiadmin
 in_target systemctl enable ddibuntu-firstboot.service nftables.service postgresql.service named.service \
-  ddibuntu-db-init.service ddibuntu-console.service ddibuntu-reload.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-radius-request.path ddibuntu-samba-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer ddibuntu-cluster-setup.path ddibuntu-backup-request.path ddibuntu-backup.timer ddibuntu-health.timer ddibuntu-selfupdate.path ddibuntu-update-check.timer
+  ddibuntu-db-init.service ddibuntu-console.service ddibuntu-reload.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-radius-request.path ddibuntu-samba-request.path ddibuntu-samba-maint.timer ddibuntu-pki-request.path ddibuntu-pki-maint.timer ddibuntu-cluster-setup.path ddibuntu-backup-request.path ddibuntu-backup.timer ddibuntu-health.timer ddibuntu-selfupdate.path ddibuntu-update-check.timer
 # Kea ne démarre qu'après un déploiement contenant au moins une étendue (ddibuntu-reload l'active alors)
 in_target systemctl disable kea-dhcp4-server.service
 # FreeRADIUS ne démarre que sur ordre de la console (ddibuntu-radius) et jamais avec la configuration du paquet (client « localhost » à secret connu)
