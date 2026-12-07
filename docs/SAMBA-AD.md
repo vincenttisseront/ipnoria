@@ -1,4 +1,4 @@
-# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1 et B5.0)
+# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B4 et B5.0)
 
 Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
@@ -48,6 +48,16 @@ Après la jonction, root lance `samba_dnsupdate`, le KCC local, puis **réplique
 
 Paquet **Samba d'Ubuntu 24.04** (4.19.5), corrigé par rétroportage : la version amont ne dit rien de l'état de correction, seule la **révision** compte. L'état publie la révision installée et `cveFixed` (révision ≥ `2:4.19.5+dfsg-4ubuntu9.7`, avis USN-8621-1 qui corrige CVE-2026-58221) ; la console affiche une alerte sinon. Cette révision minimale est à relever à chaque avis Ubuntu concernant le contrôleur.
 
+## DNS du domaine (B4)
+
+Les postes trouvent leurs contrôleurs par DNS (enregistrements SRV de la zone du domaine). Dès la réservation, le rendu du BIND d'Ipnoria contient une **zone de renvoi gérée** : `zone "<domaine>" { type forward; forward only; forwarders { <adresses de tous les contrôleurs réservés>; }; }`, dans chaque vue récursive, recalculée à chaque contrôleur ajouté ou retiré (à déployer, comme l'exclusion d'adresse). Un poste qui interroge Ipnoria trouve donc le domaine ; ses **mises à jour DNS vont directement au contrôleur** désigné par le SOA de la zone (une mise à jour envoyée au BIND est refusée : vu au labo). Dans l'autre sens, chaque contrôleur renvoie au BIND d'Ipnoria ce qu'il ne sert pas (`dns forwarder`, B2.0).
+
+- **DNSSEC** : la zone d'un domaine AD n'est pas signée, et son nom n'existe pas (ou n'est pas délégué) dans le DNS public ; quand la validation est active, `validate-except { "<domaine>"; }` est ajouté pour ce **seul** domaine, sans quoi les réponses renvoyées risquent d'être rejetées (SERVFAIL). **Non vérifié au labo** : le banc n'a pas d'accès DNSSEC réel (le DNS sortant y est intercepté).
+- **Zone homonyme** : une zone du même nom gérée dans Ipnoria masquerait le domaine. La réservation est refusée (`samba_realm_zone_exists`) ; si une telle zone est créée ensuite, la zone de renvoi n'est pas rendue (dans cette vue) et la page l'indique.
+- La zone de renvoi passe telle quelle sur le nœud secondaire du cluster (dérivation de `ddibuntu-reload`, comme toute zone de renvoi).
+
+Restent à faire : options DHCP (serveurs DNS et domaine pour les sous-réseaux des postes), zones inverses, mises à jour DNS du DHCP vers la zone du domaine.
+
 ## Rapport de compatibilité de l'AD source (B1)
 
 Onglet « Migration depuis un AD » de la même page. L'administrateur déclare l'annuaire source (un à cinq serveurs `ldaps://`, un compte de lecture ordinaire, l'autorité de certification facultative) ; le mot de passe est saisi à chaque rapport, utilisé pour une seule liaison puis oublié (ni base, ni audit, ni journal). Le certificat LDAPS est toujours vérifié. **Ipnoria n'écrit rien** dans la source : uniquement des recherches paginées (200 000 objets au plus par liste, signalé sinon), 3 minutes au plus. Seul l'annuaire lui-même note la connexion du compte de lecture (`lastLogonTimestamp`, à la première liaison réussie puis au plus une fois tous les 14 jours environ ; vu au labo).
@@ -95,4 +105,4 @@ Côté source, une liste découpée en tranches (`member;range=…`, AD Microsof
 
 ## Tests
 
-`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts` : voir `TESTING.md`.
+`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts`, `webui/tests/unit-samba-dns.test.ts` : voir `TESTING.md`.

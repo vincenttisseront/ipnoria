@@ -256,6 +256,8 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
           </div>
         </template>
         <p class="text-sm text-muted mb-3">{{ t('samba.step2_help', { address: settings.address }) }}</p>
+        <p v-if="data?.dns?.forward && !data.dns.forward.conflict" class="text-sm mb-3" data-test="samba-dns-forward">{{ t('samba.dns_forward', { realm: data.dns.forward.realm, list: data.dns.forward.forwarders.join(', ') }) }}</p>
+        <UAlert v-else-if="data?.dns?.forward?.conflict" color="error" variant="subtle" icon="i-lucide-triangle-alert" class="mb-3" :title="t('samba.dns_forward_conflict', { realm: data.dns.forward.realm })" data-test="samba-dns-forward-conflict" />
         <UButton icon="i-lucide-rocket" :color="data?.dns?.reservationDeployed ? 'neutral' : 'primary'" :variant="data?.dns?.reservationDeployed ? 'outline' : 'solid'" :label="t('samba.dns_deploy')" :loading="busy === 'dns'" :disabled="waiting" data-test="samba-dns-deploy" @click="deployDns" />
       </UCard>
 

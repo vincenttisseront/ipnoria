@@ -88,6 +88,12 @@ describe('réservation', () => {
     code(await admin.put('/api/samba/settings', { ...RES, password: 'Lab-Ctrl-Passw0rd-7!' }), 400, 'samba_password_not_here')
     expect(await rows("select * from settings where key = 'samba'")).toEqual([])
   })
+  it('B4 : une zone homonyme gérée dans Ipnoria fait refuser la réservation', async () => {
+    const z = await admin.post('/api/dns/zones', { name: 'corp.example.test', type: 'primary' })
+    expect(z.status, z.text).toBe(200)
+    code(await admin.put('/api/samba/settings', { ...RES, realm: 'Corp.Example.Test', netbios: 'corp', dc: 'DC1' }), 409, 'samba_realm_zone_exists')
+    expect((await admin.delete(`/api/dns/zones/${z.json.id}`)).status).toBe(200)
+  })
   it('enregistre la réservation, rend la configuration DNS « à déployer » et exclut l\'adresse de listen-on', async () => {
     const before = Number((await rows('select generation from config_generation'))[0].generation)
     const r = await admin.put('/api/samba/settings', { ...RES, realm: 'Corp.Example.Test', netbios: 'corp', dc: 'DC1' })
@@ -96,7 +102,12 @@ describe('réservation', () => {
     expect(Number((await rows('select generation from config_generation'))[0].generation)).toBeGreaterThan(before)
     const opts = (await admin.get('/api/system/render')).json.files.find((f: any) => f.path === 'named.conf.options')
     expect(opts.content).toContain('listen-on { !10.77.5.50; any; };')
+    // B4 : la zone du domaine est renvoyée vers le contrôleur réservé ; exception DNSSEC pour ce seul domaine
+    expect(opts.content).toContain('validate-except { "corp.example.test"; };')
+    const zf = (await admin.get('/api/system/render')).json.files.find((f: any) => f.path === 'named.conf.zones')
+    expect(zf.content).toContain('zone "corp.example.test" { type forward; forward only; forwarders { 10.77.5.50; }; };')
     const g = (await admin.get('/api/samba')).json
+    expect(g.dns.forward).toEqual({ realm: 'corp.example.test', forwarders: ['10.77.5.50'], conflict: false })
     expect(g.dns.reservationDeployed).toBe(false)
     expect((await rows("select action, detail from audit_log where action = 'samba_reserve'"))[0].detail).toMatchObject({ realm: 'corp.example.test', address: '10.77.5.50' })
   })
@@ -217,6 +228,8 @@ describe('cluster', () => {
     code(await admin.post('/api/samba/members', { node: 'n2', dc: 'dc3', address: '10.77.5.52' }), 409, 'samba_member_node')
     const opts = (await admin.get('/api/system/render')).json.files.find((f: any) => f.path === 'named.conf.options')
     expect(opts.content).toContain('listen-on { !10.77.5.50; !10.77.5.51; any; };')
+    // B4 : le renvoi suit les contrôleurs réservés
+    expect((await admin.get('/api/system/render')).json.files.find((f: any) => f.path === 'named.conf.zones').content).toContain('forwarders { 10.77.5.50; 10.77.5.51; }; };')
     expect((await admin.get('/api/samba')).json.candidates).toEqual([])
     code(await admin.delete('/api/samba/settings'), 409, 'samba_members_left')
   })
@@ -276,7 +289,7 @@ describe('état publié par root', () => {
   it('codes d\'erreur traduits', async () => {
     const fr = (await import('../app/i18n/fr')).default as Record<string, string>, en = (await import('../app/i18n/en')).default as Record<string, string>
     for (const c of ['samba_witness', 'samba_busy', 'samba_other_node', 'samba_provisioned', 'samba_password_not_here', 'samba_not_reserved', 'samba_dns_not_deployed', 'samba_not_provisioned', 'samba_confirm_mismatch',
-      'samba_not_clustered', 'samba_member_node', 'samba_member_conflict', 'samba_members_left', 'samba_not_member', 'samba_password_needed']) {
+      'samba_not_clustered', 'samba_member_node', 'samba_member_conflict', 'samba_members_left', 'samba_not_member', 'samba_password_needed', 'samba_realm_zone_exists']) {
       expect(fr[`err.${c}`], c).toBeTruthy(); expect(en[`err.${c}`], c).toBeTruthy()
     }
   })

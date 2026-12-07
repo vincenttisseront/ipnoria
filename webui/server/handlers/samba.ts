@@ -37,6 +37,11 @@ async function context() {
   if (cl && cl.nodeRole === 'witness') fail(409, 'samba_witness')
   return { node, cl }
 }
+/** Zones gérées dans Ipnoria qui portent le nom du domaine hébergé (toutes vues confondues). */
+async function realmZones(realm: string): Promise<number> {
+  const r = await query<{ n: string }>("select count(*)::text as n from dns_zones where lower(trim(trailing '.' from name)) = $1 and not disabled", [realm.toLowerCase()])
+  return Number(r[0]?.n ?? 0)
+}
 async function guardPending() { if (await sambaRequestPending()) fail(409, 'samba_busy') }
 /** La réservation figure dans une configuration DNS déployée quand le déploiement réussi le plus récent lui est postérieur. */
 async function deployedFor(generation: number) { const c = await configStateFast(); return c.deployed >= generation && !c.pending }
@@ -50,7 +55,10 @@ route('GET', '/samba', 'admin', async () => {
   const taken = new Set([settings?.node, ...(settings?.members ?? []).map((m) => m.node)])
   const candidates = cl ? cl.nodes.filter((n) => n.role === 'data' && !taken.has(n.name)).map((n) => n.name) : []
   return { settings, status, result, requestPending: pending, node, mine: me, otherNode: !!settings && !me, witness: cl?.nodeRole === 'witness',
-    clustered: !!cl, role: cl?.localRole ?? null, candidates, dns: { pending: cfgState.pending, reservationDeployed } }
+    clustered: !!cl, role: cl?.localRole ?? null, candidates,
+    // B4 : renvoi de la zone du domaine par le BIND d'Ipnoria vers les contrôleurs réservés (absent si une zone homonyme est gérée ici)
+    dns: { pending: cfgState.pending, reservationDeployed,
+      forward: settings ? { realm: settings.realm, forwarders: reservedAddresses(settings), conflict: (await realmZones(settings.realm)) > 0 } : null } }
 })
 
 // 1) Réservation du premier contrôleur : domaine, contrôleur, adresse et réseaux (sans mot de passe). Rien n'est créé ; le rendu de named.conf.options exclut l'adresse.
@@ -63,6 +71,8 @@ route('PUT', '/samba/settings', 'admin', async (c) => {
   if (st?.provisioned) fail(409, 'samba_provisioned')
   if (b.password) fail(400, 'samba_password_not_here')
   if ((cur?.members ?? []).some((m) => m.address === b.address || m.dc === b.dc)) fail(409, 'samba_member_conflict')
+  // B4 : la zone du domaine est renvoyée vers ses contrôleurs ; une zone homonyme gérée dans Ipnoria la masquerait (postes sans contrôleur)
+  if (await realmZones(b.realm)) fail(409, 'samba_realm_zone_exists', undefined, { realm: b.realm })
   await bumpGeneration()
   const next: SambaSettings = { realm: b.realm, netbios: b.netbios, dc: b.dc, address: b.address, nets: b.nets, level: b.level, node, at: Math.floor(Date.now() / 1000), generation: await currentGeneration(), members: cur?.members ?? [] }
   await setSetting('samba', next)

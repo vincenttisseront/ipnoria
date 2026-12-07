@@ -4690,5 +4690,8 @@ const messages: Record<string, string> = {
   "aimp.confirm_read": "I have reviewed the preview",
   "err.samba_import_stale": "This plan is not the one of the last preview (or the preview failed): run the preview again.",
   "err.samba_import_too_large": "Source directory too large for a copy (more than 50,000 objects of one type).",
+  "samba.dns_forward": "Ipnoria DNS forwards the {realm} zone to the controllers ({list}): computers querying Ipnoria find the domain; their DNS updates go straight to the controllers.",
+  "samba.dns_forward_conflict": "A {realm} zone is managed in Ipnoria: it hides the domain, whose controllers become unreachable for computers. Delete or disable that zone.",
+  "err.samba_realm_zone_exists": "A zone with this domain's name is already managed in Ipnoria: choose another name or delete the zone.",
 }
 export default messages

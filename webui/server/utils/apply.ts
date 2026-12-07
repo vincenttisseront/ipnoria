@@ -28,8 +28,11 @@ export async function loadViews(): Promise<ViewInfo[]> {
 export async function buildConfig(): Promise<{ files: OutFile[]; bumps: Array<{ id: number; serial: number }>; warnings: string[] }> {
   // le domaine Kerberos vient de l'état publié par root, jamais d'un réglage de la console : le rendu ne peut pas diverger de ce que root acceptera
   // les adresses réservées aux contrôleurs de domaine hébergés (tous les nœuds) ne sont jamais écoutées par BIND (root refuse de démarrer un contrôleur sinon)
-  const listenExclude = reservedAddresses(await getSetting<SambaSettings | null>('samba', null))
-  const dns: DnsSettings = { ...(await loadDns()), kerberosRealm: (await readAdState())?.realm ?? '', listenExclude }
+  const samba = await getSetting<SambaSettings | null>('samba', null)
+  const listenExclude = reservedAddresses(samba)
+  // B4 : la zone du domaine hébergé est renvoyée vers ses contrôleurs (tous ceux réservés : le premier et les membres)
+  const hostedDomain = samba ? { realm: samba.realm, forwarders: listenExclude } : undefined
+  const dns: DnsSettings = { ...(await loadDns()), kerberosRealm: (await readAdState())?.realm ?? '', listenExclude, hostedDomain }
   const warnings: string[] = []
   const views = await loadViews()
   const zones = await query<any>(`select z.id, z.name, z.type, z.masters, z.forwarders, z.allow_transfer, z.ddns_enabled, z.ddns_secure, z.disabled, z.soa_mname, z.soa_rname, z.soa_refresh, z.soa_retry, z.soa_expire,

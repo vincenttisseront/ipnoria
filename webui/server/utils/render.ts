@@ -25,6 +25,8 @@ export interface DnsSettings {
   kerberosRealm?: string
   /** Adresses que le BIND ne doit pas écouter (adresse dédiée du contrôleur de domaine Samba AD, réservée dans la console) : jamais saisies ici. */
   listenExclude?: string[]
+  /** B4 : domaine hébergé par les contrôleurs Samba AD réservés dans la console (jamais saisi ici) : zone de renvoi gérée vers eux. */
+  hostedDomain?: { realm: string; forwarders: string[] }
 }
 export const DNS_DEFAULTS: DnsSettings = {
   listenOn: [], allowRecursion: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'], allowQuery: [], forwarders: [],
@@ -57,6 +59,9 @@ export function renderNamedOptions(s: DnsSettings, anyDdns: boolean): string {
     '  allow-transfer { none; };',
     s.forwarders.length ? `  forwarders { ${acl(s.forwarders)} };` : '',
     `  dnssec-validation ${s.dnssecValidation};`,
+    // la zone du domaine AD n'est pas signée et son nom n'existe pas (ou n'est pas délégué) dans le DNS public : sans cette exception, la
+    // validation peut rejeter les réponses renvoyées par les contrôleurs (SERVFAIL). Limité au SEUL domaine hébergé.
+    s.dnssecValidation === 'auto' && hostedFor(s) ? `  validate-except { "${hostedFor(s)!.realm}"; };` : '',
     '  check-names primary warn;',
     // sans « querylog yes », BIND n'écrit AUCUNE requête dans le canal de journalisation déclaré plus bas
     s.queryLog ? '  querylog yes;' : '  querylog no;',
@@ -85,6 +90,21 @@ export const zoneBase = (z: Pick<ZoneRow, 'name' | 'view'>): string => `db.${z.v
 /** Fichier de la zone de politique de réponse : « db.rpz » sans vue, « db.rpz-<vue> » avec vues. */
 export const rpzBase = (view?: string): string => (view ? `db.rpz-${view}` : 'db.rpz')
 
+/** Domaine hébergé à renvoyer : nom valide et au moins une adresse de contrôleur (IPv4) ; sinon rien. */
+function hostedFor(s: DnsSettings): { realm: string; forwarders: string[] } | null {
+  const h = s.hostedDomain
+  if (!h) return null
+  const realm = h.realm.replace(/\.$/, '').toLowerCase(), fw = h.forwarders.filter((a) => /^\d{1,3}(\.\d{1,3}){3}$/.test(a))
+  return isValidDnsName(realm, false) && fw.length ? { realm, forwarders: fw } : null
+}
+/** Zone de renvoi gérée vers les contrôleurs du domaine hébergé, sauf si une zone du même nom est déjà gérée dans Ipnoria (dans cette vue). */
+export function hostedZoneLine(zones: Pick<ZoneRow, 'name' | 'view' | 'disabled'>[], s: DnsSettings, view?: string): string | null {
+  const h = hostedFor(s)
+  if (!h) return null
+  if (zones.some((z) => !z.disabled && z.name.replace(/\.$/, '').toLowerCase() === h.realm && (view === undefined || z.view === view))) return null
+  return `zone "${h.realm}" { type forward; forward only; forwarders { ${acl(h.forwarders)} }; };`
+}
+
 function zoneStatement(z: ZoneRow, s: DnsSettings): string | null {
   if (z.disabled) return null
   const n = z.name.replace(/\.$/, '')
@@ -112,6 +132,7 @@ export function renderNamedZones(zones: ZoneRow[], s: DnsSettings, views: ViewIn
   const rpzFor = (view?: string) => (s.rpzEnabled ? `zone "${s.rpzZone}" { type primary; file "${ZONES_DIR}/${rpzBase(view)}"; allow-query { none; }; };` : '')
   if (!views.length) {
     for (const z of zones) { const l = zoneStatement(z, s); if (l) out.push(l) }
+    const h = hostedZoneLine(zones, s); if (h) out.push(h)
     if (s.rpzEnabled) out.push(rpzFor())
     return out.join('\n') + '\n'
   }
@@ -121,6 +142,8 @@ export function renderNamedZones(zones: ZoneRow[], s: DnsSettings, views: ViewIn
     // « recursion no » avec le « allow-recursion » global donne un avertissement de BIND : la liste est vidée pour cette vue
     out.push(v.recursion ? '  recursion yes;' : '  recursion no;', ...(v.recursion ? [] : ['  allow-recursion { none; };']))
     for (const z of zones) if (z.view === v.name) { const l = zoneStatement(z, s); if (l) out.push(l) }
+    // renvoi du domaine hébergé : seulement dans les vues récursives (sans récursion, BIND ne renvoie rien)
+    if (v.recursion) { const h = hostedZoneLine(zones, s, v.name); if (h) out.push(h) }
     // la zone de politique de réponse (filtrage) doit exister dans CHAQUE vue ; un fichier par vue (le secondaire ne peut pas écrire deux zones dans le même fichier)
     if (s.rpzEnabled) out.push(rpzFor(v.name))
     out.push('};')

@@ -4690,5 +4690,8 @@ const messages: Record<string, string> = {
   "aimp.confirm_read": "J'ai relu l'aperçu",
   "err.samba_import_stale": "Ce plan n'est pas celui du dernier aperçu (ou l'aperçu a échoué) : refaites l'aperçu.",
   "err.samba_import_too_large": "Annuaire source trop volumineux pour une reprise (plus de 50 000 objets par type).",
+  "samba.dns_forward": "Le DNS d'Ipnoria renvoie la zone {realm} vers les contrôleurs ({list}) : les postes qui interrogent Ipnoria trouvent le domaine ; leurs mises à jour DNS vont directement aux contrôleurs.",
+  "samba.dns_forward_conflict": "Une zone {realm} est gérée dans Ipnoria : elle masque le domaine, dont les contrôleurs deviennent introuvables pour les postes. Supprimez ou désactivez cette zone.",
+  "err.samba_realm_zone_exists": "Une zone portant le nom de ce domaine est déjà gérée dans Ipnoria : choisissez un autre nom ou supprimez la zone.",
 }
 export default messages
