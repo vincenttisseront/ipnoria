@@ -180,12 +180,12 @@ export async function collectPlan(c: LdapLike, opts: { includeDisabled: boolean 
       const m = idByDn.get(normDn(dn))
       if (m && m !== g.id) set.add(m); else stats.membersDropped++
     }
-    g.members = [...set].sort()
+    g.members = [...set].sort((a, b) => a.localeCompare(b))
   }
   // groupe principal autre que « Domain Users » : l'appartenance n'apparaît pas dans « member », elle est reprise depuis primaryGroupID
   for (const [uid, rid] of primary) {
     const gid = idByRid.get(rid), g = gid ? groups.find((x) => x.id === gid) : undefined
-    if (g && !g.members.includes(uid)) { g.members.push(uid); g.members.sort() }
+    if (g && !g.members.includes(uid)) { g.members.push(uid); g.members.sort((a, b) => a.localeCompare(b)) }
   }
   const ous = [...ouByDn.values()].sort((a, b) => a.id.localeCompare(b.id))
   groups.sort((a, b) => a.id.localeCompare(b.id))
