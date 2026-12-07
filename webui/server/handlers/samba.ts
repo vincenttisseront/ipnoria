@@ -13,6 +13,9 @@ import { readClusterState } from '../utils/cluster'
 import { depositSambaRequest, existingPassword, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, reservedAddresses, sambaRequestPending } from '../utils/samba'
 import type { SambaMember, SambaSettings } from '../utils/samba'
 import { z } from 'zod'
+import { assessReport, collectReport } from '../utils/ad-report'
+import { withService } from '../utils/radius-dir'
+import { factoryFor } from '../utils/radius-dir-store'
 
 export const registered = true
 const bumpGeneration = () => query('update config_generation set generation = generation + 1, changed_at = now() where id = 1')
@@ -195,4 +198,48 @@ route('POST', '/samba/uninstall', 'admin', async (c) => {
   await depositSambaRequest({ action: 'uninstall', realm: st.domain.realm, password: others > 0 ? b.password : null })
   await audit(c, 'samba_uninstall', 'samba', st.domain.realm, { realm: st.domain.realm, demote: others > 0 })
   return { ok: true }
+})
+
+// ---- B1 : rapport de compatibilité de l'AD source (lecture seule) ----
+// Source : serveurs LDAPS (certificat TOUJOURS vérifié : autorité de l'AD collée ici, ou chaîne connue du système), compte de lecture.
+// Le mot de passe de ce compte est fourni à chaque rapport et n'est jamais conservé ; le rapport ne garde que des compteurs.
+const SOURCE_KEY = 'samba_migration_source', REPORT_KEY = 'samba_migration_report'
+const sourceBody = z.object({
+  urls: z.array(z.string().regex(/^ldaps:\/\/[A-Za-z0-9._-]+(:\d{1,5})?$/, 'ldaps')).min(1).max(5),
+  bindDn: z.string().trim().min(3).max(500).refine((v) => !/[\0\r\n]/.test(v), 'bindDn'),
+  caPem: z.string().max(20000).regex(/^(?:-----BEGIN CERTIFICATE-----[\s\S]*-----END CERTIFICATE-----\s*)?$/).optional(),
+}).strict()
+let reportRunning = false
+route('GET', '/samba/migration', 'admin', async () => ({ source: await getSetting(SOURCE_KEY, null), report: await getSetting(REPORT_KEY, null), running: reportRunning }))
+route('PUT', '/samba/migration/source', 'admin', async (c) => {
+  const b = await c.body(sourceBody)
+  const next = { urls: b.urls, bindDn: b.bindDn, ...(b.caPem ? { caPem: b.caPem.trim() + '\n' } : {}) }
+  await setSetting(SOURCE_KEY, next)
+  await audit(c, 'samba_migration_source', 'settings', SOURCE_KEY, { servers: b.urls, bindDn: b.bindDn, ca: !!b.caPem })
+  return next
+})
+route('POST', '/samba/migration/report', 'admin', async (c) => {
+  const b = await c.body(withPassword)
+  const src = await getSetting<z.infer<typeof sourceBody> | null>(SOURCE_KEY, null)
+  if (!src) fail(409, 'samba_migration_no_source')
+  if (reportRunning) fail(409, 'samba_busy')
+  reportRunning = true
+  try {
+    const dir = { urls: src.urls, baseDn: '', bindDn: src.bindDn, tlsRejectUnauthorized: true, ...(src.caPem ? { caPem: src.caPem } : {}) }
+    const deadline = new Promise<never>((_r, rej) => setTimeout(() => rej(Object.assign(new Error('délai'), { name: 'TimeoutError' })), 180_000))
+    const s = await Promise.race([withService(dir, b.password, factoryFor(dir), async (cl) => ({ raw: await collectReport(cl, '') })), deadline])
+    if (!s.ok) {
+      await audit(c, 'samba_migration_report', 'settings', REPORT_KEY, { ok: false, reason: s.reason })
+      fail(502, `samba_migration_${s.reason}`, undefined, { attempts: s.attempts })
+    }
+    const raw = { ...s.value.raw, server: s.server }
+    const report = { raw, assessment: assessReport(raw), bindDn: src.bindDn }
+    await setSetting(REPORT_KEY, report)
+    await audit(c, 'samba_migration_report', 'settings', REPORT_KEY, { ok: true, server: s.server, path: report.assessment.path, clients: raw.computers.windowsClients, users: raw.users.total })
+    return report
+  } catch (e: any) {
+    if (e?.statusCode) throw e
+    await audit(c, 'samba_migration_report', 'settings', REPORT_KEY, { ok: false, reason: e?.name === 'TimeoutError' ? 'timeout' : 'error' })
+    fail(502, e?.name === 'TimeoutError' ? 'samba_migration_timeout' : 'samba_migration_failed')
+  } finally { reportRunning = false }
 })

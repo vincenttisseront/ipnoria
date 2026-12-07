@@ -1,4 +1,4 @@
-# Contrôleurs de domaine Samba AD hébergés (itérations B2.0 et B2.1)
+# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0 et B2.1)
 
 Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
@@ -48,6 +48,23 @@ Après la jonction, root lance `samba_dnsupdate`, le KCC local, puis **réplique
 
 Paquet **Samba d'Ubuntu 24.04** (4.19.5), corrigé par rétroportage : la version amont ne dit rien de l'état de correction, seule la **révision** compte. L'état publie la révision installée et `cveFixed` (révision ≥ `2:4.19.5+dfsg-4ubuntu9.7`, avis USN-8621-1 qui corrige CVE-2026-58221) ; la console affiche une alerte sinon. Cette révision minimale est à relever à chaque avis Ubuntu concernant le contrôleur.
 
+## Rapport de compatibilité de l'AD source (B1)
+
+Onglet « Migration depuis un AD » de la même page. L'administrateur déclare l'annuaire source (un à cinq serveurs `ldaps://`, un compte de lecture ordinaire, l'autorité de certification facultative) ; le mot de passe est saisi à chaque rapport, utilisé pour une seule liaison puis oublié (ni base, ni audit, ni journal). Le certificat LDAPS est toujours vérifié. **Aucune écriture** dans la source : uniquement des recherches paginées (200 000 objets au plus par liste, signalé sinon), 3 minutes au plus.
+
+Le rapport (clé `samba_migration_report`) garde des comptes et des noms de contrôleurs, d'autorités et de partenaires d'approbation, jamais d'attribut secret : LAPS, BitLocker et FGPP sont **comptés** (présence de l'attribut ou de l'objet), jamais lus.
+
+Chemin proposé selon la source et le niveau fonctionnel du domaine :
+
+| Source | Chemin | Autre chemin |
+|---|---|---|
+| Samba AD | jonction | domaine neuf |
+| AD Microsoft, niveau ≤ 2012 R2 | jonction | domaine neuf |
+| AD Microsoft, niveau 2016 (Windows Server 2016 à 2022) | domaine neuf et rejonction des postes | essai de jonction sur une copie isolée |
+| AD Microsoft, niveau 2025 ou inconnu | domaine neuf | — |
+
+Exchange dans le schéma est **bloquant**. Les vagues de bascule esquissées : un pilote de 10 % des postes Windows actifs (2 au moins), puis des vagues de 10 postes. Ni la jonction à un domaine existant ni l'assistant de bascule ne sont encore proposés : le rapport sert à décider.
+
 ## Limites de B2.0
 
 - Un contrôleur par nœud de données ; aucune jonction à un domaine existant hors d'Ipnoria (Samba ou Windows).
@@ -60,4 +77,4 @@ Paquet **Samba d'Ubuntu 24.04** (4.19.5), corrigé par rétroportage : la versio
 
 ## Tests
 
-`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts` : voir `TESTING.md`.
+`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts` : voir `TESTING.md`.

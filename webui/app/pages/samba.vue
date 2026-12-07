@@ -6,6 +6,8 @@
 // B2.1 : depuis le leader, un contrôleur de plus est réservé sur un autre nœud de données ; la jonction se lance depuis la console de CE nœud.
 const { t } = useT(); const api = useApi(); const toast = useToast(); const { ask } = useConfirm(); const fmt = useFmt()
 const { isAdmin } = useRole()
+const tab = useHashTab('controller', ['controller', 'migration'])
+const tabs = computed(() => [{ label: t('samba.tab_controller'), value: 'controller', icon: 'i-lucide-landmark' }, { label: t('samba.tab_migration'), value: 'migration', icon: 'i-lucide-scan-search' }])
 
 const data = ref<any>(null), busy = ref(''), err = ref('')
 const status = computed(() => data.value?.status ?? null)
@@ -119,6 +121,9 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
 
 <template>
   <div class="flex flex-col gap-3">
+    <UTabs v-model="tab" :items="tabs" :content="false" :aria-label="t('nav.samba')" />
+    <SambaMigrationReport v-if="tab === 'migration' && isAdmin" />
+    <div v-else class="flex flex-col gap-3">
     <p class="text-sm text-muted">{{ t('samba.intro') }}</p>
     <UAlert v-if="!isAdmin" color="neutral" variant="subtle" icon="i-lucide-lock" :title="t('samba.admin_only')" />
     <UAlert v-if="data?.witness" color="neutral" variant="subtle" icon="i-lucide-scale" :title="t('samba.witness')" data-test="samba-witness" />
@@ -276,6 +281,8 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
         <li>{{ t('samba.limit_windows') }}</li>
       </ul>
     </UCard>
+
+    </div>
 
     <UModal v-model:open="shown.open" :title="t('samba.pw_title')" :description="t('samba.pw_desc')" :dismissible="false">
       <template #body>
