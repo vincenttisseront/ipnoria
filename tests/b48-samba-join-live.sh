@@ -134,6 +134,17 @@ expect_eq "chaque partition du nœud 2 a un dernier succès" 0 "$(python3 -c 'im
 note "échecs consécutifs encore comptés sur le nœud 2 : $(python3 -c 'import json,sys; print(sum(p["failures"] for p in json.load(open(sys.argv[1]))["replication"]["partitions"]))' "$T/n2/run/samba-status.json")"
 expect_eq "cinq partitions répliquées" 5 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["replication"]["partitions"]))' "$T/n2/run/samba-status.json")"
 
+echo "== reprise d'annuaire (B5.0) écrite sur le nœud 1 pendant que Samba tourne, répliquée vers le nœud 2"
+IPLAN='{"version":1,"source":{"domainDn":"DC=old,DC=example,DC=test","realm":"old.example.test"},"at":1765000000000,"ous":[{"id":"00000000000000000000000000000001","name":"Repris","parent":null,"attrs":{}}],"groups":[{"id":"00000000000000000000000000000002","sam":"g-repris","name":"g-repris","parent":"00000000000000000000000000000001","groupType":-2147483646,"members":["00000000000000000000000000000003"],"attrs":{}}],"users":[{"id":"00000000000000000000000000000003","sam":"u-repris","name":"Utilisateur Repris","parent":"00000000000000000000000000000001","upn":"u.repris","manager":null,"sourceEnabled":true,"attrs":{"title":"Essai"}}]}'
+rm -rf "$T/n1/gen/samba-in"; mkdir -p "$T/n1/gen/samba-in"; printf '%s' "$IPLAN" > "$T/n1/gen/samba-in/plan.json"; printf '{"mode":"preview"}' > "$T/n1/gen/samba-in/import.json"
+ISUM="$(printf '%s' "$IPLAN" | sha256sum | cut -d' ' -f1)"; request n1 import
+expect_grep "aperçu sur un contrôleur en service" '^ok import Aperçu : 3 création' <(res n1)
+mkdir -p "$T/n1/gen/samba-in"; printf '%s' "$IPLAN" > "$T/n1/gen/samba-in/plan.json"; printf '{"mode":"apply","sha256":"%s"}' "$ISUM" > "$T/n1/gen/samba-in/import.json"; request n1 import
+expect_grep "reprise appliquée sur un contrôleur en service" '^ok import Reprise appliquée : 3 création' <(res n1)
+t0=$(date +%s); if wait_user n2 u-repris 120; then ok "compte repris répliqué vers le nœud 2 en $(( $(date +%s) - t0 )) s"; else ko "compte repris absent du nœud 2 après 120 s"; fi
+expect_eq "compte repris désactivé sur le nœud 2" "514" "$(ldbsearch -H "$T/n2/state/samba/private/sam.ldb" '(sAMAccountName=u-repris)' userAccountControl 2>/dev/null | sed -n 's/^userAccountControl: //p')"
+check_fail "compte repris : aucune ouverture de session possible" ldapsearch -H "ldaps://$A1" -x -D "u.repris@$REALM" -w 'x' -b "" -s base
+
 echo "== rôles FSMO vers le nœud 2"
 rm -rf "$T/n2/gen/samba-in"; mkdir -p "$T/n2/gen/samba-in"; printf '%s' "mauvais-$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
 expect_grep "mauvais mot de passe : transfert refusé" '^ko fsmo' <(res n2)

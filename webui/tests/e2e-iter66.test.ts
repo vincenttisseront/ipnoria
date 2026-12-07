@@ -40,6 +40,7 @@ const PY = ['/usr/bin/python3.12', '/usr/bin/python3'].find((p) => spawnSync(p, 
 const st = (...a: string[]) => spawnSync(PY, [spawnSync('sh', ['-c', 'command -v samba-tool'], { encoding: 'utf8' }).stdout.trim(), ...a, `--configfile=${join(LAB, 'etc/smb.conf')}`], { encoding: 'utf8' })
 const ldapmodify = (ldif: string) => spawnSync('ldapmodify', ['-H', 'ldaps://dc1.lab.test', '-D', ADM, '-w', ADMPW], { input: ldif, encoding: 'utf8', env: { ...process.env, LDAPTLS_CACERT: join(LAB, 'private/tls/ca.pem') } })
 /** uSN le plus haut de l'annuaire : le rapport ne doit rien écrire. */
+const changedSince = (usn: string) => spawnSync('ldapsearch', ['-H', 'ldaps://dc1.lab.test', '-x', '-D', ADM, '-w', ADMPW, '-b', 'DC=lab,DC=test', `(uSNChanged>=${Number(usn) + 1})`, 'dn'], { encoding: 'utf8', env: { ...process.env, LDAPTLS_CACERT: join(LAB, 'private/tls/ca.pem') } }).stdout.split('\n').filter((l) => l.startsWith('dn: ')).map((l) => l.slice(4))
 const highestUsn = () => spawnSync('ldapsearch', ['-H', 'ldaps://dc1.lab.test', '-x', '-D', ADM, '-w', ADMPW, '-b', '', '-s', 'base', 'highestCommittedUSN'], { encoding: 'utf8', env: { ...process.env, LDAPTLS_CACERT: join(LAB, 'private/tls/ca.pem') } }).stdout.match(/highestCommittedUSN: (\d+)/)?.[1]
 
 beforeAll(async () => {
@@ -48,10 +49,15 @@ beforeAll(async () => {
   if (lab) {
     CA = readFileSync(join(LAB, 'private/tls/ca.pem'), 'utf8')
     // de quoi déclencher les constats : une GPO, des systèmes variés, un serveur membre, un compte de service
-    st('gpo', 'create', 'Postes - test', '-H', 'ldaps://dc1.lab.test', '-U', `${ADM}%${ADMPW}`)
+    // objet GPO écrit en LDAP : « samba-tool gpo create » cherche le contrôleur par le résolveur du système, qui ne connaît pas lab.test
+    // (le rapport compte les objets GPO de l'annuaire ; le dossier SYSVOL n'entre pas en jeu)
+    const gpo = '{0B5E2F4A-1C3D-4E5F-8A9B-0C1D2E3F4A5B}'
+    ldapmodify(`dn: CN=${gpo},CN=Policies,CN=System,DC=lab,DC=test\nchangetype: add\nobjectClass: groupPolicyContainer\ndisplayName: Postes - test\nflags: 0\nversionNumber: 0\ngPCFunctionalityVersion: 2\ngPCFileSysPath: \\\\lab.test\\SysVol\\lab.test\\Policies\\${gpo}\n`)
     for (const n of ['SRV01', 'LNX01']) st('computer', 'create', n)
     st('spn', 'add', 'HTTP/app.lab.test', 'svc-radius')
-    ldapmodify(['PC001:Windows 11 Pro', 'PC002:Windows 11 Entreprise', 'SRV01:Windows Server 2022 Standard', 'LNX01:Ubuntu'].map((x) => { const [n, os] = x.split(':'); return `dn: CN=${n},CN=Computers,DC=lab,DC=test\nchangetype: modify\nreplace: operatingSystem\noperatingSystem: ${os}\n` }).join('\n'))
+    // états explicites (samba-tool ne crée pas toujours un compte d'ordinateur actif) : deux postes Windows actifs, un serveur et une
+    // machine Linux désactivés — ces deux-là ne doivent retirer aucun poste du calcul des vagues
+    ldapmodify(['PC001:Windows 11 Pro:4096', 'PC002:Windows 11 Entreprise:4096', 'SRV01:Windows Server 2022 Standard:4098', 'LNX01:Ubuntu:4098'].map((x) => { const [n, os, uac] = x.split(':'); return `dn: CN=${n},CN=Computers,DC=lab,DC=test\nchangetype: modify\nreplace: operatingSystem\noperatingSystem: ${os}\n-\nreplace: userAccountControl\nuserAccountControl: ${uac}\n` }).join('\n'))
   }
   db = new pg.Client({ connectionString: DBURL }); await db.connect()
   await db.query('drop schema public cascade; create schema public')
@@ -73,7 +79,7 @@ describe('droits et validation', () => {
   it('réservé à l\'administrateur', async () => {
     code(await anon.get('/api/samba/migration'), 401, 'unauthenticated')
     for (const c of [viewer, oper]) { code(await c.get('/api/samba/migration'), 403, 'forbidden'); code(await c.post('/api/samba/migration/report', { password: 'x' }), 403, 'forbidden') }
-    expect((await admin.get('/api/samba/migration')).json).toEqual({ source: null, report: null, running: false })
+    expect((await admin.get('/api/samba/migration')).json).toMatchObject({ source: null, report: null, running: false })
   })
   it('source : LDAPS seulement, certificat d\'autorité valide, champs connus', async () => {
     for (const bad of [{ urls: ['ldap://dc1.lab.test'] }, { urls: [] }, { urls: ['ldaps://dc1/x'] }, { bindDn: 'a\nb' }, { caPem: 'pas un certificat' }, { evil: 1 }])
@@ -99,7 +105,8 @@ describe.skipIf(false)('rapport contre un vrai Samba AD', () => {
     const before = highestUsn()
     const r = await admin.post('/api/samba/migration/report', { password: READPW })
     expect(r.status, r.text).toBe(200)
-    expect(highestUsn()).toBe(before)
+    // aucune écriture d'Ipnoria ; seul l'annuaire peut noter la connexion du compte de lecture (lastLogonTimestamp, au plus une fois tous les 14 jours environ)
+    expect(changedSince(before!).filter((dn) => dn !== 'CN=svc-radius Test,CN=Users,DC=lab,DC=test')).toEqual([])
     const raw = r.json.raw, a = r.json.assessment
     expect(raw.source).toBe('samba')
     expect(raw.rootDse.defaultNamingContext).toBe('DC=lab,DC=test')
@@ -107,7 +114,7 @@ describe.skipIf(false)('rapport contre un vrai Samba AD', () => {
     expect(raw.schemaVersion).toBeGreaterThanOrEqual(47)
     expect(raw.dcs.map((d: any) => d.name)).toEqual(['DC1'])
     expect(raw.fsmo.pdc).toBe('DC1'); expect(raw.fsmo.schema).toBe('DC1')
-    expect(raw.users.total).toBeGreaterThanOrEqual(9)          // alice, bob, carol, dave, svc-radius + Administrator, Guest, krbtgt
+    expect(raw.users.total).toBeGreaterThanOrEqual(8)          // alice, bob, carol, dave, svc-radius + Administrator, Guest, krbtgt
     expect(raw.users.system).toBeGreaterThanOrEqual(3)
     expect(raw.users.disabled).toBeGreaterThanOrEqual(2)       // bob, Guest (krbtgt aussi)
     expect(raw.users.withSpn).toBeGreaterThanOrEqual(1)

@@ -205,12 +205,17 @@ export type SambaRequest =
   | { action: 'join'; join: { realm: string; netbios: string; dc: string; address: string; nets: string[]; level: string; server: string }; password: string }
   | { action: 'fsmo'; password: string }
   | { action: 'nets'; nets: string[] } | { action: 'uninstall'; realm: string; password?: string | null } | { action: 'start' } | { action: 'stop' } | { action: 'status' }
+  | { action: 'import'; plan: string; mode: 'preview' } | { action: 'import'; plan: string; mode: 'apply'; sha256: string }
 export async function depositSambaRequest(req: SambaRequest): Promise<{ requestedAt: number }> {
   const dir = cfg().generatedDir, ind = join(dir, 'samba-in')
   // un dépôt ancien (non traité) ne doit jamais être relu : on repart d'un dossier propre
   await fs.rm(ind, { recursive: true, force: true })
   try {
-    if (['provision', 'join', 'fsmo', 'nets', 'uninstall'].includes(req.action)) await fs.mkdir(ind, { recursive: true, mode: 0o750 })
+    if (['provision', 'join', 'fsmo', 'nets', 'uninstall', 'import'].includes(req.action)) await fs.mkdir(ind, { recursive: true, mode: 0o750 })
+    if (req.action === 'import') {   // B5.0 : plan de reprise (sans secret) et mode ; root revalide tout et lie l'application à l'aperçu
+      await fs.writeFile(join(ind, 'plan.json'), req.plan, { mode: 0o640 })
+      await fs.writeFile(join(ind, 'import.json'), JSON.stringify(req.mode === 'apply' ? { mode: 'apply', sha256: req.sha256 } : { mode: 'preview' }) + '\n', { mode: 0o640 })
+    }
     if (req.action === 'join') {
       await fs.writeFile(join(ind, 'join.json'), JSON.stringify(req.join) + '\n', { mode: 0o640 })
       await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
@@ -232,4 +237,59 @@ export async function depositSambaRequest(req: SambaRequest): Promise<{ requeste
     throw e
   }
   return { requestedAt: Math.floor(Date.now() / 1000) }
+}
+
+// ---- B5.0 : reprise de l'annuaire ----
+// Le plan lu dans l'AD source est gardé sur CE nœud (celui du contrôleur qui l'applique), sans secret, pour que l'application dépose
+// exactement le texte dont root a publié l'aperçu. Résultat publié par root : compteurs et détail plafonné, jamais un mot de passe.
+export interface SambaImportItem { kind: string; name: string; detail: string }
+export interface SambaImportResult {
+  at: number; mode: 'preview' | 'apply'; ok: boolean; message?: string; sha256?: string; source?: string; target?: string; planAt?: number
+  objects?: { ous: number; groups: number; users: number }; counts?: Record<string, Record<string, number>>; items?: Record<string, SambaImportItem[]>; mapped?: number
+}
+const IMPORT_OPS = ['create', 'update', 'move', 'unchanged', 'conflict', 'skipped', 'missing', 'orphan', 'error', 'warning', 'member_add', 'member_remove', 'members']
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+export function parseSambaImport(text: string): SambaImportResult | null {
+  let j: any
+  try { j = JSON.parse(text) } catch { return null }
+  if (!j || typeof j !== 'object' || (j.mode !== 'preview' && j.mode !== 'apply')) return null
+  const out: SambaImportResult = { at: num(j.at), mode: j.mode, ok: j.ok === true }
+  if (!out.ok) { out.message = str(j.message, 400); return out }
+  out.sha256 = /^[0-9a-f]{64}$/.test(j.sha256) ? j.sha256 : undefined
+  Object.assign(out, { source: str(j.source, 255), target: str(j.target, 255), planAt: num(j.planAt), mapped: num(j.mapped) })
+  out.objects = { ous: num(j.objects?.ous), groups: num(j.objects?.groups), users: num(j.objects?.users) }
+  out.counts = {}; out.items = {}
+  for (const op of IMPORT_OPS) {
+    const c = j.counts?.[op]
+    if (c && typeof c === 'object') out.counts[op] = Object.fromEntries(Object.entries(c).filter(([k]) => /^[a-z_]{1,16}$/.test(k)).map(([k, v]) => [k, num(v)]))
+    const it = j.items?.[op]
+    if (Array.isArray(it)) out.items[op] = it.slice(0, 300).map((x: any) => ({ kind: str(x?.kind, 16), name: str(x?.name, 256), detail: str(x?.detail, 300) }))
+  }
+  return out
+}
+export async function readSambaImport(): Promise<SambaImportResult | null> {
+  try {
+    const st = await fs.stat(cfg().sambaImportFile)
+    if (!st.isFile() || st.size > 4 * 1024 * 1024) return null
+    return parseSambaImport(await fs.readFile(cfg().sambaImportFile, 'utf8'))
+  } catch { return null }
+}
+const planFile = () => join(cfg().generatedDir, 'samba-import-plan.json')
+const planMetaFile = () => join(cfg().generatedDir, 'samba-import-plan.meta.json')
+export interface StoredPlanMeta { sha256: string; at: number; server: string; includeDisabled: boolean; stats: unknown }
+export async function storePlan(text: string, meta: StoredPlanMeta): Promise<void> {
+  for (const [f, body] of [[planFile(), text], [planMetaFile(), JSON.stringify(meta) + '\n']] as const) {
+    const tmp = `${f}.tmp`
+    await fs.writeFile(tmp, body, { mode: 0o640 })
+    await fs.rename(tmp, f)
+  }
+}
+export async function loadPlan(): Promise<{ text: string; meta: StoredPlanMeta } | null> {
+  try {
+    const [text, meta] = await Promise.all([fs.readFile(planFile(), 'utf8'), fs.readFile(planMetaFile(), 'utf8')])
+    return { text, meta: JSON.parse(meta) }
+  } catch { return null }
+}
+export async function loadPlanMeta(): Promise<StoredPlanMeta | null> {
+  try { return JSON.parse(await fs.readFile(planMetaFile(), 'utf8')) } catch { return null }
 }

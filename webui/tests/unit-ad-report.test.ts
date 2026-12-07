@@ -58,6 +58,10 @@ describe('vagues de bascule', () => {
     expect(assessReport(raw({ computers: { ...raw().computers, windowsClients: 3, disabled: 0 } })).waves).toEqual({ clients: 3, pilot: 2, waves: 2, perWave: 10 })
     expect(assessReport(raw({ computers: { ...raw().computers, windowsClients: 0, disabled: 0 } })).waves).toEqual({ clients: 0, pilot: 0, waves: 0, perWave: 10 })
   })
+  it('seuls les postes Windows actifs comptent : un serveur ou une machine Linux désactivé ne retire aucun poste', () => {
+    expect(assessReport(raw({ computers: { ...raw().computers, windowsClients: 3, activeClients: 3, disabled: 5 } })).waves.clients).toBe(3)
+    expect(assessReport(raw({ computers: { ...raw().computers, windowsClients: 3, activeClients: 1, disabled: 2 } })).waves.clients).toBe(1)
+  })
 })
 
 describe('profondeur d\'imbrication', () => {

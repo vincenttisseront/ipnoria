@@ -28,6 +28,7 @@ SRUN="${DDI_SAMBA_RUNDIR:-/run/ddibuntu-samba}"       # pid et sockets du contr�
 LOGDIR="${DDI_SAMBA_LOGDIR:-/var/log/ddibuntu-samba}"
 TRASH="$STATE/samba-removed"                          # domaines désinstallés, mis de côté 14 jours (contiennent des secrets : root seul)
 HELPER="${DDI_SAMBA_HELPER:-$DDI_LIBDIR/samba-helper.py}"
+IMPORTER="${DDI_SAMBA_IMPORT:-$DDI_LIBDIR/samba-import.py}"   # B5.0 : reprise de l'annuaire d'un AD source
 PY="${DDI_SAMBA_PYTHON:-/usr/bin/python3}"            # le Python pour lequel les modules de Samba sont compilés
 SAMBA_BIN="${DDI_SAMBA_BIN:-/usr/sbin/samba}"
 SETUP_DIR="${DDI_SAMBA_SETUP:-/usr/share/samba/setup}"
@@ -60,6 +61,7 @@ Usage : ddibuntu-samba <commande>
   start | stop         démarre (et active) ou arrête (et désactive) le contrôleur ; « stop » referme le pare-feu
   nets DOSSIER         remplace les réseaux clients autorisés (nets.json)
   uninstall DOSSIER    supprime le contrôleur et met le domaine de côté 14 jours (confirm.json : nom du domaine)
+  import DOSSIER       (B5.0) reprise de l'annuaire d'un AD source : aperçu ou application du plan déposé (plan.json, import.json)
   status               publie l'état (/run/ddibuntu/samba-status.json), sans secret
   check DOSSIER        valide un dossier de provisionnement sans rien installer
   net-up | net-down    pose / retire l'adresse dédiée du contrôleur (appelé par l'unité ddibuntu-samba.service)
@@ -453,6 +455,38 @@ cmd_nets() {   # $1 = dossier (nets.json)
   mv -f "$tmp" "$META"
   if [[ "$(svc_state is-active)" = true ]]; then printf 'Réseaux clients mis à jour.%s' "$(fw_samba "$(meta_get address)" "$nets")"; else printf 'Réseaux clients enregistrés (contrôleur arrêté : le pare-feu reste fermé).'; fi
 }
+# ---- B5.0 : reprise de l'annuaire (plan lu dans l'AD source par la console, revalidé et appliqué par samba-import.py) ----
+cmd_import() {   # $1 = dossier (plan.json, import.json : {"mode":"preview"} ou {"mode":"apply","sha256":"…"})
+  provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
+  local d="${1:-}" mode="" sum="" out rc=0
+  [[ -d "$d" && ! -L "$d" && -f "$d/plan.json" && ! -L "$d/plan.json" && -f "$d/import.json" && ! -L "$d/import.json" ]] || ddi_die "plan de reprise non déposé"
+  read -r mode sum < <(head -c 512 "$d/import.json" | python3 -c '
+import json, re, sys
+try: d = json.load(sys.stdin)
+except Exception: raise SystemExit(0)
+if isinstance(d, dict) and d.get("mode") == "preview" and set(d) == {"mode"}: print("preview -")
+elif isinstance(d, dict) and d.get("mode") == "apply" and set(d) == {"mode", "sha256"} and isinstance(d["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", d["sha256"]): print("apply", d["sha256"])
+' || true) || true
+  [[ "$mode" = preview || "$mode" = apply ]] || ddi_die "demande de reprise invalide"
+  install -d -m 0700 "$SDIR/migration"
+  if [[ "$mode" = preview ]]; then out="$(timeout 540 "$PY" -I "$IMPORTER" preview "$CONF" "$d/plan.json" "$SDIR/migration" 2>&1)" || rc=$?
+  else out="$(timeout 540 "$PY" -I "$IMPORTER" apply "$CONF" "$d/plan.json" "$SDIR/migration" "$sum" 2>&1)" || rc=$?; fi
+  if [[ "$rc" -ne 0 ]]; then
+    out="$(printf '%s' "$out" | grep -v '^INFO' | tail -n 3 | tr '\n' ' ' | sed 's/samba-helper: //g')"
+    publish samba-import.json "$(M="$mode" X="$out" python3 -c 'import json,os,time; print(json.dumps({"at": int(time.time()), "mode": os.environ["M"], "ok": False, "message": os.environ["X"][:400]}, ensure_ascii=False))')"
+    ddi_die "${out:-reprise interrompue (délai dépassé ?)}"
+  fi
+  # la sortie de samba-tool ou de Samba peut précéder le JSON : seule la dernière ligne est le résultat
+  out="$(printf '%s\n' "$out" | tail -n 1)"
+  publish samba-import.json "$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["ok"]=True; print(json.dumps(d, ensure_ascii=False))')" || ddi_die "résultat de reprise illisible"
+  printf '%s' "$out" | M="$mode" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin); c = d["counts"]
+n = lambda op: sum(c.get(op, {}).values())
+m = c.get("members", {})
+w = "Aperçu" if os.environ["M"] == "preview" else "Reprise appliquée"
+print("%s : %d création(s), %d mise(s) à jour, %d déplacement(s), %d conflit(s), %d erreur(s), %d appartenance(s) ajoutée(s), %d retirée(s)." % (w, n("create"), n("update"), n("move"), n("conflict"), n("error"), m.get("add", 0), m.get("remove", 0)))'
+}
 purge_trash() { [[ -d "$TRASH" ]] && find "$TRASH" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null || true; }
 cmd_uninstall() {   # $1 = dossier (confirm.json)
   provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
@@ -479,7 +513,7 @@ cmd_uninstall() {   # $1 = dossier (confirm.json)
 }
 
 # ---- Demande de la console (sans privilège) : revalidée ici en totalité ----
-# Format : {"action":"provision"|"start"|"stop"|"status"|"nets"|"uninstall"} ; fichiers dans samba-in/ selon l'action
+# Format : {"action":"provision"|"join"|"fsmo"|"start"|"stop"|"status"|"nets"|"uninstall"|"import"} ; fichiers dans samba-in/ selon l'action
 cmd_request() {
   IN_REQUEST=1
   local rq="$GEN/.samba-request" ind="$GEN/samba-in" raw="" action="" out="" rc=0 ok=false why=""
@@ -490,11 +524,11 @@ cmd_request() {
 import json, os
 try: d = json.loads(os.environ["RAW"])
 except Exception: raise SystemExit(0)
-if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "join", "fsmo", "start", "stop", "status", "nets", "uninstall"): print(d["action"])
+if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "join", "fsmo", "start", "stop", "status", "nets", "uninstall", "import"): print(d["action"])
 PY
 )"
   [[ -d "$ind" && ! -L "$ind" ]] || ind=""
-  case "$action" in provision|join|fsmo|start|nets|uninstall) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
+  case "$action" in provision|join|fsmo|start|nets|uninstall|import) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
   [[ "$rc" -ne 0 ]] || case "$action" in
     provision) if [[ -n "$ind" ]]; then out="$( ( cmd_provision "$ind" ) 2>&1)" || rc=$?; else out="dossier de provisionnement non déposé"; rc=1; fi ;;
     join) if [[ -n "$ind" ]]; then out="$( ( cmd_join "$ind" ) 2>&1)" || rc=$?; else out="dossier de jonction non déposé"; rc=1; fi ;;
@@ -503,6 +537,7 @@ PY
     stop) out="$( ( cmd_stop ) 2>&1)" || rc=$? ;;
     nets) if [[ -n "$ind" ]]; then out="$( ( cmd_nets "$ind" ) 2>&1)" || rc=$?; else out="réseaux non déposés"; rc=1; fi ;;
     uninstall) if [[ -n "$ind" ]]; then out="$( ( cmd_uninstall "$ind" ) 2>&1)" || rc=$?; else out="confirmation non déposée"; rc=1; fi ;;
+    import) if [[ -n "$ind" ]]; then out="$( ( cmd_import "$ind" ) 2>&1)" || rc=$?; else out="plan de reprise non déposé"; rc=1; fi ;;
     status) out="état publié" ;;
     *) out="demande invalide"; rc=1 ;;
   esac
@@ -538,6 +573,7 @@ case "$cmd" in
   uninstall) cmd_uninstall "${1:-}"; echo; cmd_status ;;
   join) cmd_join "${1:-}"; echo; cmd_status ;;
   fsmo) cmd_fsmo "${1:-}"; echo; cmd_status ;;
+  import) cmd_import "${1:-}"; echo ;;
   maintain) cmd_maintain ;;
   status) cmd_status ;;
   request) cmd_request ;;

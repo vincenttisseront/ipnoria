@@ -15,7 +15,7 @@ export const COOKIE = 'ddi_session'
 // Seules requêtes d'écriture admises sur un secondaire : ouvrir/fermer une session (jeton signé, rien n'est écrit en base ; voir utils/auth.ts)
 // B2.1 : actions du contrôleur de domaine de CE nœud qui n'écrivent RIEN en base (dépôt d'une demande pour root, audit relayé au journal) :
 // la jonction du second contrôleur se lance depuis la console de son nœud, qui est le secondaire du cluster.
-const REPLICA_WRITABLE = new Set(['/auth/login', '/auth/login/mfa', '/auth/logout', '/samba/join', '/samba/fsmo', '/samba/start', '/samba/stop', '/samba/refresh', '/samba/uninstall'])
+const REPLICA_WRITABLE = new Set(['/auth/login', '/auth/login/mfa', '/auth/logout', '/samba/join', '/samba/fsmo', '/samba/start', '/samba/stop', '/samba/refresh', '/samba/uninstall', '/samba/migration/import/preview', '/samba/migration/import/apply'])
 export interface Ctx {
   event: H3Event
   params: Record<string, string>

@@ -122,7 +122,10 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
 <template>
   <div class="flex flex-col gap-3">
     <UTabs v-model="tab" :items="tabs" :content="false" :aria-label="t('nav.samba')" />
-    <SambaMigrationReport v-if="tab === 'migration' && isAdmin" />
+    <div v-if="tab === 'migration' && isAdmin" class="flex flex-col gap-3">
+      <SambaMigrationReport />
+      <SambaMigrationImport />
+    </div>
     <div v-else class="flex flex-col gap-3">
     <p class="text-sm text-muted">{{ t('samba.intro') }}</p>
     <UAlert v-if="!isAdmin" color="neutral" variant="subtle" icon="i-lucide-lock" :title="t('samba.admin_only')" />

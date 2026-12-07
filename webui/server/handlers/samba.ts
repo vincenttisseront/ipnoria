@@ -10,10 +10,11 @@ import { audit, fail, route } from '../utils/router'
 import { getSetting, query, setSetting } from '../utils/db'
 import { configStateFast } from '../utils/apply'
 import { readClusterState } from '../utils/cluster'
-import { depositSambaRequest, existingPassword, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, reservedAddresses, sambaRequestPending } from '../utils/samba'
+import { depositSambaRequest, existingPassword, loadPlan, loadPlanMeta, readSambaImport, storePlan, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, reservedAddresses, sambaRequestPending } from '../utils/samba'
 import type { SambaMember, SambaSettings } from '../utils/samba'
 import { z } from 'zod'
 import { assessReport, collectReport } from '../utils/ad-report'
+import { collectPlan, planSha256, planText } from '../utils/ad-import'
 import { withService } from '../utils/radius-dir'
 import { factoryFor } from '../utils/radius-dir-store'
 
@@ -210,7 +211,10 @@ const sourceBody = z.object({
   caPem: z.string().max(20000).regex(/^(?:-----BEGIN CERTIFICATE-----[\s\S]*-----END CERTIFICATE-----\s*)?$/).optional(),
 }).strict()
 let reportRunning = false
-route('GET', '/samba/migration', 'admin', async () => ({ source: await getSetting(SOURCE_KEY, null), report: await getSetting(REPORT_KEY, null), running: reportRunning }))
+route('GET', '/samba/migration', 'admin', async () => {
+  const [source, report, status, plan, result, pending] = await Promise.all([getSetting(SOURCE_KEY, null), getSetting(REPORT_KEY, null), readSambaStatus(), loadPlanMeta(), readSambaImport(), sambaRequestPending()])
+  return { source, report, running: reportRunning, import: { provisioned: !!status?.provisioned, realm: status?.domain?.realm ?? null, plan, result, requestPending: pending, reading: planRunning } }
+})
 route('PUT', '/samba/migration/source', 'admin', async (c) => {
   const b = await c.body(sourceBody)
   const next = { urls: b.urls, bindDn: b.bindDn, ...(b.caPem ? { caPem: b.caPem.trim() + '\n' } : {}) }
@@ -242,4 +246,54 @@ route('POST', '/samba/migration/report', 'admin', async (c) => {
     await audit(c, 'samba_migration_report', 'settings', REPORT_KEY, { ok: false, reason: e?.name === 'TimeoutError' ? 'timeout' : 'error' })
     fail(502, e?.name === 'TimeoutError' ? 'samba_migration_timeout' : 'samba_migration_failed')
   } finally { reportRunning = false }
+})
+
+// ---- B5.0 : reprise de l'annuaire de l'AD source dans le domaine hébergé ----
+// 1) aperçu : la console relit la source (mot de passe du compte de lecture fourni à chaque fois, jamais conservé), garde le plan sur CE
+//    nœud et le dépose ; root calcule ce que ferait l'application SANS RIEN ÉCRIRE et publie le résultat avec l'empreinte du plan ;
+// 2) application : la console redépose le MÊME texte avec cette empreinte ; root refuse tout autre plan, ou un aperçu de plus de 24 h.
+// Comptes créés désactivés (mot de passe inconnu, à changer) ; rien n'est supprimé ; un objet que la reprise n'a pas créé n'est jamais modifié.
+// Ces deux routes ne font que déposer une demande pour root : elles sont permises sur un secondaire (contrôleur supplémentaire).
+let planRunning = false
+const previewBody = z.object({ password: existingPassword, includeDisabled: z.boolean().default(false) }).strict()
+route('POST', '/samba/migration/import/preview', 'admin', async (c) => {
+  const b = await c.body(previewBody)
+  await context(); await guardPending()
+  if (!(await readSambaStatus())?.provisioned) fail(409, 'samba_not_provisioned')
+  const src = await getSetting<z.infer<typeof sourceBody> | null>(SOURCE_KEY, null)
+  if (!src) fail(409, 'samba_migration_no_source')
+  if (planRunning || reportRunning) fail(409, 'samba_busy')
+  planRunning = true
+  try {
+    const dir = { urls: src.urls, baseDn: '', bindDn: src.bindDn, tlsRejectUnauthorized: true, ...(src.caPem ? { caPem: src.caPem } : {}) }
+    const deadline = new Promise<never>((_r, rej) => setTimeout(() => rej(Object.assign(new Error('délai'), { name: 'TimeoutError' })), 300_000))
+    const s = await Promise.race([withService(dir, b.password, factoryFor(dir), (cl) => collectPlan(cl, { includeDisabled: b.includeDisabled })), deadline])
+    if (!s.ok) {
+      await audit(c, 'samba_import_preview', 'samba', undefined, { ok: false, reason: s.reason })
+      fail(502, `samba_migration_${s.reason}`, undefined, { attempts: s.attempts })
+    }
+    const text = planText(s.value.plan), sha256 = planSha256(text)
+    const meta = { sha256, at: s.value.plan.at, server: s.server, includeDisabled: b.includeDisabled, stats: s.value.stats }
+    await storePlan(text, meta)
+    await depositSambaRequest({ action: 'import', plan: text, mode: 'preview' })
+    await audit(c, 'samba_import_preview', 'samba', undefined, { ok: true, server: s.server, sha256, ous: meta.stats.ous, groups: meta.stats.groups, users: meta.stats.users })
+    return { plan: meta }
+  } catch (e: any) {
+    if (e?.statusCode) throw e
+    const code = e?.name === 'TimeoutError' ? 'samba_migration_timeout' : e?.name === 'Truncated' ? 'samba_import_too_large' : 'samba_migration_failed'
+    await audit(c, 'samba_import_preview', 'samba', undefined, { ok: false, reason: code })
+    fail(502, code)
+  } finally { planRunning = false }
+})
+const applyBody = z.object({ sha256: z.string().regex(/^[0-9a-f]{64}$/) }).strict()
+route('POST', '/samba/migration/import/apply', 'admin', async (c) => {
+  const b = await c.body(applyBody)
+  await context(); await guardPending()
+  if (!(await readSambaStatus())?.provisioned) fail(409, 'samba_not_provisioned')
+  const stored = await loadPlan(), last = await readSambaImport()
+  // le plan gardé ici, l'empreinte confirmée par l'administrateur et le dernier aperçu réussi de root doivent tous désigner le même texte
+  if (!stored || planSha256(stored.text) !== b.sha256 || stored.meta.sha256 !== b.sha256 || !last || last.mode !== 'preview' || !last.ok || last.sha256 !== b.sha256) fail(409, 'samba_import_stale')
+  await depositSambaRequest({ action: 'import', plan: stored.text, mode: 'apply', sha256: b.sha256 })
+  await audit(c, 'samba_import_apply', 'samba', undefined, { sha256: b.sha256 })
+  return { ok: true }
 })

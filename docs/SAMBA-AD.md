@@ -1,4 +1,4 @@
-# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0 et B2.1)
+# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1 et B5.0)
 
 Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
@@ -50,7 +50,7 @@ Paquet **Samba d'Ubuntu 24.04** (4.19.5), corrigé par rétroportage : la versio
 
 ## Rapport de compatibilité de l'AD source (B1)
 
-Onglet « Migration depuis un AD » de la même page. L'administrateur déclare l'annuaire source (un à cinq serveurs `ldaps://`, un compte de lecture ordinaire, l'autorité de certification facultative) ; le mot de passe est saisi à chaque rapport, utilisé pour une seule liaison puis oublié (ni base, ni audit, ni journal). Le certificat LDAPS est toujours vérifié. **Aucune écriture** dans la source : uniquement des recherches paginées (200 000 objets au plus par liste, signalé sinon), 3 minutes au plus.
+Onglet « Migration depuis un AD » de la même page. L'administrateur déclare l'annuaire source (un à cinq serveurs `ldaps://`, un compte de lecture ordinaire, l'autorité de certification facultative) ; le mot de passe est saisi à chaque rapport, utilisé pour une seule liaison puis oublié (ni base, ni audit, ni journal). Le certificat LDAPS est toujours vérifié. **Ipnoria n'écrit rien** dans la source : uniquement des recherches paginées (200 000 objets au plus par liste, signalé sinon), 3 minutes au plus. Seul l'annuaire lui-même note la connexion du compte de lecture (`lastLogonTimestamp`, à la première liaison réussie puis au plus une fois tous les 14 jours environ ; vu au labo).
 
 Le rapport (clé `samba_migration_report`) garde des comptes et des noms de contrôleurs, d'autorités et de partenaires d'approbation, jamais d'attribut secret : LAPS, BitLocker et FGPP sont **comptés** (présence de l'attribut ou de l'objet), jamais lus.
 
@@ -63,7 +63,25 @@ Chemin proposé selon la source et le niveau fonctionnel du domaine :
 | AD Microsoft, niveau 2016 (Windows Server 2016 à 2022) | domaine neuf et rejonction des postes | essai de jonction sur une copie isolée |
 | AD Microsoft, niveau 2025 ou inconnu | domaine neuf | — |
 
-Exchange dans le schéma est **bloquant**. Les vagues de bascule esquissées : un pilote de 10 % des postes Windows actifs (2 au moins), puis des vagues de 10 postes. Ni la jonction à un domaine existant ni l'assistant de bascule ne sont encore proposés : le rapport sert à décider.
+Exchange dans le schéma est **bloquant**. Les vagues de bascule esquissées : un pilote de 10 % des postes Windows **actifs** (2 au moins), puis des vagues de 10 postes ; un serveur ou une machine Linux désactivé ne retire aucun poste (corrigé en B5.0, comme un attribut absent qui valait 0 au lieu de « inconnu » : un annuaire sans Exchange était signalé avec Exchange). Ni la jonction à un domaine existant ni l'assistant de bascule ne sont encore proposés : le rapport sert à décider.
+
+## Reprise de l'annuaire (B5.0)
+
+Même onglet, carte « Reprise de l'annuaire », **sur le nœud qui héberge un contrôleur** (la reprise écrit dans sa base locale, que Samba réplique ensuite vers l'autre contrôleur : 1 s au banc). Chemin « domaine neuf » : unités d'organisation, groupes et utilisateurs de l'AD source sont recréés dans le domaine d'Ipnoria ; les postes rejoindront ce domaine plus tard (B5.1).
+
+1. **Aperçu** : la console lit la source (même source et même compte de lecture que B1, mot de passe saisi à chaque fois), construit un **plan** (objets identifiés par leur `objectGUID` dans la source, quelques attributs sans effet sur la sécurité), le garde sur ce nœud (`samba-import-plan.json`, 0640, sans secret) et le dépose. Root (`ddibuntu-samba import` → `samba-import.py preview`) revalide tout et calcule ce que ferait l'application **sans rien écrire** ; il publie compteurs et détail (`/run/ddibuntu/samba-import.json`) avec l'empreinte SHA-256 du plan.
+2. **Application** : après confirmation dans une modale, la console redépose le **même texte** avec cette empreinte ; root refuse tout autre plan, un aperçu de plus de 24 heures, et un aperçu déjà appliqué (chaque application en exige un nouveau).
+
+Règles (root) :
+- une table de correspondance `identifiant source → objectGUID cible` (`<domaine>/migration/map.json`, root, 0600) désigne les objets **créés par la reprise** : eux seuls sont mis à jour, déplacés ou voient leurs membres changer ; un nom déjà pris dans le domaine cible est un **conflit**, signalé, objet jamais touché (Administrator, Domain Admins, Domain Controllers, DnsAdmins…) ; un objet sous une OU en conflit est écarté ;
+- **comptes créés désactivés** (`userAccountControl` 514), mot de passe aléatoire de 40 caractères jamais écrit nulle part, à changer à la première ouverture de session ; la reprise ne réactive jamais un compte ;
+- **rien n'est supprimé** : un objet disparu de la source est signalé (« absent de la source ») ; un objet repris puis supprimé dans la cible n'est pas recréé ;
+- appartenance : seuls les membres créés par la reprise sont ajoutés ou retirés ; un membre ajouté à la main dans la cible est conservé ;
+- jamais repris : objets système (`isCriticalSystemObject`, RID < 1000), comptes d'ordinateur et d'approbation, groupes intégrés ou de type inconnu, donc **aucune appartenance aux groupes privilégiés** ; comptes désactivés dans la source seulement sur demande ;
+- attributs repris : nom, prénom, nom affiché, description, courriel, téléphones, titre, service, société, bureau, matricule, script d'ouverture de session, dossier et lecteur personnels ; UPN réécrit dans le domaine cible (préfixe conservé) ; responsable ;
+- le domaine source est fixé à la première application : le plan d'un autre domaine est refusé ; source et cible de même nom refusées.
+
+Côté source, une liste découpée en tranches (`member;range=…`, AD Microsoft au-delà de 1 500 membres) est lue en entier ; le groupe principal autre que « Domain Users » est repris comme appartenance. **Jamais essayé avec un AD Microsoft comme source.**
 
 ## Limites de B2.0
 
@@ -77,4 +95,4 @@ Exchange dans le schéma est **bloquant**. Les vagues de bascule esquissées : u
 
 ## Tests
 
-`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts` : voir `TESTING.md`.
+`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts` : voir `TESTING.md`.

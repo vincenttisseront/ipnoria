@@ -7,7 +7,8 @@ import type { LdapLike } from './ad'
 
 const arr = (x: unknown): any[] => (x === undefined || x === null || x === '' ? [] : Array.isArray(x) ? x : [x])
 const first = (x: unknown): string => String(arr(x)[0] ?? '')
-const int = (x: unknown): number | null => { const n = Number(first(x)); return Number.isInteger(n) ? n : null }
+// valeur absente = null (et non 0 : « Number('') » vaut 0, ce qui faisait croire à un schéma Exchange ou à un niveau fonctionnel 0)
+const int = (x: unknown): number | null => { const v = first(x).trim(); if (!/^-?\d+$/.test(v)) return null; const n = Number(v); return Number.isSafeInteger(n) ? n : null }
 const clip = (s: string, n = 120) => s.slice(0, n)
 const MAX_ENTRIES = 200_000
 const DAY = 86_400_000
@@ -28,7 +29,7 @@ export interface AdRawReport {
   dcs: Array<{ name: string; os: string }>
   fsmo: Record<string, string | null>
   users: { total: number; system: number; disabled: number; neverExpire: number; stale: number; withSpn: number; privileged: number; truncated: boolean }
-  computers: { total: number; windowsClients: number; windowsServers: number; other: number; disabled: number; stale: number; byOs: Record<string, number>; legacyLaps: number; windowsLaps: number; truncated: boolean }
+  computers: { total: number; windowsClients: number; activeClients?: number; windowsServers: number; other: number; disabled: number; stale: number; byOs: Record<string, number>; legacyLaps: number; windowsLaps: number; truncated: boolean }
   groups: { total: number; distribution: number; empty: number; maxDepth: number; truncated: boolean }
   ous: number; gpos: number; gpoLinks: number; bitlockerKeys: number; fgpp: number; sites: number; subnets: number
   trusts: Array<{ partner: string; direction: number | null }>
@@ -110,7 +111,7 @@ export async function collectReport(c: LdapLike, server: string, now = Date.now(
     if (first(e.adminCount) === '1') users.privileged++
   }
 
-  const computers = { total: 0, windowsClients: 0, windowsServers: 0, other: 0, disabled: 0, stale: 0, byOs: {} as Record<string, number>, legacyLaps: 0, windowsLaps: 0, truncated: false }
+  const computers = { total: 0, windowsClients: 0, activeClients: 0, windowsServers: 0, other: 0, disabled: 0, stale: 0, byOs: {} as Record<string, number>, legacyLaps: 0, windowsLaps: 0, truncated: false }
   const ce = await find(c, base, 'sub', '(objectCategory=computer)', ['operatingSystem', 'userAccountControl', 'lastLogonTimestamp', 'ms-Mcs-AdmPwdExpirationTime', 'msLAPS-PasswordExpirationTime'], 'ordinateurs', bad)
   computers.truncated = ce.length >= MAX_ENTRIES
   for (const e of ce) {
@@ -120,7 +121,7 @@ export async function collectReport(c: LdapLike, server: string, now = Date.now(
     const os = clip(first(e.operatingSystem), 60) || '(inconnu)'
     computers.byOs[os] = (computers.byOs[os] ?? 0) + 1
     if (/windows/i.test(os) && /server/i.test(os)) computers.windowsServers++
-    else if (/windows/i.test(os)) computers.windowsClients++
+    else if (/windows/i.test(os)) { computers.windowsClients++; if (!(uac & 0x2)) computers.activeClients++ }
     else computers.other++
     if (uac & 0x2) computers.disabled++
     const ll = filetime(e.lastLogonTimestamp)
@@ -174,15 +175,15 @@ export async function collectReport(c: LdapLike, server: string, now = Date.now(
 
 // ---- Évaluation (pure) ----
 export type Path = 'join' | 'join_trial' | 'new_domain'
-export type Severity = 'blocker' | 'warning' | 'info'
-export interface Finding { code: string; severity: Severity; values?: Record<string, string | number> }
-export interface Assessment { path: Path; alternatives: Path[]; levelName: string; findings: Finding[]; waves: { clients: number; pilot: number; waves: number; perWave: number } }
+export type AdSeverity = 'blocker' | 'warning' | 'info'
+export interface AdFinding { code: string; severity: AdSeverity; values?: Record<string, string | number> }
+export interface AdAssessment { path: Path; alternatives: Path[]; levelName: string; findings: AdFinding[]; waves: { clients: number; pilot: number; waves: number; perWave: number } }
 const LEVEL_NAMES: Record<number, string> = { 2: '2003', 3: '2008', 4: '2008 R2', 5: '2012', 6: '2012 R2', 7: '2016', 10: '2025' }
 
 /** Chemin proposé et constats. Le chemin n'est qu'une PROPOSITION : l'administrateur décide (étude §3bis). */
-export function assessReport(r: AdRawReport): Assessment {
+export function assessReport(r: AdRawReport): AdAssessment {
   const lvl = Math.min(r.rootDse.domainLevel ?? 99, r.rootDse.forestLevel ?? 99)
-  const f: Finding[] = []
+  const f: AdFinding[] = []
   let path: Path, alternatives: Path[]
   if (r.source === 'samba') { path = 'join'; alternatives = ['new_domain']; f.push({ code: 'source_samba', severity: 'info' }) }
   else if (lvl <= 6) { path = 'join'; alternatives = ['new_domain']; f.push({ code: 'level_joinable', severity: 'info', values: { level: LEVEL_NAMES[lvl] ?? String(lvl) } }) }
@@ -209,11 +210,12 @@ export function assessReport(r: AdRawReport): Assessment {
   if (r.users.truncated || r.computers.truncated || r.groups.truncated) f.push({ code: 'truncated', severity: 'warning' })
 
   // bascule lissée : un groupe pilote (10 %, au moins 2 postes), puis des vagues de 10 postes au plus
-  const clients = Math.max(0, r.computers.windowsClients - r.computers.disabled)
+  // postes Windows ACTIFS : un serveur ou une machine Linux désactivé ne retire aucun poste (rapports anciens : ancienne estimation)
+  const clients = r.computers.activeClients ?? Math.max(0, r.computers.windowsClients - r.computers.disabled)
   const pilot = clients === 0 ? 0 : Math.min(clients, Math.max(2, Math.ceil(clients * 0.1)))
   const perWave = 10
   const waves = clients === 0 ? 0 : 1 + Math.ceil(Math.max(0, clients - pilot) / perWave)
-  const order: Record<Severity, number> = { blocker: 0, warning: 1, info: 2 }
+  const order: Record<AdSeverity, number> = { blocker: 0, warning: 1, info: 2 }
   f.sort((a, b) => order[a.severity] - order[b.severity])
   return { path, alternatives, levelName: LEVEL_NAMES[lvl] ?? String(lvl), findings: f, waves: { clients, pilot, waves, perWave } }
 }
