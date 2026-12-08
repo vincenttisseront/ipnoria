@@ -118,6 +118,9 @@ deposit "$GOOD" "$PW"; request '{"action":"provision"}'; expect_grep "refusé su
 echo "" > "$T/role"; deposit "$GOOD" "$PW"; request '{"action":"provision"}'; expect_grep "refusé si le rôle est inconnu" "^ko provision .*inconnu" <(res)
 rm -f "$T/cluster.conf" "$T/role"
 
+mkdir -p "$T/state/radius-winbind"; printf '{}' > "$T/state/radius-winbind/joined.json"
+deposit "$GOOD" "$PW"; request '{"action":"provision"}'; expect_grep "winbindd de RADIUS configuré sur ce nœud : refusé (un seul winbindd par machine)" "^ko provision .*winbindd de RADIUS" <(res)
+rm -rf "$T/state/radius-winbind"
 echo "== provisionnement réel (domaine neuf, niveau 2016)"
 deposit "$GOOD" "$PW"; t0=$(date +%s); request '{"action":"provision"}'; t1=$(date +%s)
 expect_grep "provisionnement réussi" "^ok provision Domaine corp\.example\.test créé" <(res)
@@ -142,7 +145,10 @@ expect_grep "smb.conf : adresse listée (jamais lo)" "^	interfaces = $ADDR\$" "$
 expect_nogrep "smb.conf : pas de « lo »" 'interfaces = .*\blo\b' "$CONF"
 expect_grep "smb.conf : pid propre au contrôleur" "^	pid directory = $T/srun\$" "$CONF"
 expect_grep "smb.conf : redirecteur = adresse principale (BIND d'Ipnoria)" "^	dns forwarder = $MAIN\$" "$CONF"
-expect_eq "dossier du domaine en 0700" 700 "$(stat -c %a "$SDIR")"
+expect_eq "dossier du domaine : traversée seule (SYSVOL lisible par les comptes du domaine)" 711 "$(stat -c %a "$SDIR")"
+expect_eq "base et secrets du domaine fermés" 700 "$(stat -c %a "$SDIR/private")"
+expect_eq "configuration du contrôleur fermée" 700 "$(stat -c %a "$SDIR/etc")"
+check_fail "smb.conf sans socket winbindd déplacé (les clients ne le trouveraient pas)" grep -q 'winbindd socket directory' "$SDIR/etc/smb.conf"
 if grep -rqF -- "$PW" "$T/run" "$T/gen" "$SDIR/etc" "$T/log" "$T/fw.log" 2>/dev/null; then ko "aucun mot de passe en clair dans l'état, les dépôts, la configuration, les journaux"; else ok "aucun mot de passe en clair dans l'état, les dépôts, la configuration, les journaux"; fi
 export LDAPTLS_REQCERT=never
 check "LDAPS : liaison avec le mot de passe déposé" ldapsearch -H "ldaps://$ADDR" -x -D "administrator@corp.example.test" -w "$PW" -b "" -s base defaultNamingContext

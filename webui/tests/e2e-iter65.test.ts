@@ -39,7 +39,7 @@ beforeAll(async () => {
   db = new pg.Client({ connectionString: DBURL }); await db.connect()
   await db.query('drop schema public cascade; create schema public')
   srv = spawn('node', ['.output/server/index.mjs'], { env: { ...process.env, NODE_ENV: 'production', PORT: String(PORT), NITRO_HOST: '127.0.0.1', DDI_TEST_MODE: '1', DDI_COOKIE_SECURE: 'false', DDI_DATABASE_URL: DBURL,
-    DDI_SECRET_KEY: 'cle-secrete-de-test-0123456789abcdefghij', DDI_SETUP_TOKEN: SETUP_TOKEN, DDI_PBKDF2_ITERATIONS: '2000', DDI_GENERATED_DIR: GEN, DDI_SAMBA_STATUS: STATUS, DDI_SAMBA_RESULT: RESULT, DDI_CLUSTER_STATUS: CLUSTER } })
+    DDI_SECRET_KEY: 'cle-secrete-de-test-0123456789abcdefghij', DDI_SETUP_TOKEN: SETUP_TOKEN, DDI_PBKDF2_ITERATIONS: '2000', DDI_GENERATED_DIR: GEN, DDI_SAMBA_STATUS: STATUS, DDI_SAMBA_RESULT: RESULT, DDI_CLUSTER_STATUS: CLUSTER, DDI_SAMBA_SYSVOL_RESULT: join(TMP, 'sv.json') } })
   srv.stdout!.on('data', (d) => { srvLog += d }); srv.stderr!.on('data', (d) => { srvLog += d })
   await until(async () => (await fetch(BASE + '/api/health')).status === 200)
   const su = await anon.post('/api/setup/admin', { token: SETUP_TOKEN, username: 'admin', password: PW })
@@ -318,5 +318,48 @@ describe('B2.2 — rejoindre le domaine existant', () => {
     expect(await passwordSeen('Exist1ng-Admin-Pw')).toBe(false)
     expect((await rows("select detail from audit_log where action = 'samba_join' order by id desc limit 1"))[0].detail).toMatchObject({ server: '10.77.5.10', account: 'adm-migration', existing: true })
     rootDone()
+  })
+})
+
+describe('B3 — SYSVOL copié depuis un contrôleur Windows', () => {
+  const SV = join(TMP, 'sv.json')
+  it('refusé sans contrôleur en service ; validation', async () => {
+    code(await admin.post('/api/samba/sysvol', { password: 'Exist1ng-Admin-Pw' }), 409, 'samba_not_provisioned')
+    provisioned({ directory: { fsmo: { pdc: 'WIN1' }, dcs: ['DC1', 'WIN1'], me: 'DC1' } })
+    for (const bad of [{}, { password: '' }, { password: 'avec\tcontrôle' }, { password: 'x', force: 'oui' }, { password: 'x', extra: 1 }]) code(await admin.post('/api/samba/sysvol', bad), 400, 'validation')
+    for (const c of [viewer, oper]) code(await c.post('/api/samba/sysvol', { password: 'x' }), 403, 'forbidden')
+  })
+  it('copie : serveur par défaut = contrôleur existant, compte de la jonction ; mot de passe en 0600, absent de l\'audit', async () => {
+    const r = await admin.post('/api/samba/sysvol', { password: 'Exist1ng-Admin-Pw' })
+    expect(r.status, r.text).toBe(200); expect(r.json.server).toBe('10.77.5.10')
+    expect(JSON.parse(readFileSync(REQ, 'utf8'))).toEqual({ action: 'sysvol' })
+    expect(JSON.parse(readFileSync(join(IN, 'sysvol.json'), 'utf8'))).toEqual({ mode: 'pull', server: '10.77.5.10', force: false })
+    expect(statSync(join(IN, 'admin.pw')).mode & 0o777).toBe(0o600)
+    code(await admin.post('/api/samba/sysvol', { password: 'Exist1ng-Admin-Pw' }), 409, 'samba_busy')
+    rootDone()
+    expect((await admin.post('/api/samba/sysvol', { password: 'Exist1ng-Admin-Pw', server: '10.77.5.11', force: true })).status).toBe(200)
+    expect(JSON.parse(readFileSync(join(IN, 'sysvol.json'), 'utf8'))).toEqual({ mode: 'pull', server: '10.77.5.11', force: true })
+    rootDone()
+    code(await admin.post('/api/samba/sysvol', { password: 'x', server: '10.77.5.50' }), 409, 'samba_sysvol_server_ours')
+    code(await admin.post('/api/samba/sysvol', { password: 'x', server: '10.77.5' }), 400, 'samba_sysvol_server')
+    expect(await passwordSeen('Exist1ng-Admin-Pw')).toBe(false)
+    expect((await rows("select detail from audit_log where action = 'samba_sysvol_pull' order by id desc limit 1"))[0].detail).toEqual({ server: '10.77.5.11', force: true })
+  })
+  it('retour arrière et contrôle : sans mot de passe ; émulateur PDC chez Ipnoria : copie refusée', async () => {
+    expect((await admin.post('/api/samba/sysvol/restore', {})).status).toBe(200)
+    expect(JSON.parse(readFileSync(join(IN, 'sysvol.json'), 'utf8'))).toEqual({ mode: 'restore' }); expect(existsSync(join(IN, 'admin.pw'))).toBe(false)
+    rootDone()
+    expect((await admin.post('/api/samba/sysvol/check', {})).status).toBe(200); rootDone()
+    provisioned({ directory: { fsmo: { pdc: 'dc1' }, dcs: ['DC1', 'WIN1'], me: 'DC1' } })
+    code(await admin.post('/api/samba/sysvol', { password: 'Exist1ng-Admin-Pw' }), 409, 'samba_sysvol_pdc_here')
+    expect(existsSync(REQ)).toBe(false)
+  })
+  it('résultat publié par root relu et assaini ; routes permises sur un secondaire ; erreurs traduites', async () => {
+    writeFileSync(SV, JSON.stringify({ at: 9, ok: false, mode: 'pull', reason: 'local_changes', localChanges: ['scripts/logon.cmd'], localChangesCount: 1, firstPull: false, server: '10.77.5.10' }))
+    expect((await admin.get('/api/samba')).json.sysvol).toMatchObject({ reason: 'local_changes', localChanges: ['scripts/logon.cmd'], localChangesCount: 1 })
+    const src = readFileSync(join(__dirname, '../server/utils/router.ts'), 'utf8')
+    for (const p of ['/samba/sysvol', '/samba/sysvol/restore', '/samba/sysvol/check']) expect(src).toContain(`'${p}'`)
+    const fr = (await import('../app/i18n/fr')).default as Record<string, string>, en = (await import('../app/i18n/en')).default as Record<string, string>
+    for (const c of ['samba_sysvol_pdc_here', 'samba_sysvol_server', 'samba_sysvol_server_ours']) { expect(fr[`err.${c}`], c).toBeTruthy(); expect(en[`err.${c}`], c).toBeTruthy() }
   })
 })

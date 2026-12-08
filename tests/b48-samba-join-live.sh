@@ -19,7 +19,7 @@ PY=""; for p in /usr/bin/python3.12 /usr/bin/python3; do [[ -x "$p" ]] && "$p" -
 [[ -n "$PY" ]] || skip "aucun Python avec les modules de Samba"
 
 MAIN=10.77.7.1; A1=10.77.7.50; A2=10.77.7.51; REALM=lab2.example.test
-T="$T_TMP"; cp /etc/hosts "$T/hosts.orig"; cp /etc/resolv.conf "$T/resolv.orig"
+T="$T_TMP"; chmod 0711 "$T"; cp /etc/hosts "$T/hosts.orig"; cp /etc/resolv.conf "$T/resolv.orig"
 ip addr add "$MAIN/24" dev lo || skip "adresse de test impossible à poser"
 printf 'nameserver 192.0.2.254\noptions timeout:1 attempts:1\n' > /etc/resolv.conf
 
@@ -50,14 +50,15 @@ on() {   # $1 = nœud, puis la commande, avec l'environnement de ce nœud
   env DDI_LIBDIR="$RFS/usr/local/lib/ddibuntu" DDI_GENERATED_DIR="$D/gen" DDI_RUN_DIR="$D/run" DDI_STATE_DIR="$D/state" DDI_SAMBA_RUNDIR="$D/srun" \
     DDI_SAMBA_LOGDIR="$D/log" DDI_SAMBA_SYSTEMCTL="$D/bin/systemctl" DDI_FW_BIN="$D/bin/fw" DDI_SAMBA_BIND_OPTS="$D/named.conf.options" DDI_SAMBA_IFACE=lo \
     DDI_CLUSTER_CONF="$D/cluster.conf" DDI_SAMBA_LOCK="$D/lock" DDI_ARPING=/nonexistent DDI_SAMBA_PYTHON="$PY" DDI_CONF_FILE="$D/ddibuntu.conf" \
-    DDI_SAMBA_READY_WAIT=90 DDI_SAMBA_HELPER_ROOTS="$D" SMB_CMD="$SMB_CMD" "$@"
+    DDI_SAMBA_READY_WAIT=90 DDI_SAMBA_HELPER_ROOTS="$D" SMB_CMD="$SMB_CMD" \
+    DDI_SAMBA_TEST_WINBIND_DIR="$([[ "$n" = n2 ]] && printf '%s' "$D/srun/winbindd")" "$@"
 }
 cleanup() {
   for n in n1 n2; do on "$n" "$T/$n/bin/systemctl" disable --now ddibuntu-samba.service >/dev/null 2>&1; done
   cp "$T/hosts.orig" /etc/hosts; cp "$T/resolv.orig" /etc/resolv.conf
   ip addr del "$MAIN/24" dev lo >/dev/null 2>&1; ip addr del "$A1/32" dev lo >/dev/null 2>&1; ip addr del "$A2/32" dev lo >/dev/null 2>&1; rm -rf "$T_TMP"
 }
-trap cleanup EXIT
+trap cleanup EXIT; trap "exit 143" INT TERM   # une interruption restaure aussi /etc/hosts et /etc/resolv.conf
 
 export LDAPTLS_REQCERT=never   # certificat auto-signé de Samba (le LDAPS par la PKI d'Ipnoria n'est pas encore branché)
 PW='Kx7-Ctrl-Passw0rd-9!'   # sans le nom du domaine (LAB2) ni des contrôleurs : la règle de root le refuserait
@@ -186,12 +187,67 @@ expect_eq "poste vu joint" "True" "$(python3 -c 'import json,sys; print([x for x
 stage_pc 'Otp-Autre-Mdp-Kx7m-99'; expect_eq "poste joint : nouvelle préparation refusée" "already_joined" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["results"][0].get("error"))' "$T/n1/run/samba-computers.json")"
 if printf '%s\n' "$NEWPW" | KRB5_CONFIG="$KC" KRB5CCNAME="$CC" kinit "PC-ESSAI\$@${REALM^^}" >/dev/null 2>&1; then ok "relation du poste intacte (son mot de passe vaut toujours)"; else ko "relation du poste cassée"; fi
 
+echo "== SYSVOL (B3) : copie à sens unique du nœud 1 (source, comme un contrôleur Windows) vers le nœud 2"
+SV1="$T/n1/state/samba/state/sysvol/$REALM"; SV2="$T/n2/state/samba/state/sysvol/$REALM"
+SAM gpo create "GPO-Essai-Sysvol" -H "ldap://$A1" -s "$T/n1/state/samba/etc/smb.conf" -U Administrator --password="$PW" > "$T/gpo-create.log" 2>&1 || note "gpo create : $(tail -n 3 "$T/gpo-create.log" | tr '\n' ' ')"
+GPO="$(ls "$SV1/Policies" | grep -iv '31B2F340\|6AC1786C' | head -n1)"
+[[ -n "$GPO" ]] && ok "stratégie de test créée sur le nœud 1 ($GPO)" || ko "stratégie de test absente du SYSVOL du nœud 1"
+# l'objet de la stratégie doit être répliqué : sysvolcheck et la comparaison ne voient que les stratégies connues de l'annuaire local
+for _ in $(seq 1 60); do ldbsearch -H "$T/n2/state/samba/private/sam.ldb" "(cn=$GPO)" dn 2>/dev/null | grep -q '^dn:' && break; sleep 1; done
+mkdir -p "$SV1/scripts"; printf 'echo ouverture de session\r\n' > "$SV1/scripts/logon.cmd"
+SVP() { mkdir -p "$T/n2/gen/samba-in"; printf '%s' "$1" > "$T/n2/gen/samba-in/sysvol.json"; [[ -n "${2:-}" ]] && printf '%s' "$2" > "$T/n2/gen/samba-in/admin.pw"; request n2 sysvol; }
+svj() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))
+for k in sys.argv[2].split("."): v = v.get(k) if isinstance(v, dict) else (len(v) if k == "len" else None)
+print(json.dumps(v) if not isinstance(v, str) else v)' "$T/n2/run/samba-sysvol.json" "$1"; }
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"check"}'
+expect_grep "contrôle avant copie" '^ok sysvol SYSVOL : ' <(res n2)
+expect_eq "avant copie : stratégies de l'annuaire sans dossier sur le nœud 2" 3 "$(svj check.missingFolders.len)"
+for case in '{"mode":"pull","server":"10.77.7.51"}' '{"mode":"pull","server":"10.77.7.99"}' '{"mode":"pull","server":"10.77.7.50","x":1}' '{"mode":"pull","server":"127.0.0.1"}'; do
+  rm -rf "$T/n2/gen/samba-in"; SVP "$case" "$MIGPW"; expect_grep "copie refusée : $case" '^ko sysvol' <(res n2)
+done
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"pull","server":"10.77.7.50"}'; expect_grep "copie refusée sans mot de passe" '^ko sysvol .*mot de passe' <(res n2)
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"pull","server":"10.77.7.50"}' "mauvais-$MIGPW"; expect_grep "mauvais mot de passe : connexion SMB refusée" '^ko sysvol .*connexion SMB' <(res n2)
+# B3 : un compte de « Domain Admins » (pas Administrator, seul associé à root) lit SYSVOL : dossiers du contrôleur traversables (0711)
+expect_grep "SYSVOL lisible par un compte du domaine autre qu'Administrator" 'Policies' <(cd /tmp && timeout 30 smbclient "//$A1/sysvol" -s "$T/n1/state/samba/etc/smb.conf" -U "LAB2\\adm-mig%$MIGPW" -c "ls $REALM\\*" 2>&1)
+expect_eq "dossier du contrôleur : traversée seule" 711 "$(stat -c %a "$T/n1/state/samba")"
+expect_eq "base et secrets toujours fermés" 700 "$(stat -c %a "$T/n1/state/samba/private")"
+check_fail "rien de copié après les refus" test -e "$SV2/Policies/$GPO"
+rm -rf "$T/n2/gen/samba-in"; t0=$(date +%s); SVP '{"mode":"pull","server":"10.77.7.50"}' "$MIGPW"
+expect_grep "copie réussie" '^ok sysvol SYSVOL copié depuis DC1' <(res n2)
+note "durée de la copie : $(( $(date +%s) - t0 )) s ($(svj counts.files) fichiers)"
+check "GPT.INI de la stratégie arrivé sur le nœud 2" test -f "$SV2/Policies/$GPO/GPT.INI"
+check "script copié à l'identique" cmp -s "$SV1/scripts/logon.cmd" "$SV2/scripts/logon.cmd"
+expect_eq "plus aucune stratégie sans dossier" 0 "$(svj check.missingFolders.len)"
+expect_eq "droits NT recalculés et conformes (sysvolcheck)" true "$(svj check.acl.ok)"
+check "attribut security.NTACL posé sur le dossier de la stratégie" sh -c "getfattr -n security.NTACL '$SV2/Policies/$GPO' >/dev/null 2>&1"
+check_fail "copie de travail retirée" test -e "$T/n2/state/samba/state/sysvol-pull/staging"
+check "copie précédente gardée hors du partage" test -d "$T/n2/state/samba/state/sysvol-pull/prev"
+expect_eq "compte de la jonction utilisé" adm-mig "$(svj account)"
+printf 'modifié sur le mauvais contrôleur\r\n' > "$SV2/scripts/logon.cmd"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"pull","server":"10.77.7.50"}' "$MIGPW"
+expect_grep "fichier modifié sur le nœud 2 : copie refusée" '^ko sysvol 1 fichier\(s\) de SYSVOL modifié' <(res n2)
+expect_eq "fichier en cause publié" '"scripts/logon.cmd"' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["localChanges"][0]))' "$T/n2/run/samba-sysvol.json")"
+expect_grep "rien écrasé sans forcer" 'mauvais contrôleur' "$SV2/scripts/logon.cmd"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"pull","server":"10.77.7.50","force":true}' "$MIGPW"
+expect_grep "copie forcée" '^ok sysvol SYSVOL copié' <(res n2)
+check "fichier remis à la version de la source" cmp -s "$SV1/scripts/logon.cmd" "$SV2/scripts/logon.cmd"
+rm -f "$SV1/scripts/logon.cmd"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"pull","server":"10.77.7.50"}' "$MIGPW"
+expect_eq "fichier retiré à la source : retiré du nœud 2" 1 "$(svj counts.removed)"
+check_fail "logon.cmd retiré du nœud 2" test -e "$SV2/scripts/logon.cmd"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"restore"}'
+expect_grep "retour arrière" '^ok sysvol Copie précédente de SYSVOL remise' <(res n2)
+check "retour arrière : logon.cmd revenu" test -f "$SV2/scripts/logon.cmd"
+check_fail "dépôt (mot de passe) effacé" test -e "$T/n2/gen/samba-in"
+
 echo "== rôles FSMO vers le nœud 2"
 rm -rf "$T/n2/gen/samba-in"; mkdir -p "$T/n2/gen/samba-in"; printf '%s' "mauvais-$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
 expect_grep "mauvais mot de passe : transfert refusé" '^ko fsmo' <(res n2)
 mkdir -p "$T/n2/gen/samba-in"; printf '%s' "$MIGPW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
 expect_grep "transfert des rôles" '^ok fsmo Rôles FSMO transférés vers dc2' <(res n2)
 expect_eq "sept rôles sur DC2" 7 "$(python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["directory"]["fsmo"]; print(sum(1 for v in f.values() if v=="DC2"))' "$T/n2/run/samba-status.json")"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"pull","server":"10.77.7.50"}' "$MIGPW"
+expect_grep "émulateur PDC sur le nœud 2 : copie depuis le nœud 1 refusée" "^ko sysvol .*émulateur PDC" <(res n2)
 
 echo "== désinstallation du nœud 1 (rétrogradation)"
 mkdir -p "$T/n1/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n1/gen/samba-in/confirm.json"; request n1 uninstall

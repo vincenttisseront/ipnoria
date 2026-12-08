@@ -109,6 +109,24 @@ describe('genAdminPassword', () => {
   })
 })
 
+describe('B3 — parseSambaSysvol (résultat de root relu comme hostile)', () => {
+  const G = '{31B2F340-016D-11D2-945F-00C04FB984F9}'
+  it('copie réussie : compteurs, contrôle, compte ; valeurs piégées écartées', () => {
+    const r = s.parseSambaSysvol(JSON.stringify({ at: 5, ok: true, mode: 'pull', server: '10.77.5.10', source: 'WIN1', account: 'adm-mig', forced: true, seconds: 3.2,
+      counts: { files: 12, dirs: 4, bytes: 2048, added: 3, changed: 1, removed: 2, overwrittenLocal: 1 }, removed: ['scripts/old.cmd', 7],
+      reset: { ok: true, message: '' }, check: { directory: 3, folders: 3, missingFolders: [G, '<img src=x>', '../etc'], orphanFolders: [], acl: { ok: true, message: '' } }, secret: 'non' }))!
+    expect(r).toMatchObject({ ok: true, mode: 'pull', server: '10.77.5.10', source: 'WIN1', account: 'adm-mig', forced: true, counts: { files: 12, removed: 2 }, removed: ['scripts/old.cmd'] })
+    expect(r.check!.missingFolders).toEqual([G]); expect(JSON.stringify(r)).not.toContain('secret')
+    expect(s.parseSambaSysvol(JSON.stringify({ at: 1, ok: true, mode: 'pull', account: 'adm;id', server: '127.0.0.1; id' }))).toMatchObject({ account: undefined, server: undefined })
+  })
+  it('refus pour fichiers changés localement : liste bornée ; échec : message borné ; mode inconnu : rien', () => {
+    const r = s.parseSambaSysvol(JSON.stringify({ at: 2, ok: true, mode: 'pull', reason: 'local_changes', localChanges: Array.from({ length: 300 }, (_, i) => `scripts/f${i}.cmd`), localChangesCount: 300, firstPull: false }))!
+    expect(r.ok).toBe(false); expect(r.localChanges).toHaveLength(100); expect(r.localChangesCount).toBe(300)
+    expect(s.parseSambaSysvol(JSON.stringify({ at: 3, ok: false, mode: 'restore', message: 'x'.repeat(900) }))!.message).toHaveLength(400)
+    expect(s.parseSambaSysvol(JSON.stringify({ mode: 'rm -rf', ok: true }))).toBeNull(); expect(s.parseSambaSysvol('{pas du json')).toBeNull()
+  })
+})
+
 describe('parseSambaStatus', () => {
   it('relit un état normal', () => {
     const st = s.parseSambaStatus(JSON.stringify({ at: 1, installed: true, version: '2:4.19.5+dfsg-4ubuntu9.9', cveFixed: true, cveMin: '2:4.19.5+dfsg-4ubuntu9.7', provisioned: true,

@@ -288,10 +288,9 @@ def render_conf(meta, sdir, rundir, logdir, forwarder):
         "\tcache directory = %s/cache" % sdir,
         "\tlock directory = %s" % sdir,
         "\tbinddns dir = %s/bind-dns" % sdir,
-        # pid et sockets dans un dossier propre : aucun partage avec un winbindd ou un smbd du paquet
+        # pid et sockets dans un dossier propre (le contrôleur du paquet est masqué)
         "\tpid directory = %s" % rundir,
         "\tncalrpc dir = %s/ncalrpc" % rundir,
-        "\twinbindd socket directory = %s/winbindd" % rundir,
         "\tlog file = %s/samba.log" % logdir,
         "\tmax log size = 10000",
         "\tidmap_ldb:use rfc2307 = yes",
@@ -302,6 +301,14 @@ def render_conf(meta, sdir, rundir, logdir, forwarder):
     ]
     if fwd:
         lines.append("\tdns forwarder = %s" % fwd)
+    # PAS de « winbindd socket directory » : l'option ne déplace que le socket du serveur ; les clients de libwbclient (smbd compris) le
+    # cherchent toujours au chemin compilé (/run/samba/winbindd). Déplacé, toute session SMB échoue (NT_STATUS_INTERNAL_ERROR : GPO et
+    # scripts illisibles par les postes ; vu au labo). Seul un banc qui fait tourner deux contrôleurs sur une machine en donne un à l'un d'eux.
+    wbdir = os.environ.get("DDI_SAMBA_TEST_WINBIND_DIR", "")
+    if wbdir:
+        if not wbdir.startswith("/") or any(c in wbdir for c in "\n\r\\\"';#") or "/../" in wbdir + "/":
+            die("chemin refusé : %r" % wbdir)
+        lines.append("\twinbindd socket directory = %s" % wbdir)
     lines += [
         "",
         "[sysvol]",
@@ -352,13 +359,19 @@ def samba_tool(args):
     return rc or 0, out, err
 
 
+def _wb_opt():
+    """Socket de winbindd : chemin compilé, sauf sur un banc à deux contrôleurs par machine (voir render_conf)."""
+    d = os.environ.get("DDI_SAMBA_TEST_WINBIND_DIR", "")
+    return ["--option=winbindd socket directory = " + d] if d.startswith("/") and "\n" not in d else []
+
+
 def provision(meta, pw, sdir, rundir, logdir, forwarder):
     args = ["domain", "provision", "--targetdir=" + sdir, "--realm=" + meta["realm"].upper(), "--domain=" + meta["netbios"],
             "--server-role=dc", "--dns-backend=SAMBA_INTERNAL", "--host-name=" + meta["dc"], "--host-ip=" + meta["address"],
             "--function-level=" + meta["level"], "--use-rfc2307", "--adminpass=" + pw,
             "--option=ad dc functional level = " + meta["level"], "--option=interfaces = " + meta["address"],
             "--option=bind interfaces only = yes", "--option=pid directory = " + rundir,
-            "--option=ncalrpc dir = %s/ncalrpc" % rundir, "--option=winbindd socket directory = %s/winbindd" % rundir]
+            "--option=ncalrpc dir = %s/ncalrpc" % rundir] + _wb_opt()
     if forwarder:
         args.append("--option=dns forwarder = " + forwarder)
     rc, out, err = samba_tool(args)
@@ -373,8 +386,7 @@ def join(meta, pw, sdir, rundir, logdir, forwarder):
     args = ["domain", "join", meta["realm"], "DC", "--server=" + meta["server"], "--username=" + meta.get("account", "Administrator"), "--password=" + pw,
             "--targetdir=" + sdir, "--option=netbios name = " + meta["dc"].upper(), "--option=ad dc functional level = " + meta["level"],
             "--option=interfaces = " + meta["address"], "--option=bind interfaces only = yes", "--option=pid directory = " + rundir,
-            "--option=ncalrpc dir = %s/ncalrpc" % rundir, "--option=winbindd socket directory = %s/winbindd" % rundir,
-            "--dns-backend=SAMBA_INTERNAL"]
+            "--option=ncalrpc dir = %s/ncalrpc" % rundir, "--dns-backend=SAMBA_INTERNAL"] + _wb_opt()
     if forwarder:
         args.append("--option=dns forwarder = " + forwarder)
     rc, out, err = samba_tool(args)

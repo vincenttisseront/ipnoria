@@ -229,12 +229,14 @@ export type SambaRequest =
   | { action: 'import'; plan: string; mode: 'preview' } | { action: 'import'; plan: string; mode: 'apply'; sha256: string }
   // B5.1 : comptes repris ; « accounts » (texte JSON, 0600) porte les mots de passe temporaires (activate) ou les identifiants (deactivate)
   | { action: 'import'; mode: 'accounts' | 'computers' } | { action: 'import'; mode: 'activate' | 'deactivate' | 'stage'; accounts: string }
+  // B3 : SYSVOL copié à sens unique depuis un autre contrôleur du domaine (Windows : DFS-R absent de Samba) ; mot de passe en 0600, effacé par root
+  | { action: 'sysvol'; mode: 'pull'; server: string; force: boolean; password: string } | { action: 'sysvol'; mode: 'restore' | 'check' }
 export async function depositSambaRequest(req: SambaRequest): Promise<{ requestedAt: number }> {
   const dir = cfg().generatedDir, ind = join(dir, 'samba-in')
   // un dépôt ancien (non traité) ne doit jamais être relu : on repart d'un dossier propre
   await fs.rm(ind, { recursive: true, force: true })
   try {
-    if (['provision', 'join', 'fsmo', 'nets', 'uninstall', 'import'].includes(req.action)) await fs.mkdir(ind, { recursive: true, mode: 0o750 })
+    if (['provision', 'join', 'fsmo', 'nets', 'uninstall', 'import', 'sysvol'].includes(req.action)) await fs.mkdir(ind, { recursive: true, mode: 0o750 })
     if (req.action === 'import' && (req.mode === 'preview' || req.mode === 'apply')) {   // B5.0 : plan de reprise (sans secret) ; root lie l'application à l'aperçu
       await fs.writeFile(join(ind, 'plan.json'), req.plan, { mode: 0o640 })
       await fs.writeFile(join(ind, 'import.json'), JSON.stringify(req.mode === 'apply' ? { mode: 'apply', sha256: req.sha256 } : { mode: 'preview' }) + '\n', { mode: 0o640 })
@@ -247,6 +249,10 @@ export async function depositSambaRequest(req: SambaRequest): Promise<{ requeste
       await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
     }
     if (req.action === 'fsmo') await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
+    if (req.action === 'sysvol') {
+      await fs.writeFile(join(ind, 'sysvol.json'), JSON.stringify(req.mode === 'pull' ? { mode: 'pull', server: req.server, force: req.force } : { mode: req.mode }) + '\n', { mode: 0o640 })
+      if (req.mode === 'pull') await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
+    }
     if (req.action === 'provision') {
       await fs.writeFile(join(ind, 'provision.json'), JSON.stringify(req.provision) + '\n', { mode: 0o640 })
       await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })   // root l'écrase après usage, même en cas de refus
@@ -292,6 +298,47 @@ export function parseSambaImport(text: string): SambaImportResult | null {
     if (Array.isArray(it)) out.items[op] = it.slice(0, 300).map((x: any) => ({ kind: str(x?.kind, 16), name: str(x?.name, 256), detail: str(x?.detail, 300) }))
   }
   return out
+}
+// ---- B3 : résultat de la copie de SYSVOL publié par root (/run/ddibuntu/samba-sysvol.json), relu comme hostile ----
+export interface SambaSysvolCheck { directory: number; folders: number; missingFolders: string[]; orphanFolders: string[]; acl: { ok: boolean; message: string } }
+export interface SambaSysvolResult {
+  at: number; mode: 'pull' | 'restore' | 'check'; ok: boolean; message?: string; reason?: 'local_changes'; localChanges?: string[]; localChangesCount?: number; firstPull?: boolean
+  server?: string; source?: string; account?: string; forced?: boolean; seconds?: number; removed?: string[]
+  counts?: { files: number; dirs: number; bytes: number; added: number; changed: number; removed: number; overwrittenLocal: number }
+  reset?: { ok: boolean; message: string }; check?: SambaSysvolCheck; lastPull?: { at: number; server: string } | null
+}
+const GUID_DIR = /^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$/
+const strList = (v: unknown, n: number, max: number, re?: RegExp): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && (!re || re.test(x))).slice(0, n).map((x) => x.slice(0, max)) : [])
+const addr = (v: unknown): string | undefined => (typeof v === 'string' ? normAddress(v) ?? undefined : undefined)
+export function parseSambaSysvol(text: string): SambaSysvolResult | null {
+  let j: any
+  try { j = JSON.parse(text) } catch { return null }
+  if (!j || typeof j !== 'object' || !['pull', 'restore', 'check'].includes(j.mode)) return null
+  const out: SambaSysvolResult = { at: num(j.at), mode: j.mode, ok: j.ok === true }
+  if (j.reason === 'local_changes') {
+    return { ...out, ok: false, reason: 'local_changes', localChanges: strList(j.localChanges, 100, 400), localChangesCount: num(j.localChangesCount), firstPull: j.firstPull === true, server: addr(j.server) }
+  }
+  if (!out.ok) { out.message = str(j.message, 400); return out }
+  const ck = j.check
+  if (ck && typeof ck === 'object') {
+    out.check = { directory: num(ck.directory), folders: num(ck.folders), missingFolders: strList(ck.missingFolders, 100, 40, GUID_DIR), orphanFolders: strList(ck.orphanFolders, 100, 40, GUID_DIR),
+      acl: { ok: ck.acl?.ok === true, message: str(ck.acl?.message, 300) } }
+  }
+  if (j.reset && typeof j.reset === 'object') out.reset = { ok: j.reset.ok === true, message: str(j.reset.message, 300) }
+  if (j.mode === 'pull') {
+    const c = j.counts ?? {}
+    Object.assign(out, { server: addr(j.server), source: str(j.source, 64), account: normAdminAccount(j.account) ?? undefined, forced: j.forced === true, seconds: num(j.seconds),
+      removed: strList(j.removed, 100, 400), counts: { files: num(c.files), dirs: num(c.dirs), bytes: num(c.bytes), added: num(c.added), changed: num(c.changed), removed: num(c.removed), overwrittenLocal: num(c.overwrittenLocal) } })
+  }
+  if (j.mode === 'check') out.lastPull = j.lastPull && typeof j.lastPull === 'object' ? { at: num(j.lastPull.at), server: addr(j.lastPull.server) ?? '' } : null
+  return out
+}
+export async function readSambaSysvol(): Promise<SambaSysvolResult | null> {
+  try {
+    const st = await fs.stat(cfg().sambaSysvolFile)
+    if (!st.isFile() || st.size > 1024 * 1024) return null
+    return parseSambaSysvol(await fs.readFile(cfg().sambaSysvolFile, 'utf8'))
+  } catch { return null }
 }
 export async function readSambaImport(): Promise<SambaImportResult | null> {
   try {

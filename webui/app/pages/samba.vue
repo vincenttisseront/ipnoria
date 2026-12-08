@@ -89,6 +89,24 @@ async function fsmo() { fs.open = false; await run('fsmo', async () => { try { a
 const otherDcs = computed(() => (status.value?.peers ?? []).filter((p: any) => p.name.toUpperCase() !== (status.value?.domain?.dc ?? '').toUpperCase()).length)
 const replRows = computed(() => (status.value?.replication?.partitions ?? []).map((p: any) => ({ ...p, nc: p.nc.split(',')[0] })))
 
+// ---- B3 : SYSVOL copié à sens unique depuis un autre contrôleur (contrôleur Windows : DFS-R absent de Samba) ----
+const sysvol = computed(() => data.value?.sysvol ?? null)
+const sv = reactive({ server: '', password: '', show: false, force: false })
+watch(settings, (s) => { if (s?.existing?.server && !sv.server) sv.server = s.existing.server }, { immediate: true })
+const ourDcs = computed(() => new Set([settings.value?.dc, ...(settings.value?.members ?? []).map((m: any) => m.dc)].filter(Boolean).map((x: string) => x.toUpperCase())))
+const pdcHere = computed(() => { const p = status.value?.directory?.fsmo?.pdc; return !!p && ourDcs.value.has(String(p).toUpperCase()) })
+const svAccount = computed(() => settings.value?.existing?.account ?? 'Administrator')
+async function sysvolPull() {
+  if (!(await ask(t('samba.sv_title'), t(sv.force ? 'samba.sv_body_force' : 'samba.sv_body', { server: sv.server }), sv.force))) return
+  await run('sysvol', async () => { try { await api.call('POST', '/samba/sysvol', { password: sv.password, server: sv.server || null, force: sv.force }) } finally { sv.password = ''; sv.force = false } })
+}
+const sysvolCheck = () => run('sysvol_check', () => api.call('POST', '/samba/sysvol/check', {}))
+async function sysvolRestore() {
+  if (!(await ask(t('samba.sv_restore_title'), t('samba.sv_restore_body'), true))) return
+  await run('sysvol_restore', () => api.call('POST', '/samba/sysvol/restore', {}))
+}
+const mib = (n: number) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0)
+
 // ---- Exploitation ----
 async function stop() { if (await ask(t('samba.stop_title'), t('samba.stop_body'), true)) await run('stop', () => api.call('POST', '/samba/stop', {})) }
 const start = () => run('start', () => api.call('POST', '/samba/start', {}))
@@ -187,6 +205,52 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
         <tbody><tr v-for="r in replRows" :key="r.nc" class="border-t border-default"><td class="py-1 font-mono text-xs">{{ r.nc }}</td><td class="text-xs">{{ r.lastSuccess || '—' }}</td><td class="num" :class="r.failures ? 'text-warning' : ''">{{ r.failures }}</td></tr></tbody>
       </table>
       <p class="text-xs text-dimmed mt-2">{{ t('samba.repl_note') }}</p>
+    </UCard>
+
+    <UCard v-if="isAdmin && provisioned && otherDcs > 0" data-test="samba-sysvol">
+      <template #header>
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-medium">{{ t('samba.sv') }}</span>
+          <UBadge v-if="sysvol?.check" :color="sysvol.check.acl.ok && !sysvol.check.missingFolders.length ? 'success' : 'warning'" variant="subtle"
+            :label="sysvol.check.acl.ok && !sysvol.check.missingFolders.length ? t('samba.sv_consistent') : t('samba.sv_inconsistent')" data-test="samba-sv-badge" />
+        </div>
+      </template>
+      <p class="text-sm text-muted mb-3">{{ t('samba.sv_help') }}</p>
+      <UAlert v-if="pdcHere" color="info" variant="subtle" icon="i-lucide-crown" class="mb-3" :title="t('samba.sv_pdc_here')" data-test="samba-sv-pdc" />
+      <template v-else>
+        <div class="grid gap-3 sm:grid-cols-3 items-end">
+          <UFormField :label="t('samba.sv_server')" :help="t('samba.sv_server_hint')"><UInput v-model="sv.server" class="w-full font-mono" placeholder="192.0.2.10" data-test="samba-sv-server" /></UFormField>
+          <UFormField :label="t('samba.existing_password', { account: svAccount })">
+            <UInput v-model="sv.password" :type="sv.show ? 'text' : 'password'" class="w-full font-mono" autocomplete="off" data-test="samba-sv-password">
+              <template #trailing><UButton size="xs" color="neutral" variant="link" :icon="sv.show ? 'i-lucide-eye-off' : 'i-lucide-eye'" :aria-label="t('samba.password_toggle')" @click="sv.show = !sv.show" /></template>
+            </UInput>
+          </UFormField>
+          <UButton icon="i-lucide-folder-down" :label="t('samba.sv_pull')" :loading="busy === 'sysvol'" :disabled="waiting || !sv.password || !sv.server || !status?.active" data-test="samba-sv-pull" @click="sysvolPull" />
+        </div>
+        <UCheckbox v-if="sysvol?.reason === 'local_changes'" v-model="sv.force" class="mt-3" :label="t('samba.sv_force')" data-test="samba-sv-force" />
+      </template>
+      <div v-if="sysvol" class="mt-4 text-sm" data-test="samba-sv-result">
+        <p class="text-xs text-dimmed mb-1">{{ t('samba.last') }} {{ fmt.dateTime(sysvol.at * 1000) }}</p>
+        <template v-if="sysvol.reason === 'local_changes'">
+          <p class="text-warning">{{ t(sysvol.firstPull ? 'samba.sv_local_first' : 'samba.sv_local', { n: sysvol.localChangesCount }) }}</p>
+          <ul class="font-mono text-xs mt-1 max-h-40 overflow-auto" data-test="samba-sv-local"><li v-for="p in sysvol.localChanges" :key="p">{{ p }}</li></ul>
+        </template>
+        <p v-else-if="!sysvol.ok" class="text-error">{{ sysvol.message }}</p>
+        <template v-else>
+          <p v-if="sysvol.mode === 'pull' && sysvol.counts">{{ t('samba.sv_done', { source: sysvol.source, files: sysvol.counts.files, size: mib(sysvol.counts.bytes), added: sysvol.counts.added, changed: sysvol.counts.changed, removed: sysvol.counts.removed, s: sysvol.seconds }) }}</p>
+          <p v-else-if="sysvol.mode === 'restore'">{{ t('samba.sv_restored') }}</p>
+          <p v-if="sysvol.check">{{ t('samba.sv_check', { n: sysvol.check.directory, f: sysvol.check.folders }) }}</p>
+          <p v-if="sysvol.check?.missingFolders.length" class="text-warning">{{ t('samba.sv_missing', { list: sysvol.check.missingFolders.join(', ') }) }}</p>
+          <p v-if="sysvol.check?.orphanFolders.length" class="text-muted">{{ t('samba.sv_orphans', { list: sysvol.check.orphanFolders.join(', ') }) }}</p>
+          <p v-if="sysvol.check && !sysvol.check.acl.ok" class="text-warning">{{ t('samba.sv_acl_ko', { msg: sysvol.check.acl.message }) }}</p>
+          <p v-if="sysvol.reset && !sysvol.reset.ok" class="text-warning">{{ t('samba.sv_reset_ko', { msg: sysvol.reset.message }) }}</p>
+        </template>
+      </div>
+      <div class="flex flex-wrap gap-2 mt-4">
+        <UButton icon="i-lucide-list-checks" color="neutral" variant="outline" :label="t('samba.sv_check_run')" :loading="busy === 'sysvol_check'" :disabled="waiting" data-test="samba-sv-check" @click="sysvolCheck" />
+        <UButton v-if="sysvol?.mode === 'pull' && sysvol.ok" icon="i-lucide-undo-2" color="neutral" variant="outline" :label="t('samba.sv_restore')" :loading="busy === 'sysvol_restore'" :disabled="waiting" data-test="samba-sv-restore" @click="sysvolRestore" />
+      </div>
+      <p class="text-xs text-dimmed mt-2">{{ t('samba.sv_note') }}</p>
     </UCard>
 
     <UCard v-if="isAdmin && mine?.kind === 'first' && data?.clustered && canWriteDb" data-test="samba-members">

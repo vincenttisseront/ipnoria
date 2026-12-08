@@ -1,4 +1,4 @@
-# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B2.2, B4, B5.0, B5.1 et B5.2a)
+# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B2.2, B3a, B4, B5.0, B5.1 et B5.2a)
 
 Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
@@ -44,13 +44,27 @@ Décision du 2026-12-08 : la migration se fait **dans le domaine actuel**, pas v
 
 **Ce qu'il faut savoir avant l'essai contre Windows (rien de cela n'est vérifié contre un contrôleur Windows ici) :**
 - **Niveau 2016** : Samba 4.19 annonce le niveau 2016 avec l'option ci-dessus, mais ne le met en œuvre qu'en partie (documenté comme expérimental par les développeurs de Samba). Essayer sur un premier contrôleur, vérifier la réplication et garder les contrôleurs Windows tant que tout n'est pas vérifié.
-- **SYSVOL** : Windows le réplique par DFS-R, que Samba ne parle pas. Il faut le copier à sens unique depuis un contrôleur Windows puis `samba-tool ntacl sysvolreset` (à venir dans Ipnoria).
+- **SYSVOL** : Windows le réplique par DFS-R, que Samba ne parle pas : carte SYSVOL (B3a, ci-dessous), copie à sens unique depuis un contrôleur Windows puis `samba-tool ntacl sysvolreset`.
 - **Heure** : le contrôleur qui détient l'émulateur PDC doit servir un NTP signé (`ntp signd socket directory`, chrony `ntpsigndsocket`) (à venir).
 - **Dernier contrôleur Windows** : il ne se retire pas proprement (il cherche un autre hôte de ses partitions DNS, et Samba ne s'annonce pas comme tel) : rétrogradation forcée côté Windows, puis `samba-tool domain demote --remove-other-dead-server=<nom>` et `samba-tool dbcheck --cross-ncs --fix` depuis Ipnoria (à venir).
 - **AD CS** : retirer l'autorité de son serveur avant de rétrograder ce contrôleur.
 - Le nom du contrôleur ne doit pas se résoudre en `127.0.0.1` (Ipnoria pose le bloc géré de `/etc/hosts`).
 
 Le parcours « domaine neuf » (B5.0 à B5.2) reste dans le code comme solution de repli ; il n'est plus le chemin retenu.
+
+## SYSVOL copié depuis un contrôleur Windows (B3a)
+
+Windows réplique SYSVOL (stratégies de groupe, scripts) par DFS-R, que Samba ne met pas en œuvre : un contrôleur d'Ipnoria qui rejoint le domaine reçoit l'annuaire, mais pas ces fichiers. Carte **SYSVOL** (contrôleur en service, au moins un autre contrôleur dans le domaine) :
+
+- **Copier SYSVOL** depuis un contrôleur du domaine (par défaut le contrôleur existant de la réservation), avec le compte de la jonction ; le mot de passe sert à une connexion SMB **signée**, puis est oublié. Root (`samba-sysvol.py`) vérifie que l'adresse est celle d'un contrôleur de ce domaine dans l'annuaire local, et refuse si un contrôleur d'Ipnoria détient l'émulateur PDC (les stratégies s'éditent alors chez Ipnoria, une copie depuis Windows les écraserait).
+- Seuls `Policies`, `scripts` et `StarterGPOs` sont copiés ; noms revalidés (aucun séparateur, `..`, flux, caractère de contrôle, doublon à la casse près), 24 niveaux, 50 000 fichiers, 2 Gio et 256 Mio par fichier au plus. La copie est faite hors du partage (`state/sysvol-pull/`), puis échangée d'un coup avec la version en place, qui devient la **copie précédente** (bouton de retour arrière ; un second retour arrière annule le premier).
+- Un fichier **changé sur ce contrôleur** depuis la dernière copie (ou présent avant la première) fait refuser la copie, avec la liste ; on peut alors **forcer** pour l'écraser.
+- Après l'échange : `samba-tool ntacl sysvolreset` (les droits NT sont recalculés depuis l'annuaire, pas copiés), `sysvolcheck`, et comparaison des stratégies de l'annuaire avec leurs dossiers (stratégie sans dossier = non appliquée par les postes). Une stratégie pas encore répliquée dans l'annuaire local apparaît comme « dossier sans stratégie » : attendre la réplication puis **Contrôler**.
+- À refaire après chaque modification de stratégie tant que les stratégies s'éditent côté Windows, et sur **chaque** contrôleur d'Ipnoria.
+
+**Deux défauts trouvés en l'essayant (corrigés)** : (1) `winbindd socket directory` ne déplace que le socket du serveur ; les clients (smbd compris) le cherchent toujours à `/run/samba/winbindd`, si bien que **toute session SMB échouait** (`NT_STATUS_INTERNAL_ERROR` : GPO et scripts illisibles par les postes). L'option n'est plus écrite ; l'unité crée `/run/samba`. (2) SYSVOL est sous le dossier du contrôleur, fermé (0700) : smbd ouvre les fichiers sous l'identité de l'utilisateur, et **seul Administrator** (associé à root) passait. Le dossier du contrôleur et `state/` sont maintenant en **traversée seule (0711)** à chaque démarrage et à chaque entretien ; `private/`, `etc/` et les bases restent fermés.
+
+**Un seul winbindd par machine** : le winbindd de RADIUS (PEAP-MSCHAPv2, membre du domaine) utiliserait aussi `/run/samba`, et smbd lui demanderait les identités (droits de fichiers faux). Root refuse donc de créer, joindre ou démarrer un contrôleur sur un nœud où la vérification des mots de passe de RADIUS est configurée (`Conflicts=` dans l'unité en filet). Faire passer RADIUS par le winbindd du contrôleur hébergé reste à faire.
 
 ## Contrôles de root avant tout démarrage
 

@@ -29,6 +29,7 @@ LOGDIR="${DDI_SAMBA_LOGDIR:-/var/log/ddibuntu-samba}"
 TRASH="$STATE/samba-removed"                          # domaines désinstallés, mis de côté 14 jours (contiennent des secrets : root seul)
 HELPER="${DDI_SAMBA_HELPER:-$DDI_LIBDIR/samba-helper.py}"
 IMPORTER="${DDI_SAMBA_IMPORT:-$DDI_LIBDIR/samba-import.py}"   # B5.0 : reprise de l'annuaire d'un AD source
+SYSVOLPY="${DDI_SAMBA_SYSVOL:-$DDI_LIBDIR/samba-sysvol.py}"   # B3 : copie à sens unique de SYSVOL depuis un autre contrôleur (Windows : DFS-R absent de Samba)
 PY="${DDI_SAMBA_PYTHON:-/usr/bin/python3}"            # le Python pour lequel les modules de Samba sont compilés
 SAMBA_BIN="${DDI_SAMBA_BIN:-/usr/sbin/samba}"
 SETUP_DIR="${DDI_SAMBA_SETUP:-/usr/share/samba/setup}"
@@ -56,6 +57,7 @@ Usage : ddibuntu-samba <commande>
   request              traite la demande déposée par la console (.samba-request + samba-in/)
   provision DOSSIER    crée un domaine neuf à partir d'un dossier déposé (provision.json, admin.pw)
   join DOSSIER         (B2.1) joint ce nœud au domaine comme contrôleur (join.json, admin.pw : mot de passe du compte d'administration du domaine — Administrator, ou celui de join.json pour un domaine existant —, utilisé puis effacé)
+  sysvol DOSSIER       (B3) copie SYSVOL à sens unique depuis un autre contrôleur du domaine (sysvol.json, admin.pw), retour arrière, contrôle
   fsmo DOSSIER         (B2.1) transfère les sept rôles FSMO vers ce contrôleur (admin.pw)
   maintain             (B2.1) recalcule krb5.conf et le bloc de /etc/hosts depuis l'annuaire, puis publie l'état (minuterie)
   start | stop         démarre (et active) ou arrête (et désactive) le contrôleur ; « stop » referme le pare-feu
@@ -81,6 +83,16 @@ publish_result() {   # $1 = action, $2 = ok (true|false), $3 = message
   publish samba-result.json "$(A="$1" O="$2" M="$3" python3 -c 'import json,os,time; print(json.dumps({"at": int(time.time()), "action": os.environ["A"], "ok": os.environ["O"] == "true", "message": os.environ["M"][:400]}, ensure_ascii=False))')"
 }
 svc_state() { "$SYSCTL" "$1" --quiet "$SERVICE" >/dev/null 2>&1 && echo true || echo false; }
+# Un seul winbindd par machine : ses clients (smbd compris) le cherchent au chemin compilé /run/samba/winbindd. Celui de RADIUS (membre du
+# domaine, PEAP-MSCHAPv2) et celui du contrôleur ne peuvent donc pas tourner ensemble : smbd demanderait les identités au mauvais (droits
+# de fichiers faux). Refus explicite plutôt qu'un arrêt silencieux de RADIUS.
+RADIUS_WB="${DDI_RADIUS_WINBIND_DIR:-$STATE/radius-winbind}"
+winbind_refusal() {
+  if [[ -f "$RADIUS_WB/joined.json" ]]; then   # compte machine de RADIUS sur ce nœud : son winbindd démarre avec RADIUS (Conflicts= dans l'unité en filet)
+    echo "le winbindd de RADIUS (PEAP-MSCHAPv2, membre du domaine) est configuré sur ce nœud : il partagerait /run/samba avec le contrôleur ; retirer d'abord la vérification des mots de passe de RADIUS sur ce nœud"
+    return 1
+  fi
+}
 provisioned() { [[ -f "$CONF" && ! -L "$CONF" && -f "$META" && ! -L "$META" && -f "$SDIR/private/sam.ldb" ]]; }
 meta_get() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))[sys.argv[2]])' "$META" "$1"; }
 meta_nets() { python3 -c 'import json,sys; print(",".join(json.load(open(sys.argv[1], encoding="utf-8"))["nets"]))' "$META"; }
@@ -194,8 +206,13 @@ print(json.dumps({"at": int(time.time()), "installed": b("I"), "version": os.env
 }
 
 # ---- Adresse dédiée (appelé par l'unité, sans le verrou : la demande qui démarre le service le détient déjà) ----
+# SYSVOL et NETLOGON sont servis depuis $SDIR/state/sysvol : smbd y ouvre les fichiers SOUS L'IDENTITÉ de l'utilisateur du domaine (seul
+# Administrator correspond à root). Sans droit de traversée sur $SDIR et $SDIR/state, tout autre compte — postes compris — reçoit « accès
+# refusé » et ne lit ni GPO ni script (vu au labo). Traversée seule (0711) : rien ne s'y liste ; private/, etc/ et les bases restent 0700/0600.
+sysvol_traverse() { chmod 0711 "$SDIR" 2>/dev/null || true; [[ -d "$SDIR/state" && ! -L "$SDIR/state" ]] && chmod 0711 "$SDIR/state" 2>/dev/null; return 0; }
 cmd_net_up() {
   provisioned || ddi_die "aucun domaine provisionné"
+  sysvol_traverse
   local a i; a="$(meta_get address)"; i="$(meta_get iface)"
   ddi_valid_iface "$i" || ddi_die "interface invalide dans la description du domaine"
   if addr_present "$a"; then return 0; fi
@@ -273,6 +290,7 @@ cmd_provision() {   # $1 = dossier déposé (provision.json, admin.pw)
   local d="${1:-}" meta addr iface cidrs fwd why tmp warn rc=0
   provisioned && ddi_die "un domaine est déjà provisionné sur ce nœud (désinstaller d'abord)"
   [[ -e "$SDIR" ]] && ddi_die "le dossier du contrôleur existe déjà ($SDIR) sans domaine complet : le retirer à la main après examen"
+  local wbw; wbw="$(winbind_refusal)" || ddi_die "$wbw"
   [[ -x "$SAMBA_BIN" && -d "$SETUP_DIR" ]] || ddi_die "paquets Samba absents (samba, samba-ad-provision)"
   why="$(node_refusal)" || ddi_die "$why"
   meta="$(cmd_check "$d")" || return 1
@@ -345,6 +363,7 @@ cmd_join() {   # $1 = dossier déposé (join.json, admin.pw)
   local d="${1:-}" meta addr server info iface fwd warn tmp out rc=0 sync
   provisioned && ddi_die "un domaine est déjà provisionné sur ce nœud (désinstaller d'abord)"
   [[ -e "$SDIR" ]] && ddi_die "le dossier du contrôleur existe déjà ($SDIR) sans domaine complet : le retirer à la main après examen"
+  local wbw; wbw="$(winbind_refusal)" || ddi_die "$wbw"
   [[ -x "$SAMBA_BIN" && -d "$SETUP_DIR" ]] || ddi_die "paquets Samba absents (samba, samba-ad-provision)"
   local why; why="$(node_refusal)" || ddi_die "$why"
   [[ -d "$d" && ! -L "$d" ]] || ddi_die "dossier de jonction absent"
@@ -408,6 +427,7 @@ cmd_fsmo() {   # $1 = dossier (admin.pw) : les sept rôles vers CE contrôleur
 
 cmd_maintain() {   # minuterie : pairs, références de réplication, puis état ; jamais d'attente longue derrière une demande de la console
   provisioned || { cmd_status; return 0; }
+  sysvol_traverse
   local m; m="$(cmd_sync restart)"
   # deux contrôleurs ou plus, mais moins de références « repsTo » que de partitions : réplication initiale rejouée avec chaque pair
   if [[ "$(svc_state is-active)" = true ]]; then
@@ -434,6 +454,7 @@ cmd_start_inner() {   # $1 = adresse ; démarre et attend LDAPS + Kerberos
 cmd_start() {
   provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
   local why a; why="$(node_refusal)" || ddi_die "$why"
+  why="$(winbind_refusal)" || ddi_die "$why"
   a="$(meta_get address)"
   if [[ "$(svc_state is-active)" = true ]] && wait_ready "$a"; then printf 'Contrôleur déjà en service.%s' "$(fw_samba "$a" "$(meta_nets)")"; return 0; fi
   if ! addr_present "$a"; then why="$(precheck_address "$a")" || ddi_die "$why"; fi
@@ -522,6 +543,44 @@ elif m == "computers": print("%d poste(s) préparé(s)." % len(d["computers"]))
 elif m == "stage": print("Préparation : %d poste(s), %d échec(s)." % (ok, len(r) - ok))
 else: print("%s : %d compte(s), %d échec(s)." % ("Activation" if m == "activate" else "Désactivation", ok, len(r) - ok))'
 }
+# ---- B3 : SYSVOL copié à sens unique depuis un autre contrôleur du domaine (migration depuis Windows) ----
+cmd_sysvol() {   # $1 = dossier : sysvol.json {"mode":"pull","server":"…","force":bool} (+ admin.pw) ou {"mode":"restore"} ou {"mode":"check"}
+  provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
+  local d="${1:-}" mode out rc=0
+  [[ -d "$d" && ! -L "$d" && -f "$d/sysvol.json" && ! -L "$d/sysvol.json" ]] || ddi_die "demande SYSVOL non déposée"
+  mode="$(head -c 512 "$d/sysvol.json" | python3 -c '
+import json, sys
+try: d = json.load(sys.stdin)
+except Exception: raise SystemExit(0)
+if isinstance(d, dict) and d.get("mode") in ("pull", "restore", "check"): print(d["mode"])' || true)"
+  [[ -n "$mode" ]] || ddi_die "demande SYSVOL invalide"
+  install -d -m 0700 "$SDIR/state/sysvol-pull"
+  case "$mode" in
+    pull) [[ -f "$d/admin.pw" && ! -L "$d/admin.pw" ]] || ddi_die "mot de passe du compte d'administration du domaine non déposé"
+          out="$(KRB5_CONFIG="$KRB5" timeout 1500 "$PY" -I "$SYSVOLPY" pull "$CONF" "$SDIR/state/sysvol-pull" "$d/sysvol.json" "$d/admin.pw" 2>&1)" || rc=$? ;;
+    *) out="$(timeout 300 "$PY" -I "$SYSVOLPY" "$mode" "$CONF" "$SDIR/state/sysvol-pull" 2>&1)" || rc=$? ;;
+  esac
+  if [[ "$rc" -eq 3 ]]; then   # fichiers changés sur ce contrôleur : rien n'est copié, la liste est publiée
+    out="$(printf '%s\n' "$out" | tail -n 1)"
+    publish samba-sysvol.json "$(printf '%s' "$out" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); d.update(at=int(time.time()), mode="pull"); print(json.dumps(d, ensure_ascii=False))')" || true
+    ddi_die "$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("%d fichier(s) de SYSVOL %s sur ce contrôleur : copie refusée (forcer pour les écraser ; la version actuelle est gardée comme copie précédente)" % (d["localChangesCount"], "présent(s) avant la première copie" if d["firstPull"] else "modifié(s) depuis la dernière copie"))')"
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    out="$(printf '%s' "$out" | grep -v '^INFO' | tail -n 3 | tr '\n' ' ' | sed 's/samba-helper: //g')"
+    publish samba-sysvol.json "$(M="$mode" X="$out" python3 -c 'import json,os,time; print(json.dumps({"at": int(time.time()), "mode": os.environ["M"], "ok": False, "message": os.environ["X"][:400]}, ensure_ascii=False))')"
+    ddi_die "${out:-copie de SYSVOL interrompue (délai dépassé ?)}"
+  fi
+  out="$(printf '%s\n' "$out" | tail -n 1)"
+  publish samba-sysvol.json "$(printf '%s' "$out" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); d["at"]=int(time.time()); print(json.dumps(d, ensure_ascii=False))')" || ddi_die "résultat SYSVOL illisible"
+  printf '%s' "$out" | python3 -c '
+import json, sys
+d = json.load(sys.stdin); k = d["check"]; acl = "droits NT conformes" if k["acl"]["ok"] else "droits NT à vérifier"
+if d["mode"] == "pull":
+    c = d["counts"]
+    print("SYSVOL copié depuis %s : %d fichier(s), %d ajouté(s), %d modifié(s), %d retiré(s) ; %d stratégie(s) sans dossier ; %s." % (d["source"], c["files"], c["added"], c["changed"], c["removed"], len(k["missingFolders"]), acl))
+elif d["mode"] == "restore": print("Copie précédente de SYSVOL remise ; %s." % acl)
+else: print("SYSVOL : %d stratégie(s), %d sans dossier, %d dossier(s) sans stratégie ; %s." % (k["directory"], len(k["missingFolders"]), len(k["orphanFolders"]), acl))'
+}
 purge_trash() { [[ -d "$TRASH" ]] && find "$TRASH" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null || true; }
 cmd_uninstall() {   # $1 = dossier (confirm.json)
   provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
@@ -548,7 +607,7 @@ cmd_uninstall() {   # $1 = dossier (confirm.json)
 }
 
 # ---- Demande de la console (sans privilège) : revalidée ici en totalité ----
-# Format : {"action":"provision"|"join"|"fsmo"|"start"|"stop"|"status"|"nets"|"uninstall"|"import"} ; fichiers dans samba-in/ selon l'action
+# Format : {"action":"provision"|"join"|"fsmo"|"start"|"stop"|"status"|"nets"|"uninstall"|"import"|"sysvol"} ; fichiers dans samba-in/ selon l'action
 cmd_request() {
   IN_REQUEST=1
   local rq="$GEN/.samba-request" ind="$GEN/samba-in" raw="" action="" out="" rc=0 ok=false why=""
@@ -559,11 +618,11 @@ cmd_request() {
 import json, os
 try: d = json.loads(os.environ["RAW"])
 except Exception: raise SystemExit(0)
-if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "join", "fsmo", "start", "stop", "status", "nets", "uninstall", "import"): print(d["action"])
+if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "join", "fsmo", "start", "stop", "status", "nets", "uninstall", "import", "sysvol"): print(d["action"])
 PY
 )"
   [[ -d "$ind" && ! -L "$ind" ]] || ind=""
-  case "$action" in provision|join|fsmo|start|nets|uninstall|import) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
+  case "$action" in provision|join|fsmo|start|nets|uninstall|import|sysvol) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
   [[ "$rc" -ne 0 ]] || case "$action" in
     provision) if [[ -n "$ind" ]]; then out="$( ( cmd_provision "$ind" ) 2>&1)" || rc=$?; else out="dossier de provisionnement non déposé"; rc=1; fi ;;
     join) if [[ -n "$ind" ]]; then out="$( ( cmd_join "$ind" ) 2>&1)" || rc=$?; else out="dossier de jonction non déposé"; rc=1; fi ;;
@@ -573,6 +632,7 @@ PY
     nets) if [[ -n "$ind" ]]; then out="$( ( cmd_nets "$ind" ) 2>&1)" || rc=$?; else out="réseaux non déposés"; rc=1; fi ;;
     uninstall) if [[ -n "$ind" ]]; then out="$( ( cmd_uninstall "$ind" ) 2>&1)" || rc=$?; else out="confirmation non déposée"; rc=1; fi ;;
     import) if [[ -n "$ind" ]]; then out="$( ( cmd_import "$ind" ) 2>&1)" || rc=$?; else out="plan de reprise non déposé"; rc=1; fi ;;
+    sysvol) if [[ -n "$ind" ]]; then out="$( ( cmd_sysvol "$ind" ) 2>&1)" || rc=$?; else out="demande SYSVOL non déposée"; rc=1; fi ;;
     status) out="état publié" ;;
     *) out="demande invalide"; rc=1 ;;
   esac
@@ -609,6 +669,7 @@ case "$cmd" in
   join) cmd_join "${1:-}"; echo; cmd_status ;;
   fsmo) cmd_fsmo "${1:-}"; echo; cmd_status ;;
   import) cmd_import "${1:-}"; echo ;;
+  sysvol) cmd_sysvol "${1:-}"; echo ;;
   maintain) cmd_maintain ;;
   status) cmd_status ;;
   request) cmd_request ;;

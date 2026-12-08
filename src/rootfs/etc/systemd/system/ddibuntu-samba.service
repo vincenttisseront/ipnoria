@@ -3,13 +3,16 @@ Description=Ipnoria : contrôleur de domaine Samba AD
 Documentation=man:samba(8)
 Wants=network-online.target
 After=network-online.target named.service
+# un seul winbindd par machine (/run/samba/winbindd) : ni celui du paquet, ni celui de RADIUS (ddibuntu-samba refuse avant d'en arriver là)
+Conflicts=winbind.service ddibuntu-radius-winbind.service
 # seul « ddibuntu-samba » (root, sur demande de la console) l'active, après avoir créé le domaine et vérifié l'adresse dédiée
 ConditionPathExists=/var/lib/ddibuntu/samba/etc/smb.conf
 
 [Service]
 Type=notify
 NotifyAccess=all
-RuntimeDirectory=ddibuntu-samba
+# samba : socket de winbindd au chemin compilé, le seul que smbd et les autres clients connaissent
+RuntimeDirectory=ddibuntu-samba samba
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 LimitNOFILE=16384
