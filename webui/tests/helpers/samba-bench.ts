@@ -13,7 +13,10 @@ const SETUP_TOKEN = 'jeton-de-test-0123456789abcdef', PW = 'Correct-Horse-Batter
 export const ROOT = resolve(__dirname, '../../..')
 export const ADM = 'administrator@lab.test', ADMPW = 'Passw0rd-Lab-1!', READER = 'svc-radius@lab.test', READPW = 'Passw0rd-svc-radius-1!'
 export const PY = ['/usr/bin/python3.12', '/usr/bin/python3'].find((p) => spawnSync(p, ['-c', 'import ldb'], { encoding: 'utf8' }).status === 0) ?? 'python3'
-export const SAMBA_TOOL = spawnSync('sh', ['-c', 'command -v samba-tool'], { encoding: 'utf8' }).stdout.trim()
+// commandes lancées par leur chemin absolu (jamais par PATH)
+const bin = (n: string) => ['/usr/bin', '/usr/sbin', '/bin', '/sbin'].map((d) => join(d, n)).find((f) => existsSync(f)) ?? join('/usr/bin', n)
+export const SAMBA_TOOL = bin('samba-tool')
+const BASH = bin('bash'), LDAPMODIFY = bin('ldapmodify'), LDAPSEARCH = bin('ldapsearch'), LDBSEARCH = bin('ldbsearch')
 
 export class Client {
   cookie = ''; csrf = ''
@@ -64,14 +67,14 @@ export class SambaBench {
   get tls() { return { ...process.env, LDAPTLS_CACERT: join(this.LAB, 'private/tls/ca.pem') } }
   /** samba-tool sur la source */
   st = (...a: string[]) => spawnSync(PY, [SAMBA_TOOL, ...a, `--configfile=${join(this.LAB, 'etc/smb.conf')}`], { encoding: 'utf8' })
-  ldapmodify = (ldif: string) => spawnSync('ldapmodify', ['-H', 'ldaps://dc1.lab.test', '-D', ADM, '-w', ADMPW], { input: ldif, encoding: 'utf8', env: this.tls })
-  ldapsearch = (...a: string[]) => spawnSync('ldapsearch', ['-H', 'ldaps://dc1.lab.test', '-x', '-D', ADM, '-w', ADMPW, ...a], { encoding: 'utf8', env: this.tls }).stdout
+  ldapmodify = (ldif: string) => spawnSync(LDAPMODIFY, ['-H', 'ldaps://dc1.lab.test', '-D', ADM, '-w', ADMPW], { input: ldif, encoding: 'utf8', env: this.tls })
+  ldapsearch = (...a: string[]) => spawnSync(LDAPSEARCH, ['-H', 'ldaps://dc1.lab.test', '-x', '-D', ADM, '-w', ADMPW, ...a], { encoding: 'utf8', env: this.tls }).stdout
   /** Objets de la source modifiés depuis cet uSN (DN). */
   changedSince = (usn: string) => this.ldapsearch('-b', 'DC=lab,DC=test', `(uSNChanged>=${Number(usn) + 1})`, 'dn').split('\n').filter((l) => l.startsWith('dn: ')).map((l) => l.slice(4))
   highestUsn = () => this.ldapsearch('-b', '', '-s', 'base', 'highestCommittedUSN').match(/highestCommittedUSN: (\d+)/)?.[1]
   /** Valeurs d'un attribut dans le domaine cible (base locale, comme root). */
   tval = (filter: string, attr: string): string[] => {
-    const out = spawnSync('ldbsearch', ['-H', this.TDB, filter, attr], { encoding: 'utf8' }).stdout.replace(/\n /g, '')
+    const out = spawnSync(LDBSEARCH, ['-H', this.TDB, filter, attr], { encoding: 'utf8' }).stdout.replace(/\n /g, '')
     return out.split('\n').filter((l) => l.startsWith(`${attr}:`)).map((l) => (l.startsWith(`${attr}:: `) ? Buffer.from(l.slice(attr.length + 3), 'base64').toString() : l.slice(attr.length + 2)))
   }
   /** Le hachage NT stocké par le domaine cible correspond-il à ce mot de passe ? */
@@ -93,7 +96,7 @@ print('yes' if len(r) and md4_hash_blob(sys.argv[4].encode('utf-16-le')) == byte
       DDI_CONF_FILE: join(T, 'ddibuntu.conf'), DDI_SAMBA_HELPER_ROOTS: T }
   }
   /** Root traite la demande déposée par la console (comme l'unité .path le ferait). */
-  rootRun = (...a: string[]) => spawnSync('bash', [join(ROOT, 'src/rootfs/usr/local/sbin/ddibuntu-samba'), ...(a.length ? a : ['request'])], { encoding: 'utf8', env: this.rootEnv, timeout: 300000 })
+  rootRun = (...a: string[]) => spawnSync(BASH, [join(ROOT, 'src/rootfs/usr/local/sbin/ddibuntu-samba'), ...(a.length ? a : ['request'])], { encoding: 'utf8', env: this.rootEnv, timeout: 300000 })
   /** Reprise complète depuis la source (aperçu puis application), comptes relus. */
   async importAll(includeDisabled = false) {
     this.rootRun('status')
@@ -107,7 +110,7 @@ print('yes' if len(r) and md4_hash_blob(sys.argv[4].encode('utf-16-le')) == byte
     const T = this.TMP
     for (const d of [this.GEN, this.RUN, this.STATE, join(T, 'bin'), join(T, 'srun'), join(T, 'slog')]) mkdirSync(d, { recursive: true })
     writeFileSync(join(T, 'bin/systemctl'), '#!/bin/bash\nexit 1\n', { mode: 0o755 }); writeFileSync(join(T, 'bin/fw'), '#!/bin/bash\nexit 0\n', { mode: 0o755 })
-    const l = spawnSync('bash', [join(ROOT, 'tests/samba-lab.sh'), 'start', this.LAB], { encoding: 'utf8', timeout: 150000 })
+    const l = spawnSync(BASH, [join(ROOT, 'tests/samba-lab.sh'), 'start', this.LAB], { encoding: 'utf8', timeout: 150000 })
     this.lab = l.status === 0
     if (!this.lab) console.warn(`[${this.o.name}] AD réel ignoré (${l.status}) : ${(l.stderr || l.stdout).trim().split('\n').pop()}`)
     if (this.lab) {
@@ -123,7 +126,7 @@ print('yes' if len(r) and md4_hash_blob(sys.argv[4].encode('utf-16-le')) == byte
     this.db = new pg.Client({ connectionString: DBURL }); await this.db.connect()
     await this.db.query('drop schema public cascade; create schema public')
     const R = this.RUN
-    this.srv = spawn('node', ['.output/server/index.mjs'], { env: { ...process.env, NODE_ENV: 'production', PORT: String(this.o.port), NITRO_HOST: '127.0.0.1', DDI_TEST_MODE: '1', DDI_COOKIE_SECURE: 'false',
+    this.srv = spawn(process.execPath, ['.output/server/index.mjs'], { env: { ...process.env, NODE_ENV: 'production', PORT: String(this.o.port), NITRO_HOST: '127.0.0.1', DDI_TEST_MODE: '1', DDI_COOKIE_SECURE: 'false',
       DDI_DATABASE_URL: DBURL, DDI_SECRET_KEY: 'cle-secrete-de-test-0123456789abcdefghij', DDI_SETUP_TOKEN: SETUP_TOKEN, DDI_PBKDF2_ITERATIONS: '2000', DDI_GENERATED_DIR: this.GEN,
       DDI_SAMBA_STATUS: join(R, 'samba-status.json'), DDI_SAMBA_RESULT: join(R, 'samba-result.json'), DDI_SAMBA_IMPORT_RESULT: join(R, 'samba-import.json'),
       DDI_SAMBA_ACCOUNTS: join(R, 'samba-accounts.json'), DDI_SAMBA_COMPUTERS: join(R, 'samba-computers.json'), ...(this.o.env?.(this) ?? {}) } })
@@ -139,7 +142,7 @@ print('yes' if len(r) and md4_hash_blob(sys.argv[4].encode('utf-16-le')) == byte
   }
   async stop() {
     this.srv?.kill('SIGTERM')
-    spawnSync('bash', [join(ROOT, 'tests/samba-lab.sh'), 'stop', this.LAB])
+    spawnSync(BASH, [join(ROOT, 'tests/samba-lab.sh'), 'stop', this.LAB])
     await this.db?.end()
     rmSync(this.TMP, { recursive: true, force: true })
   }
