@@ -39,7 +39,7 @@ beforeAll(async () => {
   db = new pg.Client({ connectionString: DBURL }); await db.connect()
   await db.query('drop schema public cascade; create schema public')
   srv = spawn('node', ['.output/server/index.mjs'], { env: { ...process.env, NODE_ENV: 'production', PORT: String(PORT), NITRO_HOST: '127.0.0.1', DDI_TEST_MODE: '1', DDI_COOKIE_SECURE: 'false', DDI_DATABASE_URL: DBURL,
-    DDI_SECRET_KEY: 'cle-secrete-de-test-0123456789abcdefghij', DDI_SETUP_TOKEN: SETUP_TOKEN, DDI_PBKDF2_ITERATIONS: '2000', DDI_GENERATED_DIR: GEN, DDI_SAMBA_STATUS: STATUS, DDI_SAMBA_RESULT: RESULT, DDI_CLUSTER_STATUS: CLUSTER, DDI_SAMBA_SYSVOL_RESULT: join(TMP, 'sv.json') } })
+    DDI_SECRET_KEY: 'cle-secrete-de-test-0123456789abcdefghij', DDI_SETUP_TOKEN: SETUP_TOKEN, DDI_PBKDF2_ITERATIONS: '2000', DDI_GENERATED_DIR: GEN, DDI_SAMBA_STATUS: STATUS, DDI_SAMBA_RESULT: RESULT, DDI_CLUSTER_STATUS: CLUSTER, DDI_SAMBA_SYSVOL_RESULT: join(TMP, 'sv.json'), DDI_SAMBA_SYSVOL_AUTO: join(TMP, 'sva.json') } })
   srv.stdout!.on('data', (d) => { srvLog += d }); srv.stderr!.on('data', (d) => { srvLog += d })
   await until(async () => (await fetch(BASE + '/api/health')).status === 200)
   const su = await anon.post('/api/setup/admin', { token: SETUP_TOKEN, username: 'admin', password: PW })
@@ -383,5 +383,23 @@ describe('B2.2 — retrait d\'un contrôleur disparu (dernier contrôleur Window
     const src = readFileSync(join(__dirname, '../server/utils/router.ts'), 'utf8'); expect(src).toContain("'/samba/removedc'")
     const fr = (await import('../app/i18n/fr')).default as Record<string, string>, en = (await import('../app/i18n/en')).default as Record<string, string>
     for (const c of ['samba_removedc_ours', 'samba_removedc_unknown', 'samba_removedc_roles']) { expect(fr[`err.${c}`], c).toBeTruthy(); expect(en[`err.${c}`], c).toBeTruthy() }
+  })
+})
+
+describe('B3b — synchronisation automatique de SYSVOL (compte machine)', () => {
+  it('maintenant / forcer / marche / arrêt : simple demande, aucun mot de passe ; état publié relu', async () => {
+    provisioned({ directory: { fsmo: { pdc: 'DC1' }, dcs: ['DC1', 'DC2'], me: 'DC2' } })
+    for (const bad of [{}, { action: 'rm' }, { action: 'now', password: 'x' }]) code(await admin.post('/api/samba/sysvol/auto', bad), 400, 'validation')
+    for (const c of [viewer, oper]) code(await c.post('/api/samba/sysvol/auto', { action: 'now' }), 403, 'forbidden')
+    for (const [action, mode] of [['now', 'auto'], ['force', 'auto-force'], ['on', 'auto-on'], ['off', 'auto-off']]) {
+      const r = await admin.post('/api/samba/sysvol/auto', { action })
+      expect(r.status, r.text).toBe(200)
+      expect(JSON.parse(readFileSync(join(IN, 'sysvol.json'), 'utf8'))).toEqual({ mode }); expect(existsSync(join(IN, 'admin.pw'))).toBe(false)
+      rootDone()
+    }
+    expect((await rows("select detail from audit_log where action = 'samba_sysvol_auto' order by id desc limit 1"))[0].detail).toEqual({ action: 'off' })
+    writeFileSync(join(TMP, 'sva.json'), JSON.stringify({ mode: 'auto', state: 'conflict', at: 5, source: 'DC1', localChanges: ['scripts/a.cmd'], localChangesCount: 1 }))
+    expect((await admin.get('/api/samba')).json.sysvolAuto).toMatchObject({ state: 'conflict', source: 'DC1', localChanges: ['scripts/a.cmd'] })
+    expect(readFileSync(join(__dirname, '../server/utils/router.ts'), 'utf8')).toContain("'/samba/sysvol/auto'")
   })
 })

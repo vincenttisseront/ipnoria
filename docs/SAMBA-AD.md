@@ -1,4 +1,4 @@
-# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B2.2, B3a, B4, B5.0, B5.1 et B5.2a)
+# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0 à B2.3, B3a, B3b, B4, B5.0, B5.1 et B5.2a)
 
 Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
@@ -60,7 +60,7 @@ Windows réplique SYSVOL (stratégies de groupe, scripts) par DFS-R, que Samba n
 - Seuls `Policies`, `scripts` et `StarterGPOs` sont copiés ; noms revalidés (aucun séparateur, `..`, flux, caractère de contrôle, doublon à la casse près), 24 niveaux, 50 000 fichiers, 2 Gio et 256 Mio par fichier au plus. La copie est faite hors du partage (`state/sysvol-pull/`), puis échangée d'un coup avec la version en place, qui devient la **copie précédente** (bouton de retour arrière ; un second retour arrière annule le premier).
 - Un fichier **changé sur ce contrôleur** depuis la dernière copie (ou présent avant la première) fait refuser la copie, avec la liste ; on peut alors **forcer** pour l'écraser.
 - Après l'échange : `samba-tool ntacl sysvolreset` (les droits NT sont recalculés depuis l'annuaire, pas copiés), `sysvolcheck`, et comparaison des stratégies de l'annuaire avec leurs dossiers (stratégie sans dossier = non appliquée par les postes). Une stratégie pas encore répliquée dans l'annuaire local apparaît comme « dossier sans stratégie » : attendre la réplication puis **Contrôler**.
-- À refaire après chaque modification de stratégie tant que les stratégies s'éditent côté Windows, et sur **chaque** contrôleur d'Ipnoria.
+- La copie manuelle sert à un premier essai ou à un contrôleur source qui refuserait le compte machine ; en temps normal, la **synchronisation automatique** (B3b, ci-dessous) s'en charge.
 
 **Deux défauts trouvés en l'essayant (corrigés)** : (1) `winbindd socket directory` ne déplace que le socket du serveur ; les clients (smbd compris) le cherchent toujours à `/run/samba/winbindd`, si bien que **toute session SMB échouait** (`NT_STATUS_INTERNAL_ERROR` : GPO et scripts illisibles par les postes). L'option n'est plus écrite ; l'unité crée `/run/samba`. (2) SYSVOL est sous le dossier du contrôleur, fermé (0700) : smbd ouvre les fichiers sous l'identité de l'utilisateur, et **seul Administrator** (associé à root) passait. Le dossier du contrôleur et `state/` sont maintenant en **traversée seule (0711)** à chaque démarrage et à chaque entretien ; `private/`, `etc/` et les bases restent fermés.
 
@@ -85,6 +85,18 @@ Les postes Windows d'un domaine prennent l'heure sur un contrôleur et **refusen
 - L'état publie : chrony présent, bloc en place, socket de signature, port 123 écouté ; la carte du contrôleur l'affiche (« Heure des postes »).
 - **Vérifié au banc** (`b48`) : un **chronyd réel** chargé avec le bloc généré répond à une requête MS-SNTP en UDP (NTP v3 + RID + 16 octets, comme w32time) par une réponse signée par Samba, qui se vérifie avec le mot de passe réel d'un compte de poste et pas avec un autre ; par le socket `ntp_signd` directement, un compte inexistant est refusé. À savoir : chrony ignore une requête NTP **v4** suivie de ces 20 octets. **Non vérifié** : un poste Windows.
 - Le contrôleur qui détient l'émulateur PDC doit avoir une bonne source de temps (celle de chrony, ou à régler) : c'est la référence du domaine une fois les rôles transférés.
+
+## SYSVOL synchronisé automatiquement depuis l'émulateur PDC (B3b)
+
+À chaque entretien (toutes les 2 minutes), chaque contrôleur d'Ipnoria reproduit SYSVOL depuis **le contrôleur qui détient l'émulateur PDC**, là où les stratégies s'éditent : un contrôleur Windows pendant la migration, un contrôleur d'Ipnoria après le transfert des rôles. Le sens suit les rôles tout seul.
+
+- Connexion SMB signée avec **le compte machine du contrôleur** (Kerberos) : ni mot de passe, ni clé SSH, ni port supplémentaire. (Le canal SSH + `rrsync` envisagé par la spec n'est plus nécessaire.)
+- La liste distante (noms, tailles, dates) est comparée à celle de la dernière copie : **rien n'est téléchargé** tant qu'elle ne change pas.
+- Mêmes règles que la copie manuelle (B3a) : dossiers copiés, noms et plafonds, copie à côté puis échange, copie précédente, `sysvolreset`, contrôle.
+- Le contrôleur qui détient l'émulateur PDC est la **source** : il ne copie rien et note l'empreinte de son SYSVOL à chaque passage. Après un transfert des rôles, seuls les fichiers changés depuis ce dernier passage peuvent être en conflit.
+- **Conflit** : un fichier changé sur ce contrôleur depuis la dernière copie, **et** différent de la version qui arrive, suspend la synchronisation (rien n'est écrasé, liste publiée). Un fichier changé ici mais identique à la source n'est pas un conflit (règle appliquée aussi à la copie manuelle). Carte SYSVOL : **Forcer** écrase (copie précédente gardée).
+- Carte SYSVOL : état (source, à jour, synchronisé, suspendu, arrêtée, en échec), **Synchroniser maintenant**, **Arrêter** / **Remettre en marche** (marque root `state/sysvol-pull/auto-disabled`). Résultat publié dans `/run/ddibuntu/samba-sysvol-auto.json` (à part de la copie manuelle) ; le journal ne note que les copies, conflits et erreurs.
+- **Vérifié au banc** (`b48`) : nœud 2 miroir du nœud 1 sans aucun secret ; second passage sans téléchargement ; ajout à la source copié ; fichier changé ici → suspendu, rien écrasé, puis forcé ; arrêt et remise en marche ; après le transfert des rôles, le sens s'inverse et un script créé sur le nouvel émulateur PDC arrive sur l'autre contrôleur. **Non vérifié** : un contrôleur Windows comme source (le compte machine y a le droit de lecture de SYSVOL comme tout compte authentifié).
 
 ## RADIUS (PEAP-MSCHAPv2) par le contrôleur hébergé
 

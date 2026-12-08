@@ -502,7 +502,27 @@ cmd_maintain() {   # minuterie : pairs, références de réplication, puis état
     fi
   fi
   [[ -z "$m" ]] || log "entretien :$m"
+  [[ "$(svc_state is-active)" = true ]] && sysvol_auto
   cmd_status
+}
+
+# B3b : SYSVOL reproduit depuis l'émulateur PDC (compte machine, aucun secret). Résultat publié à part (samba-sysvol-auto.json) pour ne pas masquer
+# celui d'une copie manuelle ; le journal ne note que les copies, conflits et erreurs.
+sysvol_auto() {   # $1 = « force » (facultatif)
+  local out rc=0 prev st
+  install -d -m 0700 "$SDIR/state/sysvol-pull"
+  out="$(KRB5_CONFIG="$KRB5" timeout 900 "$PY" -I "$SYSVOLPY" auto "$CONF" "$SDIR/state/sysvol-pull" ${1:+force} 2>&1)" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    out="$(M="$(printf '%s' "$out" | grep -v '^INFO' | tail -n 2 | tr '\n' ' ' | sed 's/samba-helper: //g')" python3 -c 'import json,os; print(json.dumps({"mode": "auto", "ok": False, "state": "error", "message": os.environ["M"][:400]}, ensure_ascii=False))')"
+  else out="$(printf '%s\n' "$out" | tail -n 1)"; fi
+  st="$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state", "error"))' 2>/dev/null || echo error)"
+  prev="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state", ""))' "$RUN/samba-sysvol-auto.json" 2>/dev/null || true)"
+  publish samba-sysvol-auto.json "$(printf '%s' "$out" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); d["at"]=int(time.time()); print(json.dumps(d, ensure_ascii=False))')" || true
+  case "$st" in
+    copied) log "SYSVOL synchronisé depuis l'émulateur PDC : $(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); c=d["counts"]; print("%s, %d ajouté(s), %d modifié(s), %d retiré(s)" % (d["source"], c["added"], c["changed"], c["removed"]))' 2>/dev/null)" ;;
+    conflict|error) [[ "$prev" = "$st" ]] || log "SYSVOL : synchronisation suspendue ($st)" ;;
+  esac
+  return 0
 }
 
 cmd_start_inner() {   # $1 = adresse ; démarre et attend LDAPS + Kerberos
@@ -603,7 +623,7 @@ elif m == "stage": print("Préparation : %d poste(s), %d échec(s)." % (ok, len(
 else: print("%s : %d compte(s), %d échec(s)." % ("Activation" if m == "activate" else "Désactivation", ok, len(r) - ok))'
 }
 # ---- B3 : SYSVOL copié à sens unique depuis un autre contrôleur du domaine (migration depuis Windows) ----
-cmd_sysvol() {   # $1 = dossier : sysvol.json {"mode":"pull","server":"…","force":bool} (+ admin.pw) ou {"mode":"restore"} ou {"mode":"check"}
+cmd_sysvol() {   # $1 = dossier : sysvol.json {"mode":"pull","server":"…","force":bool} (+ admin.pw), {"mode":"restore"|"check"|"auto"|"auto-force"|"auto-on"|"auto-off"}
   provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
   local d="${1:-}" mode out rc=0
   [[ -d "$d" && ! -L "$d" && -f "$d/sysvol.json" && ! -L "$d/sysvol.json" ]] || ddi_die "demande SYSVOL non déposée"
@@ -611,9 +631,23 @@ cmd_sysvol() {   # $1 = dossier : sysvol.json {"mode":"pull","server":"…","for
 import json, sys
 try: d = json.load(sys.stdin)
 except Exception: raise SystemExit(0)
-if isinstance(d, dict) and d.get("mode") in ("pull", "restore", "check"): print(d["mode"])' || true)"
+if isinstance(d, dict) and d.get("mode") in ("pull", "restore", "check", "auto", "auto-force", "auto-on", "auto-off"): print(d["mode"])' || true)"
   [[ -n "$mode" ]] || ddi_die "demande SYSVOL invalide"
   install -d -m 0700 "$SDIR/state/sysvol-pull"
+  case "$mode" in   # synchronisation automatique : marche / arrêt (marque root) et « maintenant », sans secret
+    auto-off) : > "$SDIR/state/sysvol-pull/auto-disabled"; sysvol_auto; printf 'Synchronisation automatique de SYSVOL arrêtée.'; return 0 ;;
+    auto-on) rm -f "$SDIR/state/sysvol-pull/auto-disabled"; sysvol_auto; printf '%s' "Synchronisation automatique de SYSVOL en marche (depuis le contrôleur qui détient l'émulateur PDC)."; return 0 ;;
+    auto|auto-force) [[ "$(svc_state is-active)" = true ]] || ddi_die "le contrôleur doit être en service"
+      sysvol_auto "$([[ "$mode" = auto-force ]] && echo force)"
+      python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1])); s = d.get("state")
+msg = {"source": "Ce contrôleur détient l\u2019émulateur PDC : il est la source de SYSVOL.", "uptodate": "SYSVOL est déjà à jour.", "disabled": "Synchronisation automatique arrêtée.",
+       "conflict": "Synchronisation suspendue : des fichiers ont changé sur ce contrôleur."}.get(s)
+if s == "copied": c = d["counts"]; msg = "SYSVOL synchronisé depuis %s : %d ajouté(s), %d modifié(s), %d retiré(s)." % (d["source"], c["added"], c["changed"], c["removed"])
+if s == "error" or msg is None: print("SYSVOL : " + str(d.get("message", "erreur"))); sys.exit(1)
+print(msg)' "$RUN/samba-sysvol-auto.json"; return $? ;;
+  esac
   case "$mode" in
     pull) [[ -f "$d/admin.pw" && ! -L "$d/admin.pw" ]] || ddi_die "mot de passe du compte d'administration du domaine non déposé"
           out="$(KRB5_CONFIG="$KRB5" timeout 1500 "$PY" -I "$SYSVOLPY" pull "$CONF" "$SDIR/state/sysvol-pull" "$d/sysvol.json" "$d/admin.pw" 2>&1)" || rc=$? ;;

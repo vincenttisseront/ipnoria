@@ -110,6 +110,13 @@ async function sysvolRestore() {
   if (!(await ask(t('samba.sv_restore_title'), t('samba.sv_restore_body'), true))) return
   await run('sysvol_restore', () => api.call('POST', '/samba/sysvol/restore', {}))
 }
+const sysvolAuto = computed(() => data.value?.sysvolAuto ?? null)
+const svAutoColor = computed(() => ({ source: 'info', uptodate: 'success', copied: 'success', conflict: 'warning', disabled: 'neutral', error: 'error' } as const)[sysvolAuto.value?.state as 'source'] ?? 'neutral')
+async function sysvolAutoDo(action: 'now' | 'force' | 'on' | 'off') {
+  if (action === 'force' && !(await ask(t('samba.sva_force_title'), t('samba.sva_force_body', { n: sysvolAuto.value?.localChangesCount ?? 0 }), true))) return
+  if (action === 'off' && !(await ask(t('samba.sva_off_title'), t('samba.sva_off_body'), true))) return
+  await run('sysvol_auto', () => api.call('POST', '/samba/sysvol/auto', { action }))
+}
 const mib = (n: number) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0)
 
 // ---- Exploitation ----
@@ -235,6 +242,28 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
             :label="sysvol.check.acl.ok && !sysvol.check.missingFolders.length ? t('samba.sv_consistent') : t('samba.sv_inconsistent')" data-test="samba-sv-badge" />
         </div>
       </template>
+      <div class="mb-4 rounded-md border border-default p-3" data-test="samba-sva">
+        <div class="flex flex-wrap items-center gap-2 mb-1">
+          <span class="font-medium text-sm">{{ t('samba.sva') }}</span>
+          <UBadge v-if="sysvolAuto" :color="svAutoColor" variant="subtle" :label="t(`samba.sva_${sysvolAuto.state}`, { source: sysvolAuto.source ?? '' })" data-test="samba-sva-state" />
+          <span v-if="sysvolAuto" class="text-xs text-dimmed">{{ fmt.dateTime(sysvolAuto.at * 1000) }}</span>
+        </div>
+        <p class="text-sm text-muted">{{ t('samba.sva_help') }}</p>
+        <p v-if="sysvolAuto?.state === 'copied' && sysvolAuto.counts" class="text-sm mt-1">{{ t('samba.sva_copied_detail', { added: sysvolAuto.counts.added, changed: sysvolAuto.counts.changed, removed: sysvolAuto.counts.removed }) }}</p>
+        <p v-if="sysvolAuto?.state === 'error'" class="text-sm text-error mt-1">{{ sysvolAuto.message }}</p>
+        <template v-if="sysvolAuto?.state === 'conflict'">
+          <p class="text-sm text-warning mt-1">{{ t('samba.sva_conflict_detail', { n: sysvolAuto.localChangesCount }) }}</p>
+          <ul class="font-mono text-xs mt-1 max-h-32 overflow-auto" data-test="samba-sva-conflicts"><li v-for="p in sysvolAuto.localChanges" :key="p">{{ p }}</li></ul>
+        </template>
+        <p v-if="sysvolAuto?.check?.missingFolders.length" class="text-sm text-warning mt-1">{{ t('samba.sv_missing', { list: sysvolAuto.check.missingFolders.join(', ') }) }}</p>
+        <div class="flex flex-wrap gap-2 mt-2">
+          <UButton size="sm" icon="i-lucide-refresh-cw" color="neutral" variant="outline" :label="t('samba.sva_now')" :loading="busy === 'sysvol_auto'" :disabled="waiting || !status?.active || sysvolAuto?.state === 'disabled'" data-test="samba-sva-now" @click="sysvolAutoDo('now')" />
+          <UButton v-if="sysvolAuto?.state === 'conflict'" size="sm" icon="i-lucide-triangle-alert" color="warning" variant="outline" :label="t('samba.sva_force')" :disabled="waiting" data-test="samba-sva-force" @click="sysvolAutoDo('force')" />
+          <UButton v-if="sysvolAuto?.state === 'disabled'" size="sm" icon="i-lucide-play" :label="t('samba.sva_on')" :disabled="waiting" data-test="samba-sva-on" @click="sysvolAutoDo('on')" />
+          <UButton v-else size="sm" icon="i-lucide-pause" color="neutral" variant="ghost" :label="t('samba.sva_off')" :disabled="waiting" data-test="samba-sva-off" @click="sysvolAutoDo('off')" />
+        </div>
+      </div>
+      <p class="font-medium text-sm mb-1">{{ t('samba.sv_manual') }}</p>
       <p class="text-sm text-muted mb-3">{{ t('samba.sv_help') }}</p>
       <UAlert v-if="pdcHere" color="info" variant="subtle" icon="i-lucide-crown" class="mb-3" :title="t('samba.sv_pdc_here')" data-test="samba-sv-pdc" />
       <template v-else>

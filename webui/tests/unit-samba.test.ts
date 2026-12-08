@@ -109,6 +109,18 @@ describe('genAdminPassword', () => {
   })
 })
 
+describe('B3b — parseSambaSysvolAuto', () => {
+  it('états connus seulement ; source, compteurs et conflits bornés ; valeurs piégées écartées', () => {
+    expect(s.parseSambaSysvolAuto(JSON.stringify({ mode: 'auto', state: 'copied', at: 3, source: 'dc1', server: '10.77.5.10', counts: { files: 9, added: 1, changed: 2, removed: 0 } })))
+      .toMatchObject({ state: 'copied', source: 'DC1', server: '10.77.5.10', counts: { added: 1, changed: 2 } })
+    const c = s.parseSambaSysvolAuto(JSON.stringify({ mode: 'auto', state: 'conflict', at: 3, localChanges: Array.from({ length: 150 }, (_, i) => `scripts/f${i}`), localChangesCount: 150 }))!
+    expect(c.localChanges).toHaveLength(100); expect(c.localChangesCount).toBe(150)
+    expect(s.parseSambaSysvolAuto(JSON.stringify({ mode: 'auto', state: 'error', at: 3, message: 'x'.repeat(900) }))!.message).toHaveLength(400)
+    expect(s.parseSambaSysvolAuto(JSON.stringify({ mode: 'auto', state: 'copied', at: 3, source: 'DC1;id', server: '1.2.3.4; id' }))).toMatchObject({ source: null, server: null })
+    for (const bad of ['{x', JSON.stringify({ mode: 'pull', state: 'copied' }), JSON.stringify({ mode: 'auto', state: 'rm' })]) expect(s.parseSambaSysvolAuto(bad)).toBeNull()
+  })
+})
+
 describe('B3 — parseSambaSysvol (résultat de root relu comme hostile)', () => {
   const G = '{31B2F340-016D-11D2-945F-00C04FB984F9}'
   it('copie réussie : compteurs, contrôle, compte ; valeurs piégées écartées', () => {

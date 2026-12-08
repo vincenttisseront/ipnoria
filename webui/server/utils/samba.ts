@@ -233,7 +233,7 @@ export type SambaRequest =
   // B5.1 : comptes repris ; « accounts » (texte JSON, 0600) porte les mots de passe temporaires (activate) ou les identifiants (deactivate)
   | { action: 'import'; mode: 'accounts' | 'computers' } | { action: 'import'; mode: 'activate' | 'deactivate' | 'stage'; accounts: string }
   // B3 : SYSVOL copié à sens unique depuis un autre contrôleur du domaine (Windows : DFS-R absent de Samba) ; mot de passe en 0600, effacé par root
-  | { action: 'sysvol'; mode: 'pull'; server: string; force: boolean; password: string } | { action: 'sysvol'; mode: 'restore' | 'check' }
+  | { action: 'sysvol'; mode: 'pull'; server: string; force: boolean; password: string } | { action: 'sysvol'; mode: 'restore' | 'check' | 'auto' | 'auto-force' | 'auto-on' | 'auto-off' }
   // B2.2 : contrôleur disparu (dernier contrôleur Windows) retiré de l'annuaire local par root, sans compte ni mot de passe
   | { action: 'removedc'; name: string }
 export async function depositSambaRequest(req: SambaRequest): Promise<{ requestedAt: number }> {
@@ -338,6 +338,31 @@ export function parseSambaSysvol(text: string): SambaSysvolResult | null {
   }
   if (j.mode === 'check') out.lastPull = j.lastPull && typeof j.lastPull === 'object' ? { at: num(j.lastPull.at), server: addr(j.lastPull.server) ?? '' } : null
   return out
+}
+// ---- B3b : synchronisation automatique depuis l'émulateur PDC (samba-sysvol-auto.json, publié à chaque entretien) ----
+export type SambaSysvolAutoState = 'source' | 'uptodate' | 'copied' | 'conflict' | 'disabled' | 'error'
+export interface SambaSysvolAuto {
+  at: number; state: SambaSysvolAutoState; source: string | null; server: string | null; message: string | null; lastCopy: number | null
+  localChanges: string[]; localChangesCount: number; counts: { files: number; added: number; changed: number; removed: number } | null; check: SambaSysvolCheck | null
+}
+const AUTO_STATES: SambaSysvolAutoState[] = ['source', 'uptodate', 'copied', 'conflict', 'disabled', 'error']
+export function parseSambaSysvolAuto(text: string): SambaSysvolAuto | null {
+  let j: any
+  try { j = JSON.parse(text) } catch { return null }
+  if (!j || typeof j !== 'object' || j.mode !== 'auto' || !AUTO_STATES.includes(j.state)) return null
+  const full = parseSambaSysvol(JSON.stringify({ ...j, mode: 'pull', ok: true }))
+  const c = j.counts && typeof j.counts === 'object' ? j.counts : null
+  return { at: num(j.at), state: j.state, source: typeof j.source === 'string' && /^[A-Za-z0-9-]{1,15}$/.test(j.source) ? j.source.toUpperCase() : null,
+    server: addr(j.server) ?? null, message: j.state === 'error' ? str(j.message, 400) : null, lastCopy: typeof j.lastCopy === 'number' ? j.lastCopy : null,
+    localChanges: strList(j.localChanges, 100, 400), localChangesCount: num(j.localChangesCount),
+    counts: c ? { files: num(c.files), added: num(c.added), changed: num(c.changed), removed: num(c.removed) } : null, check: full?.check ?? null }
+}
+export async function readSambaSysvolAuto(): Promise<SambaSysvolAuto | null> {
+  try {
+    const st = await fs.stat(cfg().sambaSysvolAutoFile)
+    if (!st.isFile() || st.size > 1024 * 1024) return null
+    return parseSambaSysvolAuto(await fs.readFile(cfg().sambaSysvolAutoFile, 'utf8'))
+  } catch { return null }
 }
 export async function readSambaSysvol(): Promise<SambaSysvolResult | null> {
   try {

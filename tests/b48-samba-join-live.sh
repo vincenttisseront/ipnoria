@@ -302,6 +302,38 @@ expect_grep "retour arrière" '^ok sysvol Copie précédente de SYSVOL remise' <
 check "retour arrière : logon.cmd revenu" test -f "$SV2/scripts/logon.cmd"
 check_fail "dépôt (mot de passe) effacé" test -e "$T/n2/gen/samba-in"
 
+echo "== SYSVOL automatique (B3b) : le nœud 2 reproduit l'émulateur PDC (DC1) avec son compte machine, sans aucun secret"
+sva() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2]))' "$T/$1/run/samba-sysvol-auto.json" "$2"; }
+rm -rf "$T/n2/gen/samba-in"
+on n2 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "entretien du nœud 2 : SYSVOL copié depuis l'émulateur PDC" "copied DC1" "$(sva n2 state) $(sva n2 source)"
+check_fail "…miroir exact : logon.cmd, retiré à la source, retiré ici" test -e "$SV2/scripts/logon.cmd"
+check "…stratégie présente" test -f "$SV2/Policies/$GPO/GPT.INI"
+check_fail "…aucun mot de passe déposé" test -e "$T/n2/gen/samba-in/admin.pw"
+on n2 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "second passage : liste distante inchangée, rien téléchargé" uptodate "$(sva n2 state)"
+printf 'net use X: \\\\srv\\partage\r\n' > "$SV1/scripts/lecteurs.cmd"
+on n2 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "fichier ajouté à la source : copié au passage suivant" copied "$(sva n2 state)"
+check "…lecteurs.cmd identique" cmp -s "$SV1/scripts/lecteurs.cmd" "$SV2/scripts/lecteurs.cmd"
+expect_eq "…droits NT recalculés (sysvolcheck)" True "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["check"]["acl"]["ok"])' "$T/n2/run/samba-sysvol-auto.json")"
+on n1 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "nœud 1 (émulateur PDC) : source, ne copie rien" source "$(sva n1 state)"
+printf 'modifié ici par erreur\r\n' > "$SV2/scripts/lecteurs.cmd"
+on n2 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "fichier changé sur le nœud 2 : synchronisation suspendue (conflit)" conflict "$(sva n2 state)"
+expect_grep "…rien écrasé" 'par erreur' "$SV2/scripts/lecteurs.cmd"
+expect_grep "…le fichier en cause est publié" 'scripts/lecteurs.cmd' "$T/n2/run/samba-sysvol-auto.json"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"auto-force"}'
+expect_grep "« forcer » depuis la console (sans mot de passe) : synchronisé" '^ok sysvol SYSVOL synchronisé depuis DC1' <(res n2)
+check "…version de la source rétablie" cmp -s "$SV1/scripts/lecteurs.cmd" "$SV2/scripts/lecteurs.cmd"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"auto-off"}'; expect_grep "arrêt de la synchronisation automatique" '^ok sysvol Synchronisation automatique de SYSVOL arrêtée' <(res n2)
+printf 'echo 2\r\n' > "$SV1/scripts/lecteurs.cmd"; on n2 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "arrêtée : rien n'est copié" disabled "$(sva n2 state)"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"auto-on"}'; on n2 "$SMB_CMD" maintain >/dev/null 2>&1
+check "remise en marche : la modification de la source arrive" cmp -s "$SV1/scripts/lecteurs.cmd" "$SV2/scripts/lecteurs.cmd"
+rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"auto-ttt"}'; expect_grep "mode inconnu refusé" '^ko sysvol .*invalide' <(res n2)
+
 echo "== contrôleur disparu (B2.2) : DC3 joint puis jamais démarré, retiré de l'annuaire depuis le nœud 2"
 ip addr add 10.77.7.52/32 dev lo 2>/dev/null || true
 KRB5_CONFIG="$T/n1/state/samba/etc/krb5.conf" SAM domain join "$REALM" DC --server="$A1" -U Administrator --password="$PW" --targetdir="$T/n3" \
@@ -332,6 +364,12 @@ expect_grep "mauvais mot de passe : transfert refusé" '^ko fsmo' <(res n2)
 mkdir -p "$T/n2/gen/samba-in"; printf '%s' "$MIGPW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
 expect_grep "transfert des rôles" '^ok fsmo Rôles FSMO transférés vers dc2' <(res n2)
 expect_eq "sept rôles sur DC2" 7 "$(python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["directory"]["fsmo"]; print(sum(1 for v in f.values() if v=="DC2"))' "$T/n2/run/samba-status.json")"
+# B3b : l'émulateur PDC est maintenant DC2 (Ipnoria) : le sens s'inverse tout seul, le nœud 1 reproduit le nœud 2
+printf 'echo apres-roles\r\n' > "$SV2/scripts/apres-roles.cmd"
+on n2 "$SMB_CMD" maintain >/dev/null 2>&1; expect_eq "nœud 2, nouvel émulateur PDC : source" source "$(sva n2 state)"
+on n1 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "nœud 1 : copie depuis DC2 (sens inversé avec les rôles)" "copied DC2" "$(sva n1 state) $(sva n1 source)"
+check "…le script créé sur le nouvel émulateur PDC est arrivé sur le nœud 1" cmp -s "$SV2/scripts/apres-roles.cmd" "$SV1/scripts/apres-roles.cmd"
 rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"pull","server":"10.77.7.50"}' "$MIGPW"
 expect_grep "émulateur PDC sur le nœud 2 : copie depuis le nœud 1 refusée" "^ko sysvol .*émulateur PDC" <(res n2)
 

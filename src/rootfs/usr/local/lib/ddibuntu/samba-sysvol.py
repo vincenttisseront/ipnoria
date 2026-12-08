@@ -16,8 +16,15 @@ Règles :
     si l'on force : rien n'est écrasé sans le savoir ;
   - après l'échange : sysvolreset, puis sysvolcheck et comparaison des stratégies de l'annuaire avec leurs dossiers.
 
+Synchronisation automatique (B3b, entretien toutes les 2 minutes) : ce contrôleur reproduit SYSVOL depuis celui qui détient l'émulateur PDC
+(là où les stratégies s'éditent : un contrôleur Windows pendant la migration, un contrôleur d'Ipnoria ensuite), avec SON COMPTE MACHINE
+(Kerberos, SMB signé) : ni mot de passe, ni clé SSH, ni port de plus. La liste distante (noms, tailles, dates) est comparée à celle de la
+dernière copie : rien n'est téléchargé tant qu'elle ne change pas. Mêmes règles que la copie manuelle (noms, plafonds, échange, copie
+précédente, sysvolreset) ; un fichier changé sur CE contrôleur suspend la synchronisation (« conflit ») au lieu d'être écrasé.
+
 Sous-commandes (dernière ligne de la sortie = JSON du résultat) :
   pull CONF ÉTAT PULL.JSON MOTDEPASSE   PULL.JSON = {"server": "<IPv4 d'un contrôleur du domaine>", "force": false}
+  auto CONF ÉTAT [force]                synchronisation depuis l'émulateur PDC, compte machine (aucun secret déposé)
   restore CONF ÉTAT                     remet la copie précédente (retour arrière), puis sysvolreset
   check CONF ÉTAT                       compare l'annuaire et SYSVOL (lecture seule)
 """
@@ -127,15 +134,18 @@ def consistency(conf, db, root):
             "acl": {"ok": rc == 0, "message": msg}}
 
 
-def connect(lp, server_name, realm, account, pw):
+def connect(lp, server_name, realm, account, pw, machine=False):
     from samba.credentials import Credentials
     from samba.netcmd.gpcommon import smb_connection
     creds = Credentials()
     creds.guess(lp)
-    creds.set_username(account)
-    creds.set_domain(lp.get("workgroup"))
-    creds.set_realm(realm.upper())
-    creds.set_password(pw)
+    if machine:
+        creds.set_machine_account(lp)                                            # compte machine de ce contrôleur (secrets.ldb, root)
+    else:
+        creds.set_username(account)
+        creds.set_domain(lp.get("workgroup"))
+        creds.set_realm(realm.upper())
+        creds.set_password(pw)
     try:
         return smb_connection(server_name, "sysvol", lp=lp, creds=creds)       # connexion SMB signée (exigée par Samba pour les GPO)
     except Exception as e:
@@ -194,6 +204,38 @@ def download(conn, realm_remote, staging, counts):
     return top
 
 
+def remote_signature(conn, realm_remote):
+    """Empreinte de la liste distante (chemin, taille, date, dossier) des dossiers copiés : lecture seule, aucun contenu téléchargé."""
+    from samba.samba3 import libsmb_samba_internal as libsmb
+    attribs = libsmb.FILE_ATTRIBUTE_SYSTEM | libsmb.FILE_ATTRIBUTE_DIRECTORY | libsmb.FILE_ATTRIBUTE_ARCHIVE | libsmb.FILE_ATTRIBUTE_HIDDEN
+    items, n = [], [0]
+
+    def walk(remote, rel, depth):
+        if depth > MAX_DEPTH:
+            die("SYSVOL source trop profond (plus de %d niveaux)" % MAX_DEPTH)
+        for e in conn.list(remote, attribs=attribs):
+            name = e.get("name")
+            if name in (".", ".."):
+                continue
+            if not good_name(name):
+                die("nom refusé dans SYSVOL source : %r" % str(name)[:80])
+            n[0] += 1
+            if n[0] > MAX_FILES * 2:
+                die("SYSVOL source au-delà des limites")
+            isdir = bool(e.get("attrib", 0) & libsmb.FILE_ATTRIBUTE_DIRECTORY)
+            items.append([rel + "/" + name, int(e.get("size", 0) or 0), int(e.get("mtime", 0) or 0), isdir])
+            if isdir:
+                walk(remote + "\\" + name, rel + "/" + name, depth + 1)
+
+    names = {e["name"].lower(): e["name"] for e in conn.list(realm_remote, attribs=attribs) if isinstance(e.get("name"), str)}
+    for f in FOLDERS:
+        if f.lower() in names:
+            items.append([f, 0, 0, True])
+            walk(realm_remote + "\\" + names[f.lower()], f, 1)
+    items.sort()
+    return hashlib.sha256(json.dumps(items).encode()).hexdigest()
+
+
 def swap(sysvol, realm, statedir, new_top):
     """Échange d'un coup : <sysvol>/<domaine> devient la copie précédente, la nouvelle copie prend sa place. Le reste du dossier du domaine
     (hors des dossiers copiés) est conservé."""
@@ -241,22 +283,44 @@ def cmd_pull(conf, statedir, pull_path, pw_path):
     state = load_state(statedir)
     ref = state["files"] if state else {}
     local_changes = sorted(p for p in set(before) | set(ref) if before.get(p) != ref.get(p))
-    if local_changes and not force:
-        print(json.dumps({"ok": False, "reason": "local_changes", "localChanges": local_changes[:MAX_LIST], "localChangesCount": len(local_changes),
+    account = H.account_of(conf)
+    conn = connect(lp, peer.get("fqdn") or server, realm, account, pw)
+    res = transfer(conf, statedir, lp, db, realm, sysvol, conn, server, before, local_changes, guard=not force)
+    if "conflicts" in res:
+        c = res["conflicts"]
+        print(json.dumps({"ok": False, "reason": "local_changes", "localChanges": c[:MAX_LIST], "localChangesCount": len(c),
                           "firstPull": state is None, "server": server}, ensure_ascii=False))
         sys.exit(3)
-    account = H.account_of(conf)
+    res.update(mode="pull", account=account, source=peer.get("name"), seconds=round(time.time() - t0, 1))
+    print(json.dumps(res, ensure_ascii=False))
+
+
+def realm_dir(conn, realm, server):
+    roots = {e["name"].lower(): e["name"] for e in conn.list("", attribs=0x10) if isinstance(e.get("name"), str)}
+    if realm not in roots:
+        die("le partage SYSVOL de %s ne contient pas le dossier %s" % (server, realm))
+    return roots[realm]
+
+
+def transfer(conf, statedir, lp, db, realm, sysvol, conn, server, before, local_changes, sig=None, guard=False):
+    """Téléchargement à côté, échange, sysvolreset, état de la dernière copie (empreintes locales + empreinte de la liste distante).
+    guard : un fichier changé ici depuis la dernière copie n'est un CONFLIT que s'il diffère de la version qui arrive (sinon rien ne se perd) ;
+    en cas de conflit, rien n'est échangé et le résultat est {"conflicts": [...]}."""
+    live = os.path.join(sysvol, realm)
+    rdir = realm_dir(conn, realm, server)
+    if sig is None:
+        sig = remote_signature(conn, rdir)
     staging = os.path.join(statedir, "staging")
     shutil.rmtree(staging, ignore_errors=True)
     os.mkdir(staging, 0o700)
     counts = {"files": 0, "dirs": 0, "bytes": 0}
     try:
-        conn = connect(lp, peer.get("fqdn") or server, realm, account, pw)
-        roots = {e["name"].lower(): e["name"] for e in conn.list("", attribs=0x10) if isinstance(e.get("name"), str)}
-        if realm not in roots:
-            die("le partage SYSVOL de %s ne contient pas le dossier %s" % (server, realm))
-        top = download(conn, roots[realm], staging, counts)
+        top = download(conn, rdir, staging, counts)
         after = manifest(top)
+        if guard:
+            conflicts = sorted(p for p in local_changes if after.get(p) != before.get(p))
+            if conflicts:
+                return {"conflicts": conflicts}
         added = sorted(set(after) - set(before))
         removed = sorted(set(before) - set(after))
         changed = sorted(p for p in set(after) & set(before) if after[p] != before[p])
@@ -265,10 +329,50 @@ def cmd_pull(conf, statedir, pull_path, pw_path):
         shutil.rmtree(staging, ignore_errors=True)
     rc, out, err = H.samba_tool(["ntacl", "sysvolreset", "-s", conf])
     reset = {"ok": rc == 0, "message": " ".join((err or out).strip().splitlines()[-2:])[:300] if rc else ""}
-    save_state(statedir, {"at": int(time.time()), "server": server, "files": manifest(live)})
-    res = {"ok": True, "mode": "pull", "server": server, "source": peer.get("name"), "account": account, "forced": bool(local_changes),
-           "counts": {**counts, "added": len(added), "changed": len(changed), "removed": len(removed), "overwrittenLocal": len(local_changes)},
-           "removed": removed[:MAX_LIST], "reset": reset, "check": consistency(conf, db, live), "seconds": round(time.time() - t0, 1)}
+    save_state(statedir, {"at": int(time.time()), "server": server, "files": manifest(live), "remote": sig})
+    return {"ok": True, "server": server, "forced": bool(local_changes),
+            "counts": {**counts, "added": len(added), "changed": len(changed), "removed": len(removed), "overwrittenLocal": len(local_changes)},
+            "removed": removed[:MAX_LIST], "reset": reset, "check": consistency(conf, db, live)}
+
+
+def cmd_auto(conf, statedir, force=False):
+    """Synchronisation depuis l'émulateur PDC avec le compte machine. Sortie : {"mode": "auto", "state": source|uptodate|copied|conflict|disabled, …}."""
+    t0 = time.time()
+    statedir = H.confined(statedir)
+    os.makedirs(statedir, 0o700, exist_ok=True)
+    out = {"mode": "auto", "ok": True}
+    if os.path.exists(os.path.join(statedir, "auto-disabled")):
+        print(json.dumps({**out, "state": "disabled"})); return
+    lp, db, realm, me, sysvol = ctx(conf)
+    holder = pdc_holder(db)
+    if holder is None:
+        die("détenteur de l'émulateur PDC illisible dans l'annuaire local")
+    if holder == me:
+        # les stratégies s'éditent ici : les autres contrôleurs copient d'ici. L'empreinte locale est notée à chaque passage : si les rôles
+        # partent ailleurs, seuls les fichiers changés depuis le dernier passage compteront comme conflit (pas tout SYSVOL)
+        live = os.path.join(sysvol, realm)
+        save_state(statedir, {"at": int(time.time()), "server": None, "files": manifest(live) if os.path.isdir(live) else {}, "remote": None, "source": True})
+        print(json.dumps({**out, "state": "source", "source": me})); return
+    peer = next((p for p in H.peers(conf) if str(p.get("name", "")).upper() == holder), None)
+    if peer is None or not peer.get("addresses"):
+        die("adresse du contrôleur %s (émulateur PDC) introuvable dans l'annuaire local" % holder)
+    server = peer["addresses"][0]
+    out.update(source=holder, server=server)
+    live = os.path.join(sysvol, realm)
+    before = manifest(live) if os.path.isdir(live) else {}
+    state = load_state(statedir)
+    ref = state["files"] if state else {}
+    local_changes = sorted(p for p in set(before) | set(ref) if before.get(p) != ref.get(p))
+    conn = connect(lp, peer.get("fqdn") or server, realm, None, None, machine=True)
+    sig = remote_signature(conn, realm_dir(conn, realm, server))
+    if state and state.get("remote") == sig and not local_changes and not force:
+        print(json.dumps({**out, "state": "uptodate", "lastCopy": state.get("at")})); return
+    res = transfer(conf, statedir, lp, db, realm, sysvol, conn, server, before, local_changes, sig, guard=not force)
+    if "conflicts" in res:
+        c = res["conflicts"]
+        print(json.dumps({**out, "ok": False, "state": "conflict", "localChanges": c[:MAX_LIST], "localChangesCount": len(c),
+                          "firstPull": state is None}, ensure_ascii=False)); return
+    res.update(out, state="copied", seconds=round(time.time() - t0, 1))
     print(json.dumps(res, ensure_ascii=False))
 
 
@@ -308,8 +412,10 @@ def main():
         cmd_restore(*a[1:])
     elif len(a) == 3 and a[0] == "check":
         cmd_check(*a[1:])
+    elif len(a) in (3, 4) and a[0] == "auto" and (len(a) == 3 or a[3] == "force"):
+        cmd_auto(a[1], a[2], len(a) == 4)
     else:
-        die("usage : samba-sysvol.py pull CONF ÉTAT PULL.JSON MOTDEPASSE | restore CONF ÉTAT | check CONF ÉTAT", 2)
+        die("usage : samba-sysvol.py pull CONF ÉTAT PULL.JSON MOTDEPASSE | auto CONF ÉTAT [force] | restore CONF ÉTAT | check CONF ÉTAT", 2)
 
 
 if __name__ == "__main__":
