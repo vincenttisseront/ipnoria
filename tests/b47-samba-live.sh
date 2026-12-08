@@ -30,7 +30,7 @@ T="$T_TMP"; mkdir -p "$T/gen" "$T/run" "$T/state" "$T/srun" "$T/log" "$T/bin"
 export DDI_LIBDIR="$RFS/usr/local/lib/ddibuntu" DDI_GENERATED_DIR="$T/gen" DDI_RUN_DIR="$T/run" DDI_STATE_DIR="$T/state" DDI_SAMBA_RUNDIR="$T/srun" \
   DDI_SAMBA_LOGDIR="$T/log" DDI_SAMBA_SYSTEMCTL="$T/bin/systemctl" DDI_FW_BIN="$T/bin/fw" DDI_SAMBA_BIND_OPTS="$T/named.conf.options" DDI_SAMBA_IFACE="$IF" \
   DDI_CLUSTER_CONF="$T/cluster.conf" DDI_CLUSTER_CMD="$T/bin/cluster" DDI_SAMBA_LOCK="$T/lock" DDI_ARPING=/nonexistent DDI_SAMBA_PYTHON="$PY" \
-  DDI_CONF_FILE="$T/ddibuntu.conf" DDI_SAMBA_READY_WAIT=90 DDI_SAMBA_HELPER_ROOTS="$T" SMB_CMD
+  DDI_CONF_FILE="$T/ddibuntu.conf" DDI_SAMBA_READY_WAIT=90 DDI_SAMBA_HELPER_ROOTS="$T" DDI_CHRONYD=/nonexistent DDI_CHRONY_CONFD="$T/chrony" SMB_CMD
 SDIR="$T/state/samba"; CONF="$SDIR/etc/smb.conf"
 
 # doublure de systemctl : ExecStartPre (net-up), samba en démon, ExecStopPost (net-down). Le démon ne doit pas hériter du verrou de
@@ -145,6 +145,9 @@ expect_grep "smb.conf : adresse listée (jamais lo)" "^	interfaces = $ADDR\$" "$
 expect_nogrep "smb.conf : pas de « lo »" 'interfaces = .*\blo\b' "$CONF"
 expect_grep "smb.conf : pid propre au contrôleur" "^	pid directory = $T/srun\$" "$CONF"
 expect_grep "smb.conf : redirecteur = adresse principale (BIND d'Ipnoria)" "^	dns forwarder = $MAIN\$" "$CONF"
+expect_eq "chrony absent : heure signée non configurée (état publié), rien écrit" '[false, false]' "$(python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["ntp"]; print(json.dumps([n["chrony"], n["configured"]]))' "$T/run/samba-status.json")"
+check_fail "chrony absent : aucun bloc écrit" test -e "$T/chrony/ipnoria-samba.conf"
+expect_grep "smb.conf : socket de signature NTP déclaré" "ntp signd socket directory = $SDIR/ntp_signd" "$SDIR/etc/smb.conf"
 expect_eq "dossier du domaine : traversée seule (SYSVOL lisible par les comptes du domaine)" 711 "$(stat -c %a "$SDIR")"
 expect_eq "base et secrets du domaine fermés" 700 "$(stat -c %a "$SDIR/private")"
 expect_eq "configuration du contrôleur fermée" 700 "$(stat -c %a "$SDIR/etc")"
@@ -192,7 +195,7 @@ FWX="$RFS/usr/local/sbin/ddibuntu-fw"; export DDI_FW_CONF="$T/fw.conf" DDI_NFT_F
 "$FWX" set SAMBA_ADDR "$ADDR" >/dev/null && "$FWX" set SAMBA_NETS "10.77.5.0/24, 10.20.0.0/16" >/dev/null
 "$FWX" render > "$T/r.nft"
 expect_grep "règle TCP limitée à l'adresse du contrôleur" "ip saddr @samba4 ip daddr $ADDR tcp dport \{ 53, 88, 135, 139, 389, 445, 464, 636, 3268, 3269, 49152-65535 \} accept" "$T/r.nft"
-expect_grep "règle UDP limitée à l'adresse du contrôleur" "ip saddr @samba4 ip daddr $ADDR udp dport \{ 53, 88, 137, 138, 389, 464 \} accept" "$T/r.nft"
+expect_grep "règle UDP (dont NTP 123) limitée à l'adresse du contrôleur" "ip saddr @samba4 ip daddr $ADDR udp dport \{ 53, 88, 123, 137, 138, 389, 464 \} accept" "$T/r.nft"
 if command -v nft >/dev/null; then check "syntaxe nftables" nft -c -f "$T/r.nft"; else note "nft absent : syntaxe non contrôlée"; fi
 check_fail "réseau IPv6 refusé" "$FWX" set SAMBA_NETS "2001:db8::/32"
 check_fail "adresse piégée refusée" "$FWX" set SAMBA_ADDR "10.0.0.1 tcp dport 22 accept"

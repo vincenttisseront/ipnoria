@@ -45,6 +45,11 @@ DDICONF="${DDI_CONF_FILE:-/etc/ddibuntu/ddibuntu.conf}"
 CLCONF="${DDI_CLUSTER_CONF:-/etc/ddibuntu-cluster/cluster.conf}"
 CLUSTER_CMD="${DDI_CLUSTER_CMD:-/usr/local/sbin/ddibuntu-cluster}"
 SERVICE="ddibuntu-samba.service"
+# heure signée (MS-SNTP) servie par chrony aux réseaux clients du contrôleur ; Samba signe chaque réponse par le socket ntp_signd
+CHRONY_CONFD="${DDI_CHRONY_CONFD:-/etc/chrony/conf.d}"
+CHRONY_SNIPPET="$CHRONY_CONFD/ipnoria-samba.conf"
+CHRONYD="${DDI_CHRONYD:-/usr/sbin/chronyd}"
+CHRONY_GROUP="${DDI_CHRONY_GROUP:-_chrony}"
 READY_WAIT="${DDI_SAMBA_READY_WAIT:-90}"              # secondes d'attente du LDAPS après le démarrage
 # Révision du paquet d'Ubuntu 24.04 qui corrige CVE-2026-58221 (avis USN-8621-1) : la version amont (4.19.5) ne bouge pas avec les
 # correctifs rétroportés, seule la révision compte. À relever à chaque avis Ubuntu qui concerne le contrôleur de domaine.
@@ -57,6 +62,7 @@ Usage : ddibuntu-samba <commande>
   request              traite la demande déposée par la console (.samba-request + samba-in/)
   provision DOSSIER    crée un domaine neuf à partir d'un dossier déposé (provision.json, admin.pw)
   join DOSSIER         (B2.1) joint ce nœud au domaine comme contrôleur (join.json, admin.pw : mot de passe du compte d'administration du domaine — Administrator, ou celui de join.json pour un domaine existant —, utilisé puis effacé)
+  removedc DOSSIER     (B2.2) retire de l'annuaire un contrôleur disparu (dernier contrôleur Windows), puis dbcheck --cross-ncs --fix
   sysvol DOSSIER       (B3) copie SYSVOL à sens unique depuis un autre contrôleur du domaine (sysvol.json, admin.pw), retour arrière, contrôle
   fsmo DOSSIER         (B2.1) transfère les sept rôles FSMO vers ce contrôleur (admin.pw)
   maintain             (B2.1) recalcule krb5.conf et le bloc de /etc/hosts depuis l'annuaire, puis publie l'état (minuterie)
@@ -191,9 +197,10 @@ cmd_status() {
     peers="$(timeout 30 "$PY" -I "$HELPER" peers "$CONF" 2>/dev/null || echo null)"
     if [[ "$(svc_state is-active)" = true ]]; then repl="$(timeout 40 env KRB5_CONFIG="$KRB5" "$PY" -I "$HELPER" replication "$CONF" 2>/dev/null || echo null)"; fi
   fi
-  local trash=0
+  local trash=0 ntp='null'
+  provisioned && ntp="$(ntp_state)"
   [[ -d "$TRASH" ]] && trash="$(find "$TRASH" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)"
-  publish samba-status.json "$(I="$installed" V="$version" C="$cve" P="$prov" M="$meta" D="$dir" A="$(svc_state is-active)" E="$(svc_state is-enabled)" U="$up" X="$excl" L1="$l389" L2="$l636" L3="$l88" L4="$l53" T="$trash" R="$(cluster_state)" PE="$peers" RP="$repl" python3 -c '
+  publish samba-status.json "$(I="$installed" V="$version" C="$cve" P="$prov" M="$meta" D="$dir" A="$(svc_state is-active)" E="$(svc_state is-enabled)" U="$up" X="$excl" L1="$l389" L2="$l636" L3="$l88" L4="$l53" T="$trash" R="$(cluster_state)" PE="$peers" RP="$repl" NT="$ntp" python3 -c '
 import json, os, time
 b = lambda k: os.environ[k] == "true"
 def j(k):
@@ -202,7 +209,36 @@ def j(k):
 print(json.dumps({"at": int(time.time()), "installed": b("I"), "version": os.environ["V"][:64], "cveFixed": j("C"), "cveMin": "'"$CVE_MIN"'",
   "provisioned": b("P"), "domain": j("M"), "directory": j("D"), "active": b("A"), "enabled": b("E"), "addressUp": b("U"), "bindExcluded": j("X"),
   "listening": {"ldap": b("L1"), "ldaps": b("L2"), "kerberos": b("L3"), "dns": b("L4")}, "removed": int(os.environ["T"] or 0), "node": os.environ["R"],
-  "peers": (j("PE") or {}).get("peers"), "replication": j("RP")}, ensure_ascii=False))')"
+  "peers": (j("PE") or {}).get("peers"), "replication": j("RP"), "ntp": j("NT")}, ensure_ascii=False))')"
+}
+
+# Heure signée : bloc de chrony (réseaux clients autorisés, socket de signature de Samba) tenu à jour depuis la description du domaine ;
+# chrony n'est redémarré que si le bloc change. Sans chrony (paquet absent), rien n'est écrit : l'état le signale.
+ntp_sync() {
+  [[ -x "$CHRONYD" ]] || return 0
+  local want="" tmp
+  if provisioned; then
+    if getent group "$CHRONY_GROUP" >/dev/null 2>&1; then install -d -m 0750 -o root -g "$CHRONY_GROUP" "$SDIR/ntp_signd"; else install -d -m 0750 "$SDIR/ntp_signd"; fi
+    want="$(printf '# Géré par ddibuntu-samba (Ipnoria) : heure signée (MS-SNTP) pour les postes du domaine hébergé — ne pas modifier.\nntpsigndsocket %s/ntp_signd\n' "$SDIR"; meta_nets | tr ',' '\n' | while IFS= read -r n; do [[ -n "$n" ]] && ddi_norm_net "$n" >/dev/null 2>&1 && printf 'allow %s\n' "$(ddi_norm_net "$n")"; done; true)"
+  fi
+  if [[ -z "$want" ]]; then
+    [[ -e "$CHRONY_SNIPPET" ]] || return 0
+    rm -f "$CHRONY_SNIPPET"
+  else
+    [[ -f "$CHRONY_SNIPPET" && ! -L "$CHRONY_SNIPPET" && "$(cat "$CHRONY_SNIPPET")" = "$want" ]] && return 0
+    install -d -m 0755 "$CHRONY_CONFD"
+    tmp="$(mktemp "$CHRONY_CONFD/.ipnoria-samba.XXXXXX")"; printf '%s\n' "$want" > "$tmp"; chmod 0644 "$tmp"; mv -f "$tmp" "$CHRONY_SNIPPET"
+  fi
+  "$SYSCTL" try-restart chrony.service >/dev/null 2>&1 || true
+  log "heure signée : bloc de chrony $([[ -n "$want" ]] && echo "mis à jour" || echo "retiré")"
+}
+ntp_state() {   # JSON : chrony présent, bloc en place, socket de signature, port 123 sur l'adresse du contrôleur
+  local inst=false conf=false sock=false l123=false addr
+  [[ -x "$CHRONYD" ]] && inst=true
+  [[ -f "$CHRONY_SNIPPET" && ! -L "$CHRONY_SNIPPET" ]] && grep -q "^ntpsigndsocket $SDIR/ntp_signd\$" "$CHRONY_SNIPPET" && conf=true
+  [[ -S "$SDIR/ntp_signd/socket" ]] && sock=true
+  addr="$(meta_get address 2>/dev/null || true)"; [[ -n "$addr" ]] && listening "$addr" 123 udp && l123=true
+  printf '{"chrony": %s, "configured": %s, "signd": %s, "listening": %s}' "$inst" "$conf" "$sock" "$l123"
 }
 
 # ---- Adresse dédiée (appelé par l'unité, sans le verrou : la demande qui démarre le service le détient déjà) ----
@@ -425,9 +461,25 @@ cmd_fsmo() {   # $1 = dossier (admin.pw) : les sept rôles vers CE contrôleur
   printf 'Rôles FSMO transférés vers %s : %s' "$(meta_get dc)" "$(printf '%s' "$out" | grep -c 'successful') rôle(s) transféré(s), les autres étaient déjà ici"
 }
 
+# Dernier contrôleur Windows : il ne se rétrograde pas proprement (il cherche un autre hôte de ses partitions DNS, et Samba ne s'annonce pas
+# comme tel) ; après sa rétrogradation forcée ou son arrêt définitif, ses références sont retirées ICI, puis dbcheck répare l'annuaire.
+cmd_removedc() {   # $1 = dossier (removedc.json : {"name": "<nom NetBIOS du contrôleur disparu>"})
+  provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
+  local d="${1:-}" out rc=0; [[ -d "$d" && ! -L "$d" && -f "$d/removedc.json" && ! -L "$d/removedc.json" ]] || ddi_die "demande de retrait non déposée"
+  out="$(timeout 600 "$PY" -I "$HELPER" remove-dead "$CONF" "$d/removedc.json" 2>&1)" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then ddi_die "$(printf '%s' "$out" | grep -v '^INFO' | tail -n 2 | tr '\n' ' ')"; fi
+  out="$(printf '%s\n' "$out" | tail -n 1)"
+  cmd_sync restart >/dev/null 2>&1 || true   # krb5.conf et /etc/hosts sans le contrôleur retiré
+  printf '%s' "$out" | python3 -c '
+import json, sys
+d = json.load(sys.stdin); k = d["dbcheck"]
+print("Contrôleur %s retiré de l\u2019annuaire ; dbcheck : %s erreur(s) réparée(s), %s restante(s) sur %s objet(s)." % (d["removed"], k["fixed"], k["remaining"], k["checked"]))'
+}
+
 cmd_maintain() {   # minuterie : pairs, références de réplication, puis état ; jamais d'attente longue derrière une demande de la console
   provisioned || { cmd_status; return 0; }
   sysvol_traverse
+  ntp_sync
   local m; m="$(cmd_sync restart)"
   # deux contrôleurs ou plus, mais moins de références « repsTo » que de partitions : réplication initiale rejouée avec chaque pair
   if [[ "$(svc_state is-active)" = true ]]; then
@@ -607,7 +659,7 @@ cmd_uninstall() {   # $1 = dossier (confirm.json)
 }
 
 # ---- Demande de la console (sans privilège) : revalidée ici en totalité ----
-# Format : {"action":"provision"|"join"|"fsmo"|"start"|"stop"|"status"|"nets"|"uninstall"|"import"|"sysvol"} ; fichiers dans samba-in/ selon l'action
+# Format : {"action":"provision"|"join"|"fsmo"|"start"|"stop"|"status"|"nets"|"uninstall"|"import"|"sysvol"|"removedc"} ; fichiers dans samba-in/ selon l'action
 cmd_request() {
   IN_REQUEST=1
   local rq="$GEN/.samba-request" ind="$GEN/samba-in" raw="" action="" out="" rc=0 ok=false why=""
@@ -618,11 +670,11 @@ cmd_request() {
 import json, os
 try: d = json.loads(os.environ["RAW"])
 except Exception: raise SystemExit(0)
-if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "join", "fsmo", "start", "stop", "status", "nets", "uninstall", "import", "sysvol"): print(d["action"])
+if isinstance(d, dict) and set(d) == {"action"} and d.get("action") in ("provision", "join", "fsmo", "start", "stop", "status", "nets", "uninstall", "import", "sysvol", "removedc"): print(d["action"])
 PY
 )"
   [[ -d "$ind" && ! -L "$ind" ]] || ind=""
-  case "$action" in provision|join|fsmo|start|nets|uninstall|import|sysvol) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
+  case "$action" in provision|join|fsmo|start|nets|uninstall|import|sysvol|removedc) why="$(node_refusal)" || { out="$why"; rc=1; } ;; esac
   [[ "$rc" -ne 0 ]] || case "$action" in
     provision) if [[ -n "$ind" ]]; then out="$( ( cmd_provision "$ind" ) 2>&1)" || rc=$?; else out="dossier de provisionnement non déposé"; rc=1; fi ;;
     join) if [[ -n "$ind" ]]; then out="$( ( cmd_join "$ind" ) 2>&1)" || rc=$?; else out="dossier de jonction non déposé"; rc=1; fi ;;
@@ -633,6 +685,7 @@ PY
     uninstall) if [[ -n "$ind" ]]; then out="$( ( cmd_uninstall "$ind" ) 2>&1)" || rc=$?; else out="confirmation non déposée"; rc=1; fi ;;
     import) if [[ -n "$ind" ]]; then out="$( ( cmd_import "$ind" ) 2>&1)" || rc=$?; else out="plan de reprise non déposé"; rc=1; fi ;;
     sysvol) if [[ -n "$ind" ]]; then out="$( ( cmd_sysvol "$ind" ) 2>&1)" || rc=$?; else out="demande SYSVOL non déposée"; rc=1; fi ;;
+    removedc) if [[ -n "$ind" ]]; then out="$( ( cmd_removedc "$ind" ) 2>&1)" || rc=$?; else out="demande de retrait non déposée"; rc=1; fi ;;
     status) out="état publié" ;;
     *) out="demande invalide"; rc=1 ;;
   esac
@@ -644,6 +697,7 @@ PY
   [[ "$rc" -eq 0 ]] && ok=true
   out="$(printf '%s' "$out" | tr '\n\r' '  ' | sed -e 's/ddibuntu-samba: //g' -e 's/ddibuntu: //g' -e 's/samba-helper: //g')"
   log "demande de la console (${action:-invalide}) : ${out:-ok}"
+  ntp_sync || true   # domaine créé, rejoint, réseaux changés ou désinstallé : bloc de chrony suivi
   publish_result "${action:-invalide}" "$ok" "$out"
   purge_trash
   cmd_status || true
@@ -670,6 +724,7 @@ case "$cmd" in
   fsmo) cmd_fsmo "${1:-}"; echo; cmd_status ;;
   import) cmd_import "${1:-}"; echo ;;
   sysvol) cmd_sysvol "${1:-}"; echo ;;
+  removedc) cmd_removedc "${1:-}"; echo; cmd_status ;;
   maintain) cmd_maintain ;;
   status) cmd_status ;;
   request) cmd_request ;;

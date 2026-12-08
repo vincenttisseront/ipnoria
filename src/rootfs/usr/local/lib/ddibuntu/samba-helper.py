@@ -294,6 +294,9 @@ def render_conf(meta, sdir, rundir, logdir, forwarder):
         "\tlog file = %s/samba.log" % logdir,
         "\tmax log size = 10000",
         "\tidmap_ldb:use rfc2307 = yes",
+        # heure signée (MS-SNTP) : chrony fait signer ses réponses par Samba avec la clé du compte machine du poste (sans quoi Windows
+        # refuse l'heure du contrôleur) ; dossier root:_chrony 0750 créé par ddibuntu-samba
+        "\tntp signd socket directory = %s/ntp_signd" % sdir,
         "\ttls enabled = yes",
         # enregistrements DNS du contrôleur publiés par RPC auprès de lui-même : par défaut samba_dnsupdate cherche le serveur primaire de la
         # zone par le résolveur de l'appliance, qui ne connaît pas le domaine, et échoue sans bruit (vu au labo sur le second contrôleur)
@@ -407,6 +410,43 @@ def fsmo_transfer(conf, pw, address):
     rc, out, err = samba_tool(["fsmo", "transfer", "--role=all", "-s", conf, "-H", "ldap://" + address, "--username=" + account_of(conf), "--password=" + pw])  # NOSONAR : voir ci-dessus
     sys.stdout.write("\n".join([l for l in (out + err).replace(pw, "***").splitlines() if l.strip()][-8:]) + "\n")
     return rc
+
+
+DEADNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,14}$")
+
+
+def remove_dead(conf, path):
+    """Retire de l'annuaire LOCAL toutes les références à un contrôleur disparu (le dernier contrôleur Windows, rétrogradé de force ou
+    éteint pour de bon), puis répare les références croisées entre partitions. Base locale ouverte par root : aucun compte ni mot de passe ;
+    les suppressions se répliquent vers les autres contrôleurs. Refus : nom inconnu de l'annuaire, ce contrôleur lui-même, ou contrôleur qui
+    détient encore un rôle (les transférer d'abord, tant qu'il répond)."""
+    d = load_json(path)
+    if set(d) != {"name"} or not isinstance(d["name"], str) or not DEADNAME.match(d["name"]):
+        die("nom du contrôleur à retirer invalide")
+    name = d["name"].upper()
+    info = directory(conf)
+    if name == info["me"]:
+        die("%s est ce contrôleur lui-même : utiliser la désinstallation" % name)
+    if name not in [x.upper() for x in info["dcs"]]:
+        die("%s n'est pas un contrôleur de ce domaine (annuaire local)" % name)
+    held = sorted(k for k, v in info["fsmo"].items() if isinstance(v, str) and v.upper() == name)
+    if held:
+        die("%s détient encore des rôles (%s) : les transférer vers un contrôleur d'Ipnoria avant de le retirer" % (name, ", ".join(held)))
+    lp, db = _samdb(conf)
+    url = os.path.join(lp.get("private dir"), "sam.ldb")
+    rc, out, err = samba_tool(["domain", "demote", "--remove-other-dead-server=" + name, "-s", conf, "-H", url])
+    if rc:
+        die("retrait de %s refusé : %s" % (name, " ".join((err or out).strip().splitlines()[-2:])[:300]))
+    def check(fix):
+        args = ["dbcheck", "--cross-ncs", "-s", conf, "-H", url] + (["--fix", "--yes"] if fix else [])
+        rc2, o, e = samba_tool(args)
+        m = re.search(r"Checked (\d+) objects \((\d+) errors\)", o + e)
+        return {"checked": int(m.group(1)) if m else None, "errors": int(m.group(2)) if m else None, "rc": rc2}
+    fixed = check(True)
+    after = check(False)
+    left = [x.upper() for x in directory(conf)["dcs"]]
+    print(json.dumps({"removed": name, "gone": name not in left, "dbcheck": {"fixed": fixed["errors"], "checked": after["checked"], "remaining": after["errors"]}}, sort_keys=True))
+    return 0 if name not in left else 1
 
 
 def _samdb(conf):
@@ -722,6 +762,8 @@ def main():
         print(reps_to(a[0]))
     elif cmd == "kcc" and len(a) in (1, 2):
         sys.exit(kcc(a[0], (norm_realm(a[1]) or die("serveur invalide")) if len(a) == 2 else None))
+    elif cmd == "remove-dead" and len(a) == 2:
+        sys.exit(remove_dead(a[0], a[1]))
     elif cmd == "directory" and len(a) == 1:
         print(json.dumps(directory(a[0]), sort_keys=True))
     elif cmd == "listen-excluded" and len(a) == 2:

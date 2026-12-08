@@ -128,6 +128,10 @@ describe('B3 — parseSambaSysvol (résultat de root relu comme hostile)', () =>
 })
 
 describe('parseSambaStatus', () => {
+  it('heure signée : booléens stricts, absente → null', () => {
+    expect(s.parseSambaStatus(JSON.stringify({ at: 1, ntp: { chrony: true, configured: 'true', signd: 1, listening: true, extra: 'x' } }))!.ntp).toEqual({ chrony: true, configured: false, signd: false, listening: true })
+    expect(s.parseSambaStatus(JSON.stringify({ at: 1 }))!.ntp).toBeNull()
+  })
   it('relit un état normal', () => {
     const st = s.parseSambaStatus(JSON.stringify({ at: 1, installed: true, version: '2:4.19.5+dfsg-4ubuntu9.9', cveFixed: true, cveMin: '2:4.19.5+dfsg-4ubuntu9.7', provisioned: true,
       domain: { realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: ['10.77.5.0/24'], level: '2016', iface: 'eth0', at: 5 },

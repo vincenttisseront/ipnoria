@@ -45,8 +45,8 @@ Décision du 2026-12-08 : la migration se fait **dans le domaine actuel**, pas v
 **Ce qu'il faut savoir avant l'essai contre Windows (rien de cela n'est vérifié contre un contrôleur Windows ici) :**
 - **Niveau 2016** : Samba 4.19 annonce le niveau 2016 avec l'option ci-dessus, mais ne le met en œuvre qu'en partie (documenté comme expérimental par les développeurs de Samba). Essayer sur un premier contrôleur, vérifier la réplication et garder les contrôleurs Windows tant que tout n'est pas vérifié.
 - **SYSVOL** : Windows le réplique par DFS-R, que Samba ne parle pas : carte SYSVOL (B3a, ci-dessous), copie à sens unique depuis un contrôleur Windows puis `samba-tool ntacl sysvolreset`.
-- **Heure** : le contrôleur qui détient l'émulateur PDC doit servir un NTP signé (`ntp signd socket directory`, chrony `ntpsigndsocket`) (à venir).
-- **Dernier contrôleur Windows** : il ne se retire pas proprement (il cherche un autre hôte de ses partitions DNS, et Samba ne s'annonce pas comme tel) : rétrogradation forcée côté Windows, puis `samba-tool domain demote --remove-other-dead-server=<nom>` et `samba-tool dbcheck --cross-ncs --fix` depuis Ipnoria (à venir).
+- **Heure** : les postes demandent l'heure au contrôleur et exigent une réponse signée (voir « Heure signée » ci-dessous).
+- **Dernier contrôleur Windows** : il ne se retire pas proprement (il cherche un autre hôte de ses partitions DNS, et Samba ne s'annonce pas comme tel) : rétrogradation forcée côté Windows (ou arrêt définitif), puis **Retirer (disparu)** dans la carte de réplication (voir ci-dessous).
 - **AD CS** : retirer l'autorité de son serveur avant de rétrograder ce contrôleur.
 - Le nom du contrôleur ne doit pas se résoudre en `127.0.0.1` (Ipnoria pose le bloc géré de `/etc/hosts`).
 
@@ -65,6 +65,26 @@ Windows réplique SYSVOL (stratégies de groupe, scripts) par DFS-R, que Samba n
 **Deux défauts trouvés en l'essayant (corrigés)** : (1) `winbindd socket directory` ne déplace que le socket du serveur ; les clients (smbd compris) le cherchent toujours à `/run/samba/winbindd`, si bien que **toute session SMB échouait** (`NT_STATUS_INTERNAL_ERROR` : GPO et scripts illisibles par les postes). L'option n'est plus écrite ; l'unité crée `/run/samba`. (2) SYSVOL est sous le dossier du contrôleur, fermé (0700) : smbd ouvre les fichiers sous l'identité de l'utilisateur, et **seul Administrator** (associé à root) passait. Le dossier du contrôleur et `state/` sont maintenant en **traversée seule (0711)** à chaque démarrage et à chaque entretien ; `private/`, `etc/` et les bases restent fermés.
 
 **Un seul winbindd par machine** : le winbindd de RADIUS (PEAP-MSCHAPv2, membre du domaine) utiliserait aussi `/run/samba`, et smbd lui demanderait les identités (droits de fichiers faux). Root refuse donc de créer, joindre ou démarrer un contrôleur sur un nœud où la vérification des mots de passe de RADIUS est configurée (`Conflicts=` dans l'unité en filet). Faire passer RADIUS par le winbindd du contrôleur hébergé reste à faire.
+
+## Retrait d'un contrôleur disparu (dernier contrôleur Windows)
+
+Carte de réplication → « Retirer *NOM* (disparu) », pour un contrôleur du domaine qui n'est pas à Ipnoria, **une fois rétrogradé de force ou éteint pour de bon**. Confirmation par la saisie de son nom.
+
+- Refus (console et root) : contrôleur d'Ipnoria (utiliser sa désinstallation), nom absent de l'annuaire local, contrôleur qui **détient encore un rôle FSMO** (les transférer vers Ipnoria tant qu'il répond).
+- Root : `samba-tool domain demote --remove-other-dead-server=<nom>` sur la **base locale** (aucun compte, aucun mot de passe), puis `samba-tool dbcheck --cross-ncs --fix --yes` et un second `dbcheck` sans réparation pour le compte des erreurs restantes. Les suppressions se répliquent vers les autres contrôleurs ; `krb5.conf` et `/etc/hosts` sont recalculés.
+- Les enregistrements DNS du contrôleur retiré sont marqués supprimés (`dNSTombstoned`), comme le fait AD ; le nettoyage les purge plus tard.
+- Un contrôleur ainsi retiré ne doit **jamais** être rallumé tel quel.
+
+## Heure signée (MS-SNTP)
+
+Les postes Windows d'un domaine prennent l'heure sur un contrôleur et **refusent une réponse non signée** (signature = MD5 de la clé du compte machine du poste et du paquet NTP). Kerberos exige des horloges proches : sans cela, les ouvertures de session finissent par échouer.
+
+- `chrony` est installé sur l'appliance (il **remplace `systemd-timesyncd`**, les deux paquets sont en conflit) et reste le client de temps de la machine, avec les mêmes sources par défaut.
+- Sur un nœud qui héberge un contrôleur, root écrit `/etc/chrony/conf.d/ipnoria-samba.conf` : `ntpsigndsocket /var/lib/ddibuntu/samba/ntp_signd` et un `allow` par réseau client du contrôleur ; le dossier du socket est `root:_chrony` 0750. Le bloc suit les réseaux (entretien toutes les 2 minutes et après chaque demande) et disparaît à la désinstallation ; chrony n'est redémarré que s'il change.
+- `smb.conf` déclare `ntp signd socket directory` ; Samba signe chaque réponse que chrony lui transmet. Le pare-feu ouvre UDP 123 sur l'adresse du contrôleur aux seuls réseaux clients.
+- L'état publie : chrony présent, bloc en place, socket de signature, port 123 écouté ; la carte du contrôleur l'affiche (« Heure des postes »).
+- **Vérifié au banc** (`b48`) : la réponse signée par Samba se vérifie avec le mot de passe réel d'un compte de poste, pas avec un autre ; un compte inexistant est refusé. **Non vérifié** : chrony lui-même (absent du banc) et un poste Windows.
+- Le contrôleur qui détient l'émulateur PDC doit avoir une bonne source de temps (celle de chrony, ou à régler) : c'est la référence du domaine une fois les rôles transférés.
 
 ## Contrôles de root avant tout démarrage
 

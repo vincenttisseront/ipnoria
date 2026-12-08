@@ -363,3 +363,25 @@ describe('B3 — SYSVOL copié depuis un contrôleur Windows', () => {
     for (const c of ['samba_sysvol_pdc_here', 'samba_sysvol_server', 'samba_sysvol_server_ours']) { expect(fr[`err.${c}`], c).toBeTruthy(); expect(en[`err.${c}`], c).toBeTruthy() }
   })
 })
+
+describe('B2.2 — retrait d\'un contrôleur disparu (dernier contrôleur Windows)', () => {
+  it('confirmé par son nom ; refusé pour un contrôleur d\'Ipnoria, un nom inconnu ou un détenteur de rôle ; aucun mot de passe', async () => {
+    provisioned({ directory: { fsmo: { pdc: 'DC1', rid: 'WIN1' }, dcs: ['DC1', 'WIN1', 'WIN2'], me: 'DC1' } })
+    for (const bad of [{ name: 'WIN2' }, { name: 'WIN2', confirm: 'WIN2', password: 'x' }, { name: 'WIN 2', confirm: 'WIN 2' }]) code(await admin.post('/api/samba/removedc', bad), 400, 'validation')
+    code(await admin.post('/api/samba/removedc', { name: 'WIN2', confirm: 'WIN1' }), 400, 'samba_confirm_mismatch')
+    code(await admin.post('/api/samba/removedc', { name: 'dc1', confirm: 'DC1' }), 409, 'samba_removedc_ours')
+    code(await admin.post('/api/samba/removedc', { name: 'WIN9', confirm: 'WIN9' }), 409, 'samba_removedc_unknown')
+    code(await admin.post('/api/samba/removedc', { name: 'WIN1', confirm: 'win1' }), 409, 'samba_removedc_roles')
+    for (const c of [viewer, oper]) code(await c.post('/api/samba/removedc', { name: 'WIN2', confirm: 'WIN2' }), 403, 'forbidden')
+    expect(existsSync(REQ)).toBe(false)
+    const r = await admin.post('/api/samba/removedc', { name: 'win2', confirm: 'WIN2' })
+    expect(r.status, r.text).toBe(200)
+    expect(JSON.parse(readFileSync(REQ, 'utf8'))).toEqual({ action: 'removedc' })
+    expect(JSON.parse(readFileSync(join(IN, 'removedc.json'), 'utf8'))).toEqual({ name: 'WIN2' }); expect(existsSync(join(IN, 'admin.pw'))).toBe(false)
+    expect((await rows("select detail from audit_log where action = 'samba_removedc' order by id desc limit 1"))[0].detail).toEqual({ name: 'WIN2' })
+    rootDone()
+    const src = readFileSync(join(__dirname, '../server/utils/router.ts'), 'utf8'); expect(src).toContain("'/samba/removedc'")
+    const fr = (await import('../app/i18n/fr')).default as Record<string, string>, en = (await import('../app/i18n/en')).default as Record<string, string>
+    for (const c of ['samba_removedc_ours', 'samba_removedc_unknown', 'samba_removedc_roles']) { expect(fr[`err.${c}`], c).toBeTruthy(); expect(en[`err.${c}`], c).toBeTruthy() }
+  })
+})

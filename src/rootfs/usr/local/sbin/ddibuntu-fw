@@ -137,7 +137,7 @@ fw_render() {
   if [ -n "$pk4" ]; then ep4="    elements = { $pk4 }"; r_pki="    ip saddr @pki4 tcp dport 8080 accept"; fi
   if [ -n "$pk6" ]; then ep6="    elements = { $pk6 }"; r_pki="${r_pki:+$r_pki$'\n'}    ip6 saddr @pki6 tcp dport 8080 accept"; fi
   # ports du contrôleur de domaine : DNS, Kerberos, RPC (135 et la plage dynamique), NetBIOS, LDAP(S), SMB, kpasswd, catalogue global
-  if [ -n "$sb" ]; then es="    elements = { ${sb%%|*} }"; r_samba="    ip saddr @samba4 ip daddr ${sb##*|} tcp dport { 53, 88, 135, 139, 389, 445, 464, 636, 3268, 3269, 49152-65535 } accept"$'\n'"    ip saddr @samba4 ip daddr ${sb##*|} udp dport { 53, 88, 137, 138, 389, 464 } accept"; fi
+  if [ -n "$sb" ]; then es="    elements = { ${sb%%|*} }"; r_samba="    ip saddr @samba4 ip daddr ${sb##*|} tcp dport { 53, 88, 135, 139, 389, 445, 464, 636, 3268, 3269, 49152-65535 } accept"$'\n'"    ip saddr @samba4 ip daddr ${sb##*|} udp dport { 53, 88, 123, 137, 138, 389, 464 } accept"; fi
   if [ -n "$cp" ]; then ec="    elements = { $cp }"; r_cluster="    ip saddr @cluster4 tcp dport { 2379, 2380, 5432, 8000, 8008 } accept"$'\n'"    ip saddr @cluster4 ip protocol 112 accept"; fi
   at="$(fw_ports "$ADMIN_TCP")" || return 1
   ot="$(fw_ports "$OPEN_TCP")" || return 1

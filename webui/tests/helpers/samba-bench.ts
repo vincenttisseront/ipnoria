@@ -91,7 +91,7 @@ print('yes' if len(r) and md4_hash_blob(sys.argv[4].encode('utf-16-le')) == byte
   get rootEnv() {
     const T = this.TMP
     return { ...process.env, DDI_LIBDIR: join(ROOT, 'src/rootfs/usr/local/lib/ddibuntu'), DDI_GENERATED_DIR: this.GEN, DDI_RUN_DIR: this.RUN, DDI_STATE_DIR: this.STATE,
-      DDI_SAMBA_RUNDIR: join(T, 'srun'), DDI_SAMBA_LOGDIR: join(T, 'slog'), DDI_SAMBA_SYSTEMCTL: join(T, 'bin/systemctl'), DDI_FW_BIN: join(T, 'bin/fw'),
+      DDI_SAMBA_RUNDIR: join(T, 'srun'), DDI_SAMBA_LOGDIR: join(T, 'slog'), DDI_SAMBA_SYSTEMCTL: join(T, 'bin/systemctl'), DDI_CHRONYD: '/nonexistent', DDI_CHRONY_CONFD: join(T, 'chrony'), DDI_FW_BIN: join(T, 'bin/fw'),
       DDI_SAMBA_BIND_OPTS: join(T, 'named.conf.options'), DDI_CLUSTER_CONF: join(T, 'cluster.conf'), DDI_SAMBA_LOCK: join(T, 'lock'), DDI_SAMBA_PYTHON: PY,
       DDI_CONF_FILE: join(T, 'ddibuntu.conf'), DDI_SAMBA_HELPER_ROOTS: T }
   }

@@ -51,12 +51,12 @@ on() {   # $1 = nœud, puis la commande, avec l'environnement de ce nœud
     DDI_SAMBA_LOGDIR="$D/log" DDI_SAMBA_SYSTEMCTL="$D/bin/systemctl" DDI_FW_BIN="$D/bin/fw" DDI_SAMBA_BIND_OPTS="$D/named.conf.options" DDI_SAMBA_IFACE=lo \
     DDI_CLUSTER_CONF="$D/cluster.conf" DDI_SAMBA_LOCK="$D/lock" DDI_ARPING=/nonexistent DDI_SAMBA_PYTHON="$PY" DDI_CONF_FILE="$D/ddibuntu.conf" \
     DDI_SAMBA_READY_WAIT=90 DDI_SAMBA_HELPER_ROOTS="$D" SMB_CMD="$SMB_CMD" \
-    DDI_SAMBA_TEST_WINBIND_DIR="$([[ "$n" = n2 ]] && printf '%s' "$D/srun/winbindd")" "$@"
+    DDI_SAMBA_TEST_WINBIND_DIR="$([[ "$n" = n2 ]] && printf '%s' "$D/srun/winbindd")" DDI_CHRONYD=/bin/true DDI_CHRONY_CONFD="$D/chrony" "$@"
 }
 cleanup() {
   for n in n1 n2; do on "$n" "$T/$n/bin/systemctl" disable --now ddibuntu-samba.service >/dev/null 2>&1; done
   cp "$T/hosts.orig" /etc/hosts; cp "$T/resolv.orig" /etc/resolv.conf
-  ip addr del "$MAIN/24" dev lo >/dev/null 2>&1; ip addr del "$A1/32" dev lo >/dev/null 2>&1; ip addr del "$A2/32" dev lo >/dev/null 2>&1; rm -rf "$T_TMP"
+  ip addr del "$MAIN/24" dev lo >/dev/null 2>&1; ip addr del "$A1/32" dev lo >/dev/null 2>&1; ip addr del "$A2/32" dev lo >/dev/null 2>&1; ip addr del 10.77.7.52/32 dev lo >/dev/null 2>&1; rm -rf "$T_TMP"
 }
 trap cleanup EXIT; trap "exit 143" INT TERM   # une interruption restaure aussi /etc/hosts et /etc/resolv.conf
 
@@ -187,10 +187,47 @@ expect_eq "poste vu joint" "True" "$(python3 -c 'import json,sys; print([x for x
 stage_pc 'Otp-Autre-Mdp-Kx7m-99'; expect_eq "poste joint : nouvelle préparation refusée" "already_joined" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["results"][0].get("error"))' "$T/n1/run/samba-computers.json")"
 if printf '%s\n' "$NEWPW" | KRB5_CONFIG="$KC" KRB5CCNAME="$CC" kinit "PC-ESSAI\$@${REALM^^}" >/dev/null 2>&1; then ok "relation du poste intacte (son mot de passe vaut toujours)"; else ko "relation du poste cassée"; fi
 
+echo "== heure signée (MS-SNTP) : bloc de chrony et signature par Samba (client du socket ntp_signd, comme chrony)"
+on n1 "$SMB_CMD" maintain >/dev/null 2>&1
+expect_grep "bloc chrony : socket de signature du contrôleur" "^ntpsigndsocket $T/n1/state/samba/ntp_signd\$" "$T/n1/chrony/ipnoria-samba.conf"
+expect_grep "bloc chrony : réseaux clients autorisés" '^allow 10\.77\.7\.0/24$' "$T/n1/chrony/ipnoria-samba.conf"
+expect_grep "smb.conf : dossier du socket de signature" "ntp signd socket directory = $T/n1/state/samba/ntp_signd" "$T/n1/state/samba/etc/smb.conf"
+expect_eq "dossier du socket fermé aux autres (0750)" 750 "$(stat -c %a "$T/n1/state/samba/ntp_signd")"
+expect_eq "état : heure signée configurée, socket présent" '[true, true]' "$(python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["ntp"]; print(json.dumps([n["configured"], n["signd"]]))' "$T/n1/run/samba-status.json")"
+RID="$(ldbsearch -H "$T/n1/state/samba/private/sam.ldb" '(sAMAccountName=PC-ESSAI$)' objectSid 2>/dev/null | sed -n 's/^objectSid: .*-\([0-9]*\)$/\1/p')"
+signd() {   # $1 = RID, $2 = mot de passe attendu → « ok » si la réponse est signée avec la clé de ce compte (MD5(NTOWF || 48 octets NTP))
+  "$PY" - "$T/n1/state/samba/ntp_signd/socket" "$1" "$2" <<'PYEOF'
+import hashlib, socket, struct, sys
+from samba.crypto import md4_hash_blob
+path, rid, pw = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+ntp = bytes([0x23]) + bytes(47)                                    # requête NTP v4 client, 48 octets
+body = struct.pack(">IIH", 0, 0, 7) + b"\0\0" + struct.pack("<I", rid) + ntp   # chrony envoie sa réponse NTP (48 octets) ; Samba y ajoute clé et empreinte
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(10); s.connect(path)
+s.sendall(struct.pack(">I", len(body)) + body)
+def rd(n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c: raise SystemExit("fermé")
+        b += c
+    return b
+n = struct.unpack(">I", rd(4))[0]; r = rd(n)
+op = struct.unpack(">I", r[4:8])[0]
+if op != 3: print("refus op=%d" % op); raise SystemExit(0)
+pkt = r[-68:]; keyid = struct.unpack("<I", pkt[48:52])[0]
+want = hashlib.md5(md4_hash_blob(pw.encode("utf-16-le")) + pkt[:48]).digest()
+print("ok" if keyid == rid and pkt[52:] == want else "signature fausse")
+PYEOF
+}
+[[ -n "$RID" ]] && ok "RID du poste : $RID" || ko "RID du poste introuvable"
+expect_eq "réponse NTP signée avec la clé du compte machine du poste" ok "$(signd "$RID" "$NEWPW" 2>&1 | tail -n 1)"
+expect_eq "un autre mot de passe ne vérifie pas la signature" "signature fausse" "$(signd "$RID" 'Autre-Mot-De-Passe-1' 2>&1 | tail -n 1)"
+expect_grep "compte inexistant : signature refusée par Samba" '^(refus|fermé)' <(signd 999999 x 2>&1 | tail -n 1)
+
 echo "== SYSVOL (B3) : copie à sens unique du nœud 1 (source, comme un contrôleur Windows) vers le nœud 2"
 SV1="$T/n1/state/samba/state/sysvol/$REALM"; SV2="$T/n2/state/samba/state/sysvol/$REALM"
 SAM gpo create "GPO-Essai-Sysvol" -H "ldap://$A1" -s "$T/n1/state/samba/etc/smb.conf" -U Administrator --password="$PW" > "$T/gpo-create.log" 2>&1 || note "gpo create : $(tail -n 3 "$T/gpo-create.log" | tr '\n' ' ')"
-GPO="$(ls "$SV1/Policies" | grep -iv '31B2F340\|6AC1786C' | head -n1)"
+GPO=""; for g in "$SV1/Policies"/*; do g="${g##*/}"; case "${g^^}" in *31B2F340*|*6AC1786C*) ;; *) GPO="$g"; break ;; esac; done
 [[ -n "$GPO" ]] && ok "stratégie de test créée sur le nœud 1 ($GPO)" || ko "stratégie de test absente du SYSVOL du nœud 1"
 # l'objet de la stratégie doit être répliqué : sysvolcheck et la comparaison ne voient que les stratégies connues de l'annuaire local
 for _ in $(seq 1 60); do ldbsearch -H "$T/n2/state/samba/private/sam.ldb" "(cn=$GPO)" dn 2>/dev/null | grep -q '^dn:' && break; sleep 1; done
@@ -240,6 +277,30 @@ expect_grep "retour arrière" '^ok sysvol Copie précédente de SYSVOL remise' <
 check "retour arrière : logon.cmd revenu" test -f "$SV2/scripts/logon.cmd"
 check_fail "dépôt (mot de passe) effacé" test -e "$T/n2/gen/samba-in"
 
+echo "== contrôleur disparu (B2.2) : DC3 joint puis jamais démarré, retiré de l'annuaire depuis le nœud 2"
+ip addr add 10.77.7.52/32 dev lo 2>/dev/null || true
+KRB5_CONFIG="$T/n1/state/samba/etc/krb5.conf" SAM domain join "$REALM" DC --server="$A1" -U Administrator --password="$PW" --targetdir="$T/n3" \
+  --option="netbios name = DC3" --option="interfaces = 10.77.7.52" --option="bind interfaces only = yes" --option="ad dc functional level = 2016" \
+  --option="pid directory = $T/n3" --dns-backend=SAMBA_INTERNAL > "$T/dc3-join.log" 2>&1 || note "jonction de DC3 : $(tail -n 2 "$T/dc3-join.log" | tr '\n' ' ')"
+ip addr del 10.77.7.52/32 dev lo 2>/dev/null || true
+dcs2() { on n2 "$SMB_CMD" status >/dev/null 2>&1; st n2 directory.dcs; }
+for _ in $(seq 1 60); do dcs2 | grep -q DC3 && break; sleep 2; done
+expect_grep "DC3 connu du nœud 2 (répliqué)" 'DC3' <(dcs2)
+RD() { rm -rf "$T/n2/gen/samba-in"; mkdir -p "$T/n2/gen/samba-in"; printf '%s' "$1" > "$T/n2/gen/samba-in/removedc.json"; request n2 removedc; }
+RD '{"name":"DC2"}'; expect_grep "retrait de ce contrôleur lui-même refusé" '^ko removedc .*lui-même' <(res n2)
+RD '{"name":"DC1"}'; expect_grep "contrôleur qui détient des rôles : refusé" '^ko removedc .*détient encore des rôles' <(res n2)
+RD '{"name":"DC9"}'; expect_grep "nom inconnu de l'annuaire : refusé" "^ko removedc .*n'est pas un contrôleur" <(res n2)
+RD '{"name":"DC3;id"}'; expect_grep "nom piégé : refusé" '^ko removedc .*invalide' <(res n2)
+RD '{"name":"DC3","x":1}'; expect_grep "champ inattendu : refusé" '^ko removedc .*invalide' <(res n2)
+RD '{"name":"DC3"}'
+expect_grep "DC3 retiré, dbcheck lancé" "^ok removedc Contrôleur DC3 retiré de l.annuaire ; dbcheck" <(res n2)
+expect_grep "dbcheck : aucune erreur restante" ', 0 restante\(s\)' <(res n2)
+expect_nogrep "DC3 absent de l'annuaire du nœud 2" 'DC3' <(dcs2)
+# un enregistrement DNS d'AD supprimé reste « tombstoned » jusqu'au nettoyage : aucun enregistrement VIVANT ne doit rester
+expect_eq "enregistrement DNS de dc3 retiré (aucun vivant)" 0 "$(ldbsearch -H "$T/n2/state/samba/private/sam.ldb" --cross-ncs -b "DC=DomainDnsZones,DC=lab2,DC=example,DC=test" '(&(name=dc3)(!(dNSTombstoned=TRUE)))' dn 2>/dev/null | grep -c '^dn:')"
+for _ in $(seq 1 60); do on n1 "$SMB_CMD" status >/dev/null 2>&1; st n1 directory.dcs | grep -q DC3 || break; sleep 2; done
+expect_nogrep "retrait répliqué vers le nœud 1" 'DC3' <(st n1 directory.dcs)
+
 echo "== rôles FSMO vers le nœud 2"
 rm -rf "$T/n2/gen/samba-in"; mkdir -p "$T/n2/gen/samba-in"; printf '%s' "mauvais-$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
 expect_grep "mauvais mot de passe : transfert refusé" '^ko fsmo' <(res n2)
@@ -254,6 +315,7 @@ mkdir -p "$T/n1/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n1/g
 expect_grep "sans mot de passe : refus (d'autres contrôleurs existent)" "^ko uninstall .*mot de passe du compte d'administration du domaine" <(res n1)
 mkdir -p "$T/n1/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n1/gen/samba-in/confirm.json"; printf '%s' "$PW" > "$T/n1/gen/samba-in/admin.pw"; request n1 uninstall
 expect_grep "nœud 1 rétrogradé puis supprimé" "^ok uninstall Contrôleur rétrogradé" <(res n1)
+check_fail "nœud 1 : bloc de chrony retiré (plus d'heure signée sans contrôleur)" test -e "$T/n1/chrony/ipnoria-samba.conf"
 on n2 "$SMB_CMD" maintain >/dev/null 2>&1
 expect_eq "l'annuaire du nœud 2 ne connaît plus que DC2" '["DC2"]' "$(st n2 directory.dcs)"
 expect_nogrep "/etc/hosts : dc1 retiré" "dc1\.$REALM" /etc/hosts
@@ -265,6 +327,7 @@ check "le domaine répond toujours sur le nœud 2" ldapsearch -H "ldaps://$A2" -
 echo "== désinstallation du dernier contrôleur"
 mkdir -p "$T/n2/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n2/gen/samba-in/confirm.json"; request n2 uninstall
 expect_grep "dernier contrôleur supprimé" "^ok uninstall Contrôleur supprimé" <(res n2)
+check_fail "nœud 2 : bloc de chrony retiré" test -e "$T/n2/chrony/ipnoria-samba.conf"
 expect_nogrep "/etc/hosts : bloc géré retiré" '^# BEGIN ipnoria-samba' /etc/hosts
 if grep -rqF -e "$PW" -e "$MIGPW" "$T"/n1/run "$T"/n2/run "$T"/n1/gen "$T"/n2/gen "$T"/n1/log "$T"/n2/log "$T"/n1/state/samba-removed/*/etc "$T"/n2/state/samba-removed/*/etc /etc/hosts 2>/dev/null; then
   ko "aucun mot de passe dans l'état, les dépôts, les journaux, la configuration ni /etc/hosts"

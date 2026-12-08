@@ -87,6 +87,11 @@ async function joinDomain() {
 const fs = reactive({ open: false, text: '' })
 async function fsmo() { fs.open = false; await run('fsmo', async () => { try { await api.call('POST', '/samba/fsmo', { password: fs.text }) } finally { fs.text = '' } }) }
 const otherDcs = computed(() => (status.value?.peers ?? []).filter((p: any) => p.name.toUpperCase() !== (status.value?.domain?.dc ?? '').toUpperCase()).length)
+// B2.2 : contrôleurs du domaine qui ne sont pas à Ipnoria (contrôleurs Windows) : retrait une fois disparus
+const foreignDcs = computed(() => (status.value?.directory?.dcs ?? []).map((x: string) => x.toUpperCase()).filter((x: string) => !ourDcs.value.has(x)))
+const rd = reactive({ open: false, name: '', confirm: '' })
+const rdRoles = computed(() => Object.entries(status.value?.directory?.fsmo ?? {}).filter(([, v]) => typeof v === 'string' && v.toUpperCase() === rd.name).map(([k]) => k))
+async function removeDc() { const name = rd.name, confirm = rd.confirm; rd.open = false; await run('removedc', () => api.call('POST', '/samba/removedc', { name, confirm })) }
 const replRows = computed(() => (status.value?.replication?.partitions ?? []).map((p: any) => ({ ...p, nc: p.nc.split(',')[0] })))
 
 // ---- B3 : SYSVOL copié à sens unique depuis un autre contrôleur (contrôleur Windows : DFS-R absent de Samba) ----
@@ -132,6 +137,13 @@ const state = computed(() => {
   if (s.active) return { color: 'warning', label: t('samba.starting') }
   return { color: 'neutral', label: t('samba.stopped') }
 })
+const ntpState = computed(() => {
+  const n = status.value?.ntp
+  if (!n) return { label: '—', warn: false }
+  if (!n.chrony) return { label: t('samba.ntp_absent'), warn: true }
+  if (!n.configured || !n.signd) return { label: t('samba.ntp_pending'), warn: true }
+  return { label: n.listening ? t('samba.ntp_ok') : t('samba.ntp_not_listening'), warn: !n.listening }
+})
 const resultText = computed(() => (result.value ? `${result.value.ok ? '✔' : '✖'} ${result.value.message}` : ''))
 
 await load()
@@ -175,6 +187,7 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
         <div><dt class="text-muted">{{ t('samba.objects') }}</dt><dd>{{ t('samba.objects_value', { u: status.directory?.users ?? 0, c: status.directory?.computers ?? 0, g: status.directory?.gpos ?? 0 }) }}</dd></div>
         <div><dt class="text-muted">{{ t('samba.version') }}</dt><dd class="font-mono text-xs">{{ status.version || '—' }}</dd></div>
         <div><dt class="text-muted">{{ t('samba.listening') }}</dt><dd>{{ ['ldaps', 'kerberos', 'dns'].filter((k) => status.listening[k]).map((k) => t(`samba.port_${k}`)).join(', ') || '—' }}</dd></div>
+        <div><dt class="text-muted">{{ t('samba.ntp') }}</dt><dd :class="ntpState.warn ? 'text-warning' : ''" data-test="samba-ntp">{{ ntpState.label }}</dd></div>
         <div><dt class="text-muted">{{ t('samba.bind') }}</dt><dd>{{ status.bindExcluded === true ? t('samba.bind_ok') : status.bindExcluded === false ? t('samba.bind_ko') : '—' }}</dd></div>
         <div><dt class="text-muted">{{ t('samba.read_at') }}</dt><dd>{{ fmt.dateTime(status.at * 1000) }}</dd></div>
       </dl>
@@ -205,6 +218,13 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
         <tbody><tr v-for="r in replRows" :key="r.nc" class="border-t border-default"><td class="py-1 font-mono text-xs">{{ r.nc }}</td><td class="text-xs">{{ r.lastSuccess || '—' }}</td><td class="num" :class="r.failures ? 'text-warning' : ''">{{ r.failures }}</td></tr></tbody>
       </table>
       <p class="text-xs text-dimmed mt-2">{{ t('samba.repl_note') }}</p>
+      <div v-if="foreignDcs.length" class="mt-4 border-t border-default pt-3" data-test="samba-removedc">
+        <p class="text-sm text-muted mb-2">{{ t('samba.rd_help') }}</p>
+        <div class="flex flex-wrap gap-2">
+          <UButton v-for="n in foreignDcs" :key="n" size="sm" color="error" variant="outline" icon="i-lucide-server-off" :label="t('samba.rd_button', { name: n })"
+            :disabled="waiting" :data-test="`samba-rd-${n}`" @click="Object.assign(rd, { open: true, name: n, confirm: '' })" />
+        </div>
+      </div>
     </UCard>
 
     <UCard v-if="isAdmin && provisioned && otherDcs > 0" data-test="samba-sysvol">
@@ -396,6 +416,20 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
           <div class="flex justify-end gap-2">
             <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="fs.open = false; fs.text = ''" />
             <UButton icon="i-lucide-crown" :label="t('samba.fsmo_take')" :disabled="!fs.text" data-test="samba-fsmo-confirm" @click="fsmo" />
+          </div>
+        </div>
+      </template>
+    </UModal>
+
+    <UModal v-model:open="rd.open" :title="t('samba.rd_title', { name: rd.name })" :description="t('samba.rd_desc')">
+      <template #body>
+        <div class="flex flex-col gap-3">
+          <UAlert color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="t('samba.rd_warn')" />
+          <p v-if="rdRoles.length" class="text-sm text-error">{{ t('samba.rd_roles', { roles: rdRoles.join(', ') }) }}</p>
+          <UFormField :label="t('samba.rd_label')"><UInput v-model="rd.confirm" class="w-full font-mono" :placeholder="rd.name" data-test="samba-rd-confirm" /></UFormField>
+          <div class="flex justify-end gap-2">
+            <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="rd.open = false" />
+            <UButton color="error" icon="i-lucide-server-off" :label="t('samba.rd_run')" :loading="busy === 'removedc'" :disabled="rd.confirm.trim().toUpperCase() !== rd.name || rdRoles.length > 0" data-test="samba-rd-run" @click="removeDc" />
           </div>
         </div>
       </template>

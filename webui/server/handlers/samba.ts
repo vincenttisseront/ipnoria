@@ -217,6 +217,25 @@ route('POST', '/samba/sysvol/check', 'admin', async () => {
   return { ok: true }
 })
 
+// B2.2 : retrait d'un contrôleur disparu (le dernier contrôleur Windows, après sa rétrogradation forcée ou son arrêt définitif). Confirmé par
+// la saisie de son nom ; refusé pour un contrôleur d'Ipnoria, un nom inconnu de l'annuaire ou un contrôleur qui détient encore un rôle.
+const removeDcBody = z.object({ name: z.string().max(15), confirm: z.string().max(15) }).strict()
+route('POST', '/samba/removedc', 'admin', async (c) => {
+  const b = await c.body(removeDcBody)
+  const { s, ours } = await sysvolGuard()
+  const name = b.name.trim().toUpperCase(), st = await readSambaStatus()
+  if (!/^[A-Z0-9][A-Z0-9-]{0,14}$/.test(name)) fail(400, 'validation')
+  if (b.confirm.trim().toUpperCase() !== name) fail(400, 'samba_confirm_mismatch')
+  if (ours.has(name)) fail(409, 'samba_removedc_ours')
+  const dcs = (st?.directory?.dcs ?? []).map((x) => x.toUpperCase())
+  if (!dcs.includes(name)) fail(409, 'samba_removedc_unknown')
+  const held = Object.entries(st?.directory?.fsmo ?? {}).filter(([, v]) => typeof v === 'string' && v.toUpperCase() === name).map(([k]) => k)
+  if (held.length) fail(409, 'samba_removedc_roles', undefined, { roles: held.join(', ') })
+  await depositSambaRequest({ action: 'removedc', name })
+  await audit(c, 'samba_removedc', 'samba', s.realm, { name })
+  return { ok: true }
+})
+
 route('POST', '/samba/start', 'admin', async (c) => {
   await context(); await guardPending()
   if (!(await readSambaStatus())?.provisioned) fail(409, 'samba_not_provisioned')

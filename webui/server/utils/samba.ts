@@ -169,6 +169,8 @@ export interface SambaStatus {
   listening: { ldap: boolean; ldaps: boolean; kerberos: boolean; dns: boolean }; removed: number; node: string
   peers: Array<{ name: string; fqdn: string; addresses: string[] }>
   replication: { ok: boolean; error: string | null; partitions: Array<{ nc: string; failures: number; lastSuccess: string; lastAttempt: string; result: string }> } | null
+  /** heure signée (MS-SNTP) : chrony présent, bloc en place, socket de signature de Samba, port 123 sur l'adresse du contrôleur */
+  ntp: { chrony: boolean; configured: boolean; signd: boolean; listening: boolean } | null
 }
 export interface SambaResult { at: number; action: string; ok: boolean; message: string }
 const str = (v: unknown, n: number) => String(v ?? '').slice(0, n)
@@ -200,6 +202,7 @@ export function parseSambaStatus(text: string): SambaStatus | null {
     bindExcluded: typeof j.bindExcluded === 'boolean' ? j.bindExcluded : null,
     listening: { ldap: l.ldap === true, ldaps: l.ldaps === true, kerberos: l.kerberos === true, dns: l.dns === true },
     removed: intOrNull(j.removed) ?? 0, node: ['standalone', 'leader', 'replica', 'witness', 'unknown'].includes(j.node) ? j.node : 'unknown', peers, replication,
+    ntp: j.ntp && typeof j.ntp === 'object' ? { chrony: j.ntp.chrony === true, configured: j.ntp.configured === true, signd: j.ntp.signd === true, listening: j.ntp.listening === true } : null,
   }
 }
 export async function readSambaStatus(): Promise<SambaStatus | null> {
@@ -231,12 +234,14 @@ export type SambaRequest =
   | { action: 'import'; mode: 'accounts' | 'computers' } | { action: 'import'; mode: 'activate' | 'deactivate' | 'stage'; accounts: string }
   // B3 : SYSVOL copié à sens unique depuis un autre contrôleur du domaine (Windows : DFS-R absent de Samba) ; mot de passe en 0600, effacé par root
   | { action: 'sysvol'; mode: 'pull'; server: string; force: boolean; password: string } | { action: 'sysvol'; mode: 'restore' | 'check' }
+  // B2.2 : contrôleur disparu (dernier contrôleur Windows) retiré de l'annuaire local par root, sans compte ni mot de passe
+  | { action: 'removedc'; name: string }
 export async function depositSambaRequest(req: SambaRequest): Promise<{ requestedAt: number }> {
   const dir = cfg().generatedDir, ind = join(dir, 'samba-in')
   // un dépôt ancien (non traité) ne doit jamais être relu : on repart d'un dossier propre
   await fs.rm(ind, { recursive: true, force: true })
   try {
-    if (['provision', 'join', 'fsmo', 'nets', 'uninstall', 'import', 'sysvol'].includes(req.action)) await fs.mkdir(ind, { recursive: true, mode: 0o750 })
+    if (['provision', 'join', 'fsmo', 'nets', 'uninstall', 'import', 'sysvol', 'removedc'].includes(req.action)) await fs.mkdir(ind, { recursive: true, mode: 0o750 })
     if (req.action === 'import' && (req.mode === 'preview' || req.mode === 'apply')) {   // B5.0 : plan de reprise (sans secret) ; root lie l'application à l'aperçu
       await fs.writeFile(join(ind, 'plan.json'), req.plan, { mode: 0o640 })
       await fs.writeFile(join(ind, 'import.json'), JSON.stringify(req.mode === 'apply' ? { mode: 'apply', sha256: req.sha256 } : { mode: 'preview' }) + '\n', { mode: 0o640 })
@@ -249,6 +254,7 @@ export async function depositSambaRequest(req: SambaRequest): Promise<{ requeste
       await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
     }
     if (req.action === 'fsmo') await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
+    if (req.action === 'removedc') await fs.writeFile(join(ind, 'removedc.json'), JSON.stringify({ name: req.name }) + '\n', { mode: 0o640 })
     if (req.action === 'sysvol') {
       await fs.writeFile(join(ind, 'sysvol.json'), JSON.stringify(req.mode === 'pull' ? { mode: 'pull', server: req.server, force: req.force } : { mode: req.mode }) + '\n', { mode: 0o640 })
       if (req.mode === 'pull') await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })

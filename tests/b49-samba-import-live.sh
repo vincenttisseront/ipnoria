@@ -24,7 +24,7 @@ PY=""; for p in /usr/bin/python3.12 /usr/bin/python3; do [[ -x "$p" ]] && "$p" -
 
 T="$T_TMP"; mkdir -p "$T/gen" "$T/run" "$T/state" "$T/bin"
 export DDI_LIBDIR="$RFS/usr/local/lib/ddibuntu" DDI_GENERATED_DIR="$T/gen" DDI_RUN_DIR="$T/run" DDI_STATE_DIR="$T/state" DDI_SAMBA_RUNDIR="$T/srun" \
-  DDI_SAMBA_LOGDIR="$T/log" DDI_SAMBA_SYSTEMCTL="$T/bin/systemctl" DDI_FW_BIN="$T/bin/fw" DDI_SAMBA_BIND_OPTS="$T/named.conf.options" \
+  DDI_SAMBA_LOGDIR="$T/log" DDI_SAMBA_SYSTEMCTL="$T/bin/systemctl" DDI_CHRONYD=/nonexistent DDI_CHRONY_CONFD="$T/chrony" DDI_FW_BIN="$T/bin/fw" DDI_SAMBA_BIND_OPTS="$T/named.conf.options" \
   DDI_CLUSTER_CONF="$T/cluster.conf" DDI_CLUSTER_CMD="$T/bin/cluster" DDI_SAMBA_LOCK="$T/lock" DDI_SAMBA_PYTHON="$PY" \
   DDI_CONF_FILE="$T/ddibuntu.conf" DDI_SAMBA_HELPER_ROOTS="$T"
 SDIR="$T/state/samba"; DB="$SDIR/private/sam.ldb"; MIG="$SDIR/migration"
