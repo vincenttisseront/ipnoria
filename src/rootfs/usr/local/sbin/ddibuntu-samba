@@ -456,10 +456,12 @@ cmd_nets() {   # $1 = dossier (nets.json)
   if [[ "$(svc_state is-active)" = true ]]; then printf 'Réseaux clients mis à jour.%s' "$(fw_samba "$(meta_get address)" "$nets")"; else printf 'Réseaux clients enregistrés (contrôleur arrêté : le pare-feu reste fermé).'; fi
 }
 # ---- B5.0 : reprise de l'annuaire (plan lu dans l'AD source par la console, revalidé et appliqué par samba-import.py) ----
-cmd_import() {   # $1 = dossier (plan.json, import.json : {"mode":"preview"} ou {"mode":"apply","sha256":"…"})
+cmd_import() {   # $1 = dossier (plan.json, import.json : {"mode":"preview"} ou {"mode":"apply","sha256":"…"}) ; B5.1 : {"mode":"accounts|activate|deactivate"}
   provisioned || ddi_die "aucun domaine provisionné sur ce nœud"
   local d="${1:-}" mode="" sum="" out rc=0
-  [[ -d "$d" && ! -L "$d" && -f "$d/plan.json" && ! -L "$d/plan.json" && -f "$d/import.json" && ! -L "$d/import.json" ]] || ddi_die "plan de reprise non déposé"
+  [[ -d "$d" && ! -L "$d" && -f "$d/import.json" && ! -L "$d/import.json" ]] || ddi_die "plan de reprise non déposé"
+  if head -c 64 "$d/import.json" | grep -qE '"mode" *: *"(accounts|activate|deactivate)"'; then cmd_accounts "$d"; return; fi
+  [[ -f "$d/plan.json" && ! -L "$d/plan.json" ]] || ddi_die "plan de reprise non déposé"
   read -r mode sum < <(head -c 512 "$d/import.json" | python3 -c '
 import json, re, sys
 try: d = json.load(sys.stdin)
@@ -486,6 +488,35 @@ n = lambda op: sum(c.get(op, {}).values())
 m = c.get("members", {})
 w = "Aperçu" if os.environ["M"] == "preview" else "Reprise appliquée"
 print("%s : %d création(s), %d mise(s) à jour, %d déplacement(s), %d conflit(s), %d erreur(s), %d appartenance(s) ajoutée(s), %d retirée(s)." % (w, n("create"), n("update"), n("move"), n("conflict"), n("error"), m.get("add", 0), m.get("remove", 0)))'
+}
+# ---- B5.1 : comptes repris (liste, activation d'une vague avec mot de passe temporaire, désactivation) ----
+cmd_accounts() {   # $1 = dossier : import.json {"mode":…} ; accounts.json (0600, mots de passe ou identifiants) pour activate / deactivate
+  local d="$1" mode out rc=0
+  mode="$(head -c 256 "$d/import.json" | python3 -c '
+import json, sys
+try: d = json.load(sys.stdin)
+except Exception: raise SystemExit(0)
+if isinstance(d, dict) and set(d) == {"mode"} and d["mode"] in ("accounts", "activate", "deactivate"): print(d["mode"])' || true)"
+  [[ -n "$mode" ]] || ddi_die "demande de reprise invalide"
+  install -d -m 0700 "$SDIR/migration"
+  if [[ "$mode" = accounts ]]; then out="$(timeout 300 "$PY" -I "$IMPORTER" accounts "$CONF" "$SDIR/migration" 2>&1)" || rc=$?
+  else
+    [[ -f "$d/accounts.json" && ! -L "$d/accounts.json" ]] || ddi_die "liste des comptes non déposée"
+    out="$(timeout 300 "$PY" -I "$IMPORTER" "$mode" "$CONF" "$SDIR/migration" "$d/accounts.json" 2>&1)" || rc=$?
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    out="$(printf '%s' "$out" | grep -v '^INFO' | tail -n 3 | tr '\n' ' ' | sed 's/samba-helper: //g')"
+    publish samba-accounts.json "$(M="$mode" X="$out" python3 -c 'import json,os,time; print(json.dumps({"at": int(time.time()), "mode": os.environ["M"], "ok": False, "message": os.environ["X"][:400]}, ensure_ascii=False))')"
+    ddi_die "${out:-opération interrompue}"
+  fi
+  out="$(printf '%s\n' "$out" | tail -n 1)"
+  publish samba-accounts.json "$(printf '%s' "$out" | M="$mode" python3 -c 'import json,os,sys,time; d=json.load(sys.stdin); d.update(ok=True, mode=os.environ["M"], at=int(time.time())); print(json.dumps(d, ensure_ascii=False))')" || ddi_die "résultat illisible"
+  printf '%s' "$out" | M="$mode" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin); r = d.get("results", []); ok = sum(1 for x in r if x["ok"])
+m = os.environ["M"]
+if m == "accounts": print("%d compte(s) repris." % len(d["accounts"]))
+else: print("%s : %d compte(s), %d échec(s)." % ("Activation" if m == "activate" else "Désactivation", ok, len(r) - ok))'
 }
 purge_trash() { [[ -d "$TRASH" ]] && find "$TRASH" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null || true; }
 cmd_uninstall() {   # $1 = dossier (confirm.json)

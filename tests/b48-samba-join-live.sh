@@ -144,6 +144,21 @@ expect_grep "reprise appliquée sur un contrôleur en service" '^ok import Repri
 t0=$(date +%s); if wait_user n2 u-repris 120; then ok "compte repris répliqué vers le nœud 2 en $(( $(date +%s) - t0 )) s"; else ko "compte repris absent du nœud 2 après 120 s"; fi
 expect_eq "compte repris désactivé sur le nœud 2" "514" "$(ldbsearch -H "$T/n2/state/samba/private/sam.ldb" '(sAMAccountName=u-repris)' userAccountControl 2>/dev/null | sed -n 's/^userAccountControl: //p')"
 check_fail "compte repris : aucune ouverture de session possible" ldapsearch -H "ldaps://$A1" -x -D "u.repris@$REALM" -w 'x' -b "" -s base
+# B5.1 : activation avec un mot de passe temporaire, sur un contrôleur en service ; le contrôleur répond « mot de passe à changer » (773)
+TPW='Tmp-Kx7m-Pq4r-Zt9w'
+rm -rf "$T/n1/gen/samba-in"; mkdir -p "$T/n1/gen/samba-in"; printf '{"mode":"activate"}' > "$T/n1/gen/samba-in/import.json"
+printf '{"users":[{"id":"00000000000000000000000000000003","password":"%s"}]}' "$TPW" > "$T/n1/gen/samba-in/accounts.json"; request n1 import
+expect_grep "activation sur un contrôleur en service" '^ok import Activation : 1 compte' <(res n1)
+bindmsg() { LDAPTLS_REQCERT=never ldapwhoami -H "ldaps://$1" -x -D "u.repris@$REALM" -w "$2" 2>&1 | tr '\n' ' '; }
+expect_grep "mot de passe temporaire reconnu, à changer (773)" 'data 773' <(bindmsg "$A1" "$TPW")
+expect_grep "autre mot de passe refusé (52e)" 'data 52e' <(bindmsg "$A1" 'Autre-Mot-de-passe-9')
+t0=$(date +%s); while (( $(date +%s) - t0 < 60 )) && ! bindmsg "$A2" "$TPW" | grep -q 'data 773'; do sleep 2; done
+expect_grep "mot de passe temporaire répliqué vers le nœud 2" 'data 773' <(bindmsg "$A2" "$TPW")
+rm -rf "$T/n1/gen/samba-in"; mkdir -p "$T/n1/gen/samba-in"; printf '{"mode":"deactivate"}' > "$T/n1/gen/samba-in/import.json"
+printf '{"ids":["00000000000000000000000000000003"]}' > "$T/n1/gen/samba-in/accounts.json"; request n1 import
+expect_grep "désactivation sur un contrôleur en service" '^ok import Désactivation : 1 compte' <(res n1)
+expect_grep "compte désactivé : ouverture de session refusée (533)" 'data 533' <(bindmsg "$A1" "$TPW")
+expect_nogrep "mot de passe temporaire absent des journaux et de l'état" "$TPW" "$T/n1/run/samba-accounts.json" "$T/n1/run/samba-result.json" "$T/n1/log"/*
 
 echo "== rôles FSMO vers le nœud 2"
 rm -rf "$T/n2/gen/samba-in"; mkdir -p "$T/n2/gen/samba-in"; printf '%s' "mauvais-$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo

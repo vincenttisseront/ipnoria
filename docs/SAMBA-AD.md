@@ -1,4 +1,4 @@
-# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B4 et B5.0)
+# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B4, B5.0 et B5.1)
 
 Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
@@ -47,6 +47,21 @@ Après la jonction, root lance `samba_dnsupdate`, le KCC local, puis **réplique
 ## Paquet et sécurité
 
 Paquet **Samba d'Ubuntu 24.04** (4.19.5), corrigé par rétroportage : la version amont ne dit rien de l'état de correction, seule la **révision** compte. L'état publie la révision installée et `cveFixed` (révision ≥ `2:4.19.5+dfsg-4ubuntu9.7`, avis USN-8621-1 qui corrige CVE-2026-58221) ; la console affiche une alerte sinon. Cette révision minimale est à relever à chaque avis Ubuntu concernant le contrôleur.
+
+## Vagues d'activation des comptes (B5.1)
+
+Carte « Activation des comptes par vagues » de l'onglet Migration, sur le nœud du contrôleur. Les comptes repris restent désactivés jusqu'à leur vague.
+
+- **Comptes repris** : root publie la liste des seuls comptes créés par la reprise (`/run/ddibuntu/samba-accounts.json` : nom, UPN, courriel, actif, mot de passe à changer, dernière connexion ; nom du domaine et NetBIOS), sans secret.
+- **Vagues** : nom unique, membres pris parmi les comptes repris, un membre dans une seule vague ; état gardé sur le nœud (`samba-waves.json`, sans secret). Une vague active n'est ni modifiable ni supprimable.
+- **Prérequis de l'activation** : chaque membre a une adresse de courriel valide (sinon la liste des membres en cause est renvoyée) ; le serveur d'envoi est celui des alertes (Système › Alertes) et doit **chiffrer** la connexion (STARTTLS ou TLS) **et vérifier le certificat** ; confirmation par la saisie du nom de la vague.
+- **Activation** : la console génère un mot de passe temporaire par membre (4 groupes de 4 caractères lisibles, quatre catégories, jamais le nom du compte, ~91 bits) et le dépose pour root (`accounts.json`, 0600, effacé par root après la demande) ; root (`samba-import.py activate`) le pose, exige son changement à la prochaine ouverture de session et réactive le compte, **uniquement pour un compte créé par la reprise** ; la console envoie ENSUITE un courriel par membre (identifiant UPN et NETBIOS\compte, mot de passe temporaire), puis oublie le mot de passe. Les mots de passe ne passent que par la mémoire de la console : ni base, ni fichier de la console, ni audit, ni journal, ni état publié.
+- **Suivi** : par membre, courriel envoyé ou en échec, compte actif, connexion faite (mot de passe changé), « non utilisé » 7 jours après l'envoi.
+- **Renvoi** : pour un membre actif qui n'a pas encore ouvert de session (courriel en échec, perdu…), un NOUVEAU mot de passe est posé et envoyé ; l'ancien ne vaut plus.
+- **Désactivation** (retour arrière) : confirmée par le nom ; root désactive les comptes de la vague ; rien n'est supprimé. Une reprise rejouée ne réactive ni ne désactive jamais un compte.
+- Ces routes ne font que déposer des demandes pour root et tenir l'état du nœud : elles sont permises sur un secondaire (contrôleur supplémentaire).
+
+Limites : un courriel porte le mot de passe en clair jusqu'à la boîte du destinataire (le chiffrement ne couvre que le trajet vers le serveur d'envoi) ; d'où un mot de passe **temporaire, à changer** et la désactivation possible des comptes non utilisés. **Aucun poste Windows essayé** (changement du mot de passe à la première ouverture de session sur un poste).
 
 ## DNS du domaine (B4)
 
@@ -105,4 +120,4 @@ Côté source, une liste découpée en tranches (`member;range=…`, AD Microsof
 
 ## Tests
 
-`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts`, `webui/tests/unit-samba-dns.test.ts` : voir `TESTING.md`.
+`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts`, `webui/tests/unit-samba-dns.test.ts`, `webui/tests/unit-samba-waves.test.ts`, `webui/tests/e2e-iter68.test.ts` : voir `TESTING.md`.

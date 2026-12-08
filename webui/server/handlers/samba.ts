@@ -15,6 +15,8 @@ import type { SambaMember, SambaSettings } from '../utils/samba'
 import { z } from 'zod'
 import { assessReport, collectReport } from '../utils/ad-report'
 import { collectPlan, planSha256, planText } from '../utils/ad-import'
+import { loadConfig } from '../utils/alert-config'
+import { currentJob, jobRunning, loadWaves, missingMail, newWave, readAccounts, saveWaves, smtpForPasswords, startActivation, startDeactivation, type Account, type Wave } from '../utils/samba-waves'
 import { withService } from '../utils/radius-dir'
 import { factoryFor } from '../utils/radius-dir-store'
 
@@ -305,5 +307,120 @@ route('POST', '/samba/migration/import/apply', 'admin', async (c) => {
   if (!stored || planSha256(stored.text) !== b.sha256 || stored.meta.sha256 !== b.sha256 || !last || last.mode !== 'preview' || !last.ok || last.sha256 !== b.sha256) fail(409, 'samba_import_stale')
   await depositSambaRequest({ action: 'import', plan: stored.text, mode: 'apply', sha256: b.sha256 })
   await audit(c, 'samba_import_apply', 'samba', undefined, { sha256: b.sha256 })
+  return { ok: true }
+})
+
+// ---- B5.1 : vagues d'activation des comptes repris (mot de passe temporaire envoyé par courriel) ----
+// Sur le nœud du contrôleur ; ces routes n'écrivent rien en base (état des vagues gardé sur le nœud, demandes déposées pour root) :
+// elles sont permises sur un secondaire. Aucun mot de passe dans l'audit, la base, un fichier de la console ou un journal.
+const MIG_DAYS_UNUSED = 7
+async function accountsMap(): Promise<Map<string, Account>> { return new Map(((await readAccounts())?.accounts ?? []).map((a) => [a.id, a])) }
+async function wavePre() {
+  await context(); await guardPending()
+  if (!(await readSambaStatus())?.provisioned) fail(409, 'samba_not_provisioned')
+  if (jobRunning()) fail(409, 'samba_busy')
+}
+function waveView(w: Wave, acc: Map<string, Account>) {
+  const now = Date.now()
+  const users = w.users.map((id) => {
+    const a = acc.get(id), m = w.mail[id]
+    const unused = !!(a?.enabled && a.mustChange && m?.ok && now - m.at > MIG_DAYS_UNUSED * 86_400_000)
+    return { id, sam: a?.sam ?? '', name: a?.name ?? '', mail: a?.mail ?? '', known: !!a, enabled: !!a?.enabled, mustChange: !!a?.mustChange, lastLogon: a?.lastLogon ?? 0, mailState: m ?? null, unused }
+  })
+  const n = (f: (u: (typeof users)[number]) => boolean) => users.filter(f).length
+  return { ...w, users, counts: { total: users.length, enabled: n((u) => u.enabled), signedIn: n((u) => u.enabled && !u.mustChange), mailed: n((u) => !!u.mailState?.ok), mailFailed: n((u) => u.mailState?.ok === false), missingMail: missingMail(w, acc).length, unused: n((u) => u.unused) } }
+}
+route('GET', '/samba/migration/waves', 'admin', async () => {
+  const [acc, store, c, status, pending] = await Promise.all([readAccounts(), loadWaves(), loadConfig(), readSambaStatus(), sambaRequestPending()])
+  const map = new Map((acc?.accounts ?? []).map((a) => [a.id, a]))
+  const inWave = new Set(store.waves.flatMap((w) => w.users))
+  return { provisioned: !!status?.provisioned, accounts: acc ? { at: acc.at, ok: acc.ok, message: acc.message, list: acc.accounts.map((a) => ({ ...a, wave: store.waves.find((w) => w.users.includes(a.id))?.id ?? null })) } : null,
+    free: (acc?.accounts ?? []).filter((a) => !inWave.has(a.id)).length, waves: store.waves.map((w) => waveView(w, map)), smtp: smtpForPasswords(c), job: currentJob(), requestPending: pending, unusedDays: MIG_DAYS_UNUSED }
+})
+route('POST', '/samba/migration/accounts/refresh', 'admin', async (c) => {
+  await wavePre()
+  await depositSambaRequest({ action: 'import', mode: 'accounts' })
+  await audit(c, 'samba_accounts_refresh', 'samba', undefined, {})
+  return { ok: true }
+})
+const waveBody = z.object({ name: z.string().trim().min(1).max(64).regex(/^[^\x00-\x1f\x7f]+$/), users: z.array(z.string().regex(/^[0-9a-f]{32}$/)).min(1).max(5000) }).strict()
+async function checkMembers(users: string[], except?: string) {
+  const acc = await accountsMap(), store = await loadWaves()
+  if (new Set(users).size !== users.length || users.some((u) => !acc.has(u))) fail(409, 'samba_wave_unknown_user')
+  if (store.waves.some((w) => w.id !== except && w.users.some((u) => users.includes(u)))) fail(409, 'samba_wave_user_taken')
+  return store
+}
+route('POST', '/samba/migration/waves', 'admin', async (c) => {
+  const b = await c.body(waveBody)
+  await context()
+  const store = await checkMembers(b.users)
+  if (store.waves.some((w) => w.name.toLowerCase() === b.name.toLowerCase())) fail(409, 'samba_wave_name_taken')
+  const w = newWave(b.name, b.users)
+  store.waves.push(w); await saveWaves(store)
+  await audit(c, 'samba_wave_create', 'samba', undefined, { wave: w.name, users: w.users.length })
+  return { id: w.id }
+})
+async function waveOr404(id: string) { const s = await loadWaves(), w = s.waves.find((x) => x.id === id); if (!w) fail(404, 'not_found'); return { s, w: w! } }
+route('PUT', '/samba/migration/waves/:id', 'admin', async (c) => {
+  const b = await c.body(waveBody)
+  await context()
+  const { w } = await waveOr404(c.params.id!)
+  if (w.activatedAt && !w.deactivatedAt) fail(409, 'samba_wave_active')
+  const store = await checkMembers(b.users, w.id)
+  if (store.waves.some((x) => x.id !== w.id && x.name.toLowerCase() === b.name.toLowerCase())) fail(409, 'samba_wave_name_taken')
+  const t = store.waves.find((x) => x.id === w.id)!
+  Object.assign(t, { name: b.name, users: b.users })
+  await saveWaves(store)
+  await audit(c, 'samba_wave_update', 'samba', undefined, { wave: b.name, users: b.users.length })
+  return { ok: true }
+})
+route('DELETE', '/samba/migration/waves/:id', 'admin', async (c) => {
+  await context()
+  const { s, w } = await waveOr404(c.params.id!)
+  if (w.activatedAt && !w.deactivatedAt) fail(409, 'samba_wave_active')
+  s.waves = s.waves.filter((x) => x.id !== w.id); await saveWaves(s)
+  await audit(c, 'samba_wave_delete', 'samba', undefined, { wave: w.name })
+  return { ok: true }
+})
+const auditJob = (c: any, w: Wave) => async (j: { kind: string; phase: string; sent: number; failed: number; total: number }) =>
+  audit(c, `samba_wave_${j.kind}`, 'samba', undefined, { wave: w.name, phase: j.phase, total: j.total, sent: j.sent, failed: j.failed })
+route('POST', '/samba/migration/waves/:id/activate', 'admin', async (c) => {
+  const b = await c.body(z.object({ confirm: z.string() }).strict())
+  await wavePre()
+  const { w } = await waveOr404(c.params.id!)
+  if (b.confirm !== w.name) fail(400, 'samba_confirm_mismatch')
+  const smtp = smtpForPasswords(await loadConfig())
+  if (!smtp.ok) fail(409, `samba_wave_${smtp.reason}`)
+  const acc = await accountsMap(), missing = missingMail(w, acc)
+  if (missing.length) fail(409, 'samba_wave_mail_missing', undefined, { users: missing.map((id) => acc.get(id)?.sam ?? id).slice(0, 50), count: missing.length })
+  const users = w.users.map((id) => acc.get(id)!)
+  if (users.some((u) => u.enabled)) fail(409, 'samba_wave_already_enabled')
+  // nom du domaine et nom NetBIOS : ceux du domaine lui-même (publiés par root), à défaut ceux de la réservation
+  const st = await loadSambaSettings(), ra = await readAccounts(), realm = ra?.realm || st?.realm || '', netbios = ra?.netbios || st?.netbios || ''
+  startActivation(w, 'activate', users, realm, netbios, auditJob(c, w))
+  return { ok: true, total: users.length }
+})
+route('POST', '/samba/migration/waves/:id/resend', 'admin', async (c) => {
+  const b = await c.body(z.object({ ids: z.array(z.string().regex(/^[0-9a-f]{32}$/)).min(1).max(5000) }).strict())
+  await wavePre()
+  const { w } = await waveOr404(c.params.id!)
+  const smtp = smtpForPasswords(await loadConfig())
+  if (!smtp.ok) fail(409, `samba_wave_${smtp.reason}`)
+  const acc = await accountsMap()
+  // seulement des membres de la vague, actifs, qui n'ont jamais ouvert de session (mot de passe encore « à changer »)
+  if (b.ids.some((id) => !w.users.includes(id))) fail(409, 'samba_wave_unknown_user')
+  const users = b.ids.map((id) => acc.get(id))
+  if (users.some((u) => !u || !u.enabled || !u.mustChange)) fail(409, 'samba_wave_resend_refused')
+  if (users.some((u) => !/^[^@\s]+@[^@\s]+$/.test(u!.mail))) fail(409, 'samba_wave_mail_missing')
+  const st = await loadSambaSettings(), ra = await readAccounts(), realm = ra?.realm || st?.realm || '', netbios = ra?.netbios || st?.netbios || ''
+  startActivation(w, 'resend', users as Account[], realm, netbios, auditJob(c, w))
+  return { ok: true, total: users.length }
+})
+route('POST', '/samba/migration/waves/:id/deactivate', 'admin', async (c) => {
+  const b = await c.body(z.object({ confirm: z.string() }).strict())
+  await wavePre()
+  const { w } = await waveOr404(c.params.id!)
+  if (b.confirm !== w.name) fail(400, 'samba_confirm_mismatch')
+  startDeactivation(w, auditJob(c, w))
   return { ok: true }
 })

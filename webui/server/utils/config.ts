@@ -49,6 +49,8 @@ export function cfg() {
     sambaResultFile: e.DDI_SAMBA_RESULT ?? '/run/ddibuntu/samba-result.json',
     // B5.0 : résultat du dernier aperçu ou de la dernière application d'une reprise d'annuaire (publié par root)
     sambaImportFile: e.DDI_SAMBA_IMPORT_RESULT ?? '/run/ddibuntu/samba-import.json',
+    // B5.1 : comptes repris et résultat de la dernière activation / désactivation (publié par root, sans mot de passe)
+    sambaAccountsFile: e.DDI_SAMBA_ACCOUNTS ?? '/run/ddibuntu/samba-accounts.json',
     // service PKI (ddibuntu-pki, root) : état de l'instance EJBCA et résultat de la dernière demande
     pkiStatusFile: e.DDI_PKI_STATUS ?? '/run/ddibuntu/pki-status.json',
     pkiResultFile: e.DDI_PKI_RESULT ?? '/run/ddibuntu/pki-result.json',

@@ -19,6 +19,12 @@ Sous-commandes (sortie = JSON du résultat) :
   preview CONF PLAN MAPDIR        calcule ce que ferait l'application, sans rien écrire dans l'annuaire ; mémorise l'empreinte du plan
   apply CONF PLAN MAPDIR EMPREINTE   applique le plan si son empreinte est celle du dernier aperçu (moins de 24 h)
   check PLAN                      valide le plan seul (tests)
+
+B5.1 — comptes repris (vagues) ; seuls les comptes CRÉÉS PAR LA REPRISE (table de correspondance) sont touchés :
+  accounts CONF MAPDIR            liste les comptes repris (nom, UPN, courriel, actif, mot de passe à changer, dernière connexion) ; aucun secret
+  activate CONF MAPDIR FICHIER    pose le mot de passe temporaire fourni (fichier 0600 déposé par la console, effacé après), « à changer à la
+                                  prochaine ouverture de session », et réactive le compte ; le mot de passe n'est ni journalisé ni renvoyé
+  deactivate CONF MAPDIR FICHIER  désactive les comptes listés (retour arrière d'une vague)
 """
 import hashlib
 import importlib.util
@@ -234,6 +240,7 @@ class Target:
         self.db = SamDB(url=os.path.join(lp.get("private dir"), "sam.ldb"), session_info=system_session(), lp=lp)
         self.base = str(self.db.domain_dn())
         self.realm = lp.get("realm").lower()
+        self.netbios = (lp.get("workgroup") or "").upper()
         self.users_dn = "CN=Users," + self.base
 
     def guid_of(self, res):
@@ -588,6 +595,106 @@ def run(mode, conf, plan_path, mapdir, expected=None):
             "counts": r.counts, "items": r.items, "mapped": len(mp["objects"])}
 
 
+# ---- B5.1 : comptes repris ----
+PW_OK = re.compile(r"^[\x21-\x7e]{12,128}$")
+UAC_DISABLE = 0x0002
+
+
+def _mapped_users(target, mp, attrs):
+    out = {}
+    for sid, g in mp["objects"].items():
+        cur = target.by_guid(g, ["objectClass"] + attrs)
+        if cur is None:
+            continue
+        cls = {str(c).lower() for c in cur["objectClass"]}
+        if "user" in cls and "computer" not in cls:
+            out[sid] = cur
+    return out
+
+
+def _first(cur, k):
+    return str(cur[k][0]) if k in cur and len(cur[k]) else ""
+
+
+def accounts(conf, mapdir):
+    conf, mapdir = H.confined(conf), H.confined(mapdir)
+    mp = load_map(mapdir)
+    t = Target(conf)
+    rows = []
+    for sid, cur in _mapped_users(t, mp, ["sAMAccountName", "userPrincipalName", "mail", "displayName", "userAccountControl", "pwdLastSet", "lastLogonTimestamp"]).items():
+        uac = int(_first(cur, "userAccountControl") or 0)
+        last = int(_first(cur, "lastLogonTimestamp") or 0)
+        rows.append({"id": sid, "sam": _first(cur, "sAMAccountName"), "upn": _first(cur, "userPrincipalName"), "mail": _first(cur, "mail"),
+                     "name": _first(cur, "displayName"), "enabled": not (uac & UAC_DISABLE), "mustChange": _first(cur, "pwdLastSet") == "0",
+                     # lastLogonTimestamp : intervalles de 100 ns depuis 1601 → secondes Unix (0 = jamais)
+                     "lastLogon": int(last / 10_000_000 - 11_644_473_600) if last > 0 else 0})
+    rows.sort(key=lambda r: r["sam"].lower())
+    return {"realm": t.realm, "netbios": t.netbios, "accounts": rows}
+
+
+def _read_secret(path):
+    data = H.read_small(path, 4 * 1024 * 1024)
+    try:
+        d = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        die("liste des comptes illisible")
+    return d
+
+
+def change(mode, conf, mapdir, path):
+    conf, mapdir = H.confined(conf), H.confined(mapdir)
+    d = _read_secret(path)
+    if mode == "activate":
+        if not isinstance(d, dict) or set(d) != {"users"} or not isinstance(d["users"], list) or not 0 < len(d["users"]) <= MAX_OBJECTS:
+            die("liste des comptes à activer invalide")
+        items = []
+        for u in d["users"]:
+            if not isinstance(u, dict) or set(u) != {"id", "password"} or not isinstance(u["id"], str) or not ID.match(u["id"]) or not isinstance(u["password"], str):
+                die("liste des comptes à activer invalide")
+            items.append((u["id"], u["password"]))
+    else:
+        if not isinstance(d, dict) or set(d) != {"ids"} or not isinstance(d["ids"], list) or not 0 < len(d["ids"]) <= MAX_OBJECTS \
+                or any(not isinstance(i, str) or not ID.match(i) for i in d["ids"]):
+            die("liste des comptes à désactiver invalide")
+        items = [(i, None) for i in d["ids"]]
+    if len({i for i, _ in items}) != len(items):
+        die("compte en double")
+    mp = load_map(mapdir)
+    t = Target(conf)
+    ldb = t.ldb
+    users = _mapped_users(t, mp, ["sAMAccountName", "userAccountControl", "displayName"])
+    results = []
+    for sid, pw in items:
+        cur = users.get(sid)
+        if cur is None:       # jamais un compte que la reprise n'a pas créé (ni Administrator, ni un compte ajouté à la main)
+            results.append({"id": sid, "ok": False, "error": "not_imported"})
+            continue
+        sam = _first(cur, "sAMAccountName")
+        uac = int(_first(cur, "userAccountControl") or 0)
+        m = ldb.Message()
+        m.dn = cur.dn
+        if mode == "activate":
+            low = pw.lower()
+            if not PW_OK.match(pw) or (len(sam) >= 3 and sam.lower() in low):
+                results.append({"id": sid, "sam": sam, "ok": False, "error": "bad_password"})
+                continue
+            m["unicodePwd"] = ldb.MessageElement(('"%s"' % pw).encode("utf-16-le"), ldb.FLAG_MOD_REPLACE, "unicodePwd")
+            m["pwdLastSet"] = ldb.MessageElement("0", ldb.FLAG_MOD_REPLACE, "pwdLastSet")
+            m["userAccountControl"] = ldb.MessageElement(str(uac & ~UAC_DISABLE), ldb.FLAG_MOD_REPLACE, "userAccountControl")
+        else:
+            m["userAccountControl"] = ldb.MessageElement(str(uac | UAC_DISABLE), ldb.FLAG_MOD_REPLACE, "userAccountControl")
+        try:
+            t.db.modify(m)
+        except ldb.LdbError as e:
+            # le message de Samba peut citer la règle de complexité, jamais le mot de passe
+            results.append({"id": sid, "sam": sam, "ok": False, "error": "ldb", "detail": str(e.args[1] if len(e.args) > 1 else e)[:200]})
+            continue
+        results.append({"id": sid, "sam": sam, "ok": True})
+    out = accounts(conf, mapdir)
+    out["results"] = results
+    return out
+
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -602,8 +709,12 @@ def main():
         if not re.fullmatch(r"[0-9a-f]{64}", a[3]):
             die("empreinte invalide")
         print(json.dumps(run("apply", a[0], a[1], a[2], a[3]), ensure_ascii=False))
+    elif cmd == "accounts" and len(a) == 2:
+        print(json.dumps(accounts(*a), ensure_ascii=False))
+    elif cmd in ("activate", "deactivate") and len(a) == 3:
+        print(json.dumps(change(cmd, *a), ensure_ascii=False))
     else:
-        die("usage : preview|apply|check …", 2)
+        die("usage : preview|apply|check|accounts|activate|deactivate …", 2)
 
 
 if __name__ == "__main__":

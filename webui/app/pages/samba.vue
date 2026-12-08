@@ -125,6 +125,7 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
     <div v-if="tab === 'migration' && isAdmin" class="flex flex-col gap-3">
       <SambaMigrationReport />
       <SambaMigrationImport />
+      <SambaMigrationWaves />
     </div>
     <div v-else class="flex flex-col gap-3">
     <p class="text-sm text-muted">{{ t('samba.intro') }}</p>

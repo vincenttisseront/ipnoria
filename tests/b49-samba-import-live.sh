@@ -5,7 +5,8 @@
 # réécrit dans le domaine cible, arborescence d'OU, membres et responsables ; rejeu sans changement ; mises à jour, déplacements (OU
 # renommée, utilisateur déplacé), appartenances retirées sans toucher un membre ajouté à la main ; conflits avec des comptes du domaine
 # cible (Administrator, Domain Admins) jamais modifiés ; objet disparu de la source conservé ; objet supprimé dans la cible non recréé ;
-# plan d'un autre domaine source refusé.
+# plan d'un autre domaine source refusé ; B5.1 : comptes repris listés, activés avec un mot de passe temporaire (jamais publié ni
+# journalisé), refus pour tout compte que la reprise n'a pas créé et pour un mot de passe faible, désactivation, reprise rejouée sans effet sur l'état.
 # Prérequis : root, samba + samba-ad-provision + python3-samba, ldb-tools ; ignorée sinon. Aucun démon : la base locale suffit.
 set -u
 # shellcheck source=lib.sh
@@ -174,6 +175,31 @@ apply "$P4" "$H5"; expect_eq "objet absent de la source conservé" "1" "$(count 
 ldbdel -H "$DB" "CN=Chloé Durand,OU=Direction,$BASE" >/dev/null 2>&1
 H6="$(preview "$P4")"; expect_eq "objet supprimé dans la cible signalé" "1" "$(imp counts.missing.user)"
 apply "$P4" "$H6"; expect_eq "objet supprimé dans la cible non recréé" "0" "$(count '(sAMAccountName=cdurand)')"
+
+echo "== B5.1 : comptes repris (liste, activation, désactivation)"
+acc() { rm -rf "$T/gen/samba-in"; mkdir -p "$T/gen/samba-in"; printf '{"mode":"%s"}' "$1" > "$T/gen/samba-in/import.json"; [[ -n "${2:-}" ]] && printf '%s' "$2" > "$T/gen/samba-in/accounts.json"; request; }
+accj() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); exec(sys.argv[2])' "$T/run/samba-accounts.json" "$1"; }
+ID_A="$(printf '%032x' 20)"; ID_ADM="$(printf '%032x' 30)"; ID_X="$(printf '%032x' 99)"
+acc accounts; expect_grep "liste des comptes repris" '^ok import [0-9]+ compte\(s\) repris' <(res)
+expect_eq "adupont listé, désactivé, mot de passe à changer, courriel" "adupont False True alice.dupont@old.example.test" "$(accj 'a=[x for x in d["accounts"] if x["sam"]=="adupont"][0]; print(a["sam"], a["enabled"], a["mustChange"], a["mail"])')"
+expect_eq "Administrator (non créé par la reprise) absent de la liste" "0" "$(accj 'print(sum(1 for x in d["accounts"] if x["sam"]=="Administrator"))')"
+PWA='Tmp-Kx7m-Pq4r-Zt9w'
+acc activate "{\"users\":[{\"id\":\"$ID_A\",\"password\":\"$PWA\"},{\"id\":\"$ID_ADM\",\"password\":\"$PWA\"},{\"id\":\"$ID_X\",\"password\":\"$PWA\"}]}"
+expect_grep "activation : 1 compte, 2 refus" '^ok import Activation : 1 compte\(s\), 2 échec' <(res)
+expect_eq "comptes non créés par la reprise refusés" "not_imported not_imported" "$(accj 'print(" ".join(x["error"] for x in d["results"] if not x["ok"]))')"
+expect_eq "compte activé (512), mot de passe à changer" "512|0" "$(val '(sAMAccountName=adupont)' userAccountControl)|$(val '(sAMAccountName=adupont)' pwdLastSet)"
+expect_eq "Administrator inchangé" "$ADM_UAC" "$(val '(sAMAccountName=Administrator)' userAccountControl)"
+expect_nogrep "mot de passe absent de l'état publié et des journaux" "$PWA" "$T/run/samba-accounts.json" "$T/run/samba-result.json" "$T/log"/*
+[[ ! -e "$T/gen/samba-in" ]] && ok "liste des mots de passe effacée après la demande" || ko "liste des mots de passe conservée"
+acc activate "{\"users\":[{\"id\":\"$ID_A\",\"password\":\"court-1A\"}]}"; expect_eq "mot de passe trop court refusé" "bad_password" "$(accj 'print(d["results"][0]["error"])')"
+acc activate "{\"users\":[{\"id\":\"$ID_A\",\"password\":\"Kx7m-ADUPONT-Zt9w\"}]}"; expect_eq "mot de passe contenant le nom du compte refusé" "bad_password" "$(accj 'print(d["results"][0]["error"])')"
+acc activate '{"users":[{"id":"ABC","password":"x"}]}'; expect_grep "identifiant invalide refusé" '^ko import .*invalide' <(res)
+acc activate '{"users":[],"extra":1}'; expect_grep "liste mal formée refusée" '^ko import .*invalide' <(res)
+acc activate; expect_grep "activation sans liste refusée" '^ko import .*non déposée' <(res)
+H7="$(preview "$P4")"; apply "$P4" "$H7"; expect_eq "une reprise rejouée ne désactive pas un compte activé" "512" "$(val '(sAMAccountName=adupont)' userAccountControl)"
+acc deactivate "{\"ids\":[\"$ID_A\"]}"; expect_grep "désactivation" '^ok import Désactivation : 1 compte' <(res)
+expect_eq "compte désactivé (514)" "514" "$(val '(sAMAccountName=adupont)' userAccountControl)"
+H8="$(preview "$P4")"; apply "$P4" "$H8"; expect_eq "une reprise rejouée ne réactive pas un compte désactivé" "514" "$(val '(sAMAccountName=adupont)' userAccountControl)"
 
 echo "== autre domaine source"
 P5="$(plan 'd["source"]={"domainDn": "DC=autre,DC=test", "realm": "autre.test"}')"

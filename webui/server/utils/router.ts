@@ -15,7 +15,10 @@ export const COOKIE = 'ddi_session'
 // Seules requêtes d'écriture admises sur un secondaire : ouvrir/fermer une session (jeton signé, rien n'est écrit en base ; voir utils/auth.ts)
 // B2.1 : actions du contrôleur de domaine de CE nœud qui n'écrivent RIEN en base (dépôt d'une demande pour root, audit relayé au journal) :
 // la jonction du second contrôleur se lance depuis la console de son nœud, qui est le secondaire du cluster.
-const REPLICA_WRITABLE = new Set(['/auth/login', '/auth/login/mfa', '/auth/logout', '/samba/join', '/samba/fsmo', '/samba/start', '/samba/stop', '/samba/refresh', '/samba/uninstall', '/samba/migration/import/preview', '/samba/migration/import/apply'])
+const REPLICA_WRITABLE = new Set(['/auth/login', '/auth/login/mfa', '/auth/logout', '/samba/join', '/samba/fsmo', '/samba/start', '/samba/stop', '/samba/refresh', '/samba/uninstall', '/samba/migration/import/preview', '/samba/migration/import/apply',
+  // B5.1 : état des vagues gardé sur le nœud du contrôleur et demandes déposées pour root, aucune écriture en base
+  '/samba/migration/accounts/refresh', '/samba/migration/waves'])
+const REPLICA_WRITABLE_PREFIX = ['/samba/migration/waves/']   // /samba/migration/waves/:id[/activate|resend|deactivate]
 export interface Ctx {
   event: H3Event
   params: Record<string, string>
@@ -135,7 +138,7 @@ export async function dispatch(event: H3Event): Promise<unknown> {
     if (!isSchemaReady() && !['/health', '/cluster/role'].includes(path)) fail(503, 'schema_pending')   // secondaire en attente des migrations du leader
     if (unsafe) {
       // nœud secondaire du cluster : aucune écriture (ni déploiement de fichiers) ; les modifications se font sur le leader / l'adresse de service
-      if (!REPLICA_WRITABLE.has(path) && await inRecovery()) fail(503, 'replica')
+      if (!REPLICA_WRITABLE.has(path) && !REPLICA_WRITABLE_PREFIX.some((p) => path.startsWith(p) && !path.slice(p.length).includes('..')) && await inRecovery()) fail(503, 'replica')
       checkOrigin(event)
       const len = Number(getRequestHeader(event, 'content-length') ?? 0)
       if (len > cfg().maxBodyBytes) fail(413, 'too_large')

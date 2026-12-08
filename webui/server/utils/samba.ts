@@ -206,15 +206,20 @@ export type SambaRequest =
   | { action: 'fsmo'; password: string }
   | { action: 'nets'; nets: string[] } | { action: 'uninstall'; realm: string; password?: string | null } | { action: 'start' } | { action: 'stop' } | { action: 'status' }
   | { action: 'import'; plan: string; mode: 'preview' } | { action: 'import'; plan: string; mode: 'apply'; sha256: string }
+  // B5.1 : comptes repris ; « accounts » (texte JSON, 0600) porte les mots de passe temporaires (activate) ou les identifiants (deactivate)
+  | { action: 'import'; mode: 'accounts' } | { action: 'import'; mode: 'activate' | 'deactivate'; accounts: string }
 export async function depositSambaRequest(req: SambaRequest): Promise<{ requestedAt: number }> {
   const dir = cfg().generatedDir, ind = join(dir, 'samba-in')
   // un dépôt ancien (non traité) ne doit jamais être relu : on repart d'un dossier propre
   await fs.rm(ind, { recursive: true, force: true })
   try {
     if (['provision', 'join', 'fsmo', 'nets', 'uninstall', 'import'].includes(req.action)) await fs.mkdir(ind, { recursive: true, mode: 0o750 })
-    if (req.action === 'import') {   // B5.0 : plan de reprise (sans secret) et mode ; root revalide tout et lie l'application à l'aperçu
+    if (req.action === 'import' && (req.mode === 'preview' || req.mode === 'apply')) {   // B5.0 : plan de reprise (sans secret) ; root lie l'application à l'aperçu
       await fs.writeFile(join(ind, 'plan.json'), req.plan, { mode: 0o640 })
       await fs.writeFile(join(ind, 'import.json'), JSON.stringify(req.mode === 'apply' ? { mode: 'apply', sha256: req.sha256 } : { mode: 'preview' }) + '\n', { mode: 0o640 })
+    } else if (req.action === 'import') {   // B5.1 : liste, activation ou désactivation de comptes repris ; mots de passe en 0600, effacés par root
+      await fs.writeFile(join(ind, 'import.json'), JSON.stringify({ mode: req.mode }) + '\n', { mode: 0o640 })
+      if (req.mode !== 'accounts') await fs.writeFile(join(ind, 'accounts.json'), req.accounts, { mode: 0o600 })
     }
     if (req.action === 'join') {
       await fs.writeFile(join(ind, 'join.json'), JSON.stringify(req.join) + '\n', { mode: 0o640 })
