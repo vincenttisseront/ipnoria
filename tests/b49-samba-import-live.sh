@@ -6,7 +6,8 @@
 # renommée, utilisateur déplacé), appartenances retirées sans toucher un membre ajouté à la main ; conflits avec des comptes du domaine
 # cible (Administrator, Domain Admins) jamais modifiés ; objet disparu de la source conservé ; objet supprimé dans la cible non recréé ;
 # plan d'un autre domaine source refusé ; B5.1 : comptes repris listés, activés avec un mot de passe temporaire (jamais publié ni
-# journalisé), refus pour tout compte que la reprise n'a pas créé et pour un mot de passe faible, désactivation, reprise rejouée sans effet sur l'état.
+# journalisé), refus pour tout compte que la reprise n'a pas créé et pour un mot de passe faible, désactivation, reprise rejouée sans effet sur l'état ;
+# B5.2 : comptes d'ordinateur préparés (OU reprise, mot de passe à usage unique), nouvelle préparation, poste joint protégé, conflit, listes hostiles.
 # Prérequis : root, samba + samba-ad-provision + python3-samba, ldb-tools ; ignorée sinon. Aucun démon : la base locale suffit.
 set -u
 # shellcheck source=lib.sh
@@ -200,6 +201,45 @@ H7="$(preview "$P4")"; apply "$P4" "$H7"; expect_eq "une reprise rejouée ne dé
 acc deactivate "{\"ids\":[\"$ID_A\"]}"; expect_grep "désactivation" '^ok import Désactivation : 1 compte' <(res)
 expect_eq "compte désactivé (514)" "514" "$(val '(sAMAccountName=adupont)' userAccountControl)"
 H8="$(preview "$P4")"; apply "$P4" "$H8"; expect_eq "une reprise rejouée ne réactive pas un compte désactivé" "514" "$(val '(sAMAccountName=adupont)' userAccountControl)"
+
+echo "== B5.2 : comptes d'ordinateur préparés (mot de passe de jonction à usage unique)"
+ntok() { "$PY" -c '
+import ldb, sys
+from samba.auth import system_session
+from samba.param import LoadParm
+from samba.samdb import SamDB
+from samba.crypto import md4_hash_blob
+lp = LoadParm(); lp.load(sys.argv[1]); db = SamDB(url=sys.argv[2], session_info=system_session(), lp=lp)
+r = db.search(base=db.domain_dn(), scope=ldb.SCOPE_SUBTREE, expression="(sAMAccountName=%s)" % sys.argv[3], attrs=["unicodePwd"])
+print("yes" if len(r) and md4_hash_blob(sys.argv[4].encode("utf-16-le")) == bytes(r[0]["unicodePwd"][0]) else "no")' "$SDIR/etc/smb.conf" "$DB" "$1" "$2"; }
+compj() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); exec(sys.argv[2])' "$T/run/samba-computers.json" "$1"; }
+ID_P1="$(printf '%032x' 40)"; ID_P2="$(printf '%032x' 41)"; ID_ATELIER="$(printf '%032x' 3)"; OTP1='Otp-Kx7m-Pq4r-Zt9w-01'; OTP2='Otp-Hn3c-Rt5v-Wq8z-02'
+samba-tool computer create AUTREPC -H "$DB" >/dev/null 2>&1
+acc stage "{\"computers\":[{\"id\":\"$ID_P1\",\"sam\":\"pc-atelier1\",\"parent\":\"$ID_ATELIER\",\"password\":\"$OTP1\"},{\"id\":\"$ID_P2\",\"sam\":\"AUTREPC\",\"parent\":null,\"password\":\"$OTP2\"}]}"
+expect_grep "préparation : 1 poste, 1 refus" '^ok import Préparation : 1 poste\(s\), 1 échec' <(res)
+expect_eq "compte d'ordinateur non préparé par Ipnoria : conflit, non touché" "conflict" "$(compj 'print([x["error"] for x in d["results"] if not x["ok"]][0])')"
+expect_eq "poste créé dans l'OU reprise" "CN=PC-ATELIER1,OU=Atelier,$BASE" "$(q '(sAMAccountName=PC-ATELIER1$)' dn | sed -n 's/^dn: //p')"
+expect_eq "compte de poste actif (4096), nom DNS dans le domaine cible" "4096|pc-atelier1.new.example.test" "$(val '(sAMAccountName=PC-ATELIER1$)' userAccountControl)|$(val '(sAMAccountName=PC-ATELIER1$)' dNSHostName)"
+expect_eq "SPN HOST posés" "4" "$(q '(sAMAccountName=PC-ATELIER1$)' servicePrincipalName | grep -c '^servicePrincipalName: ')"
+expect_eq "mot de passe de jonction posé (hachage NT)" "yes" "$(ntok 'PC-ATELIER1$' "$OTP1")"
+expect_eq "liste : préparé, pas encore joint" "False" "$(compj 'print([x for x in d["computers"] if x["sam"]=="PC-ATELIER1"][0]["joined"])')"
+expect_nogrep "mot de passe de jonction absent de l'état publié et des journaux" "$OTP1" "$T/run/samba-computers.json" "$T/run/samba-result.json" "$T/log"/*
+acc stage "{\"computers\":[{\"id\":\"$ID_P1\",\"sam\":\"pc-atelier1\",\"parent\":null,\"password\":\"$OTP2\"}]}"
+expect_grep "nouvelle préparation d'un poste non joint" '^ok import Préparation : 1 poste\(s\), 0 échec' <(res)
+expect_eq "nouveau mot de passe : l'ancien ne vaut plus" "yes|no" "$(ntok 'PC-ATELIER1$' "$OTP2")|$(ntok 'PC-ATELIER1$' "$OTP1")"
+expect_eq "nouvelle préparation : poste laissé à sa place" "CN=PC-ATELIER1,OU=Atelier,$BASE" "$(q '(sAMAccountName=PC-ATELIER1$)' dn | sed -n 's/^dn: //p')"
+# le poste rejoint : il change lui-même son mot de passe (simulé ici par un changement en base)
+samba-tool user setpassword 'PC-ATELIER1$' --newpassword='Machine-Changed-Pw-77' -H "$DB" >/dev/null 2>&1
+acc computers; expect_eq "poste joint détecté (mot de passe changé par le poste)" "True" "$(compj 'print([x for x in d["computers"] if x["sam"]=="PC-ATELIER1"][0]["joined"])')"
+acc stage "{\"computers\":[{\"id\":\"$ID_P1\",\"sam\":\"pc-atelier1\",\"parent\":null,\"password\":\"$OTP1\"}]}"
+expect_eq "poste déjà joint : nouvelle préparation refusée, mot de passe intact" "already_joined|no" "$(compj 'print(d["results"][0]["error"])')|$(ntok 'PC-ATELIER1$' "$OTP1")"
+for bad in '{"computers":[{"id":"ABC","sam":"x","parent":null,"password":"Otp-Kx7m-Pq4r-Zt9w"}]}' \
+  "{\"computers\":[{\"id\":\"$ID_P2\",\"sam\":\"nom-bien-trop-long-pour-netbios\",\"parent\":null,\"password\":\"Otp-Kx7m-Pq4r-Zt9w\"}]}" \
+  "{\"computers\":[{\"id\":\"$ID_P2\",\"sam\":\"pc\$\",\"parent\":null,\"password\":\"Otp-Kx7m-Pq4r-Zt9w\"}]}" \
+  "{\"computers\":[{\"id\":\"$ID_P2\",\"sam\":\"pc2\",\"parent\":null,\"password\":\"court\"}]}" \
+  "{\"computers\":[{\"id\":\"$ID_P2\",\"sam\":\"pc2\",\"parent\":null,\"password\":\"Otp-Kx7m-Pq4r-Zt9w\",\"ou\":\"OU=x\"}]}" '{"computers":[]}'; do
+  acc stage "$bad"; expect_grep "liste de postes hostile refusée : ${bad:0:60}" '^ko import .*(invalide|double)' <(res)
+done
 
 echo "== autre domaine source"
 P5="$(plan 'd["source"]={"domainDn": "DC=autre,DC=test", "realm": "autre.test"}')"

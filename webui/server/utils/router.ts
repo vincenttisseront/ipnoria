@@ -17,7 +17,9 @@ export const COOKIE = 'ddi_session'
 // la jonction du second contrôleur se lance depuis la console de son nœud, qui est le secondaire du cluster.
 const REPLICA_WRITABLE = new Set(['/auth/login', '/auth/login/mfa', '/auth/logout', '/samba/join', '/samba/fsmo', '/samba/start', '/samba/stop', '/samba/refresh', '/samba/uninstall', '/samba/migration/import/preview', '/samba/migration/import/apply',
   // B5.1 : état des vagues gardé sur le nœud du contrôleur et demandes déposées pour root, aucune écriture en base
-  '/samba/migration/accounts/refresh', '/samba/migration/waves'])
+  '/samba/migration/accounts/refresh', '/samba/migration/waves', '/samba/migration/computers/refresh',
+  // B5.2 : point de bascule des postes (prépare le compte par root ; l'audit d'un secondaire va au journal du service)
+  '/migrate/v1/machine'])
 const REPLICA_WRITABLE_PREFIX = ['/samba/migration/waves/']   // /samba/migration/waves/:id[/activate|resend|deactivate]
 export interface Ctx {
   event: H3Event

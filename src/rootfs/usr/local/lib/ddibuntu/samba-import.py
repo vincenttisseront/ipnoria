@@ -25,6 +25,12 @@ B5.1 — comptes repris (vagues) ; seuls les comptes CRÉÉS PAR LA REPRISE (tab
   activate CONF MAPDIR FICHIER    pose le mot de passe temporaire fourni (fichier 0600 déposé par la console, effacé après), « à changer à la
                                   prochaine ouverture de session », et réactive le compte ; le mot de passe n'est ni journalisé ni renvoyé
   deactivate CONF MAPDIR FICHIER  désactive les comptes listés (retour arrière d'une vague)
+
+B5.2 — postes (bascule vers le domaine hébergé) ; seuls les comptes d'ordinateur PRÉPARÉS PAR IPNORIA sont touchés :
+  stage CONF MAPDIR FICHIER       prépare le compte du poste (créé s'il n'existe pas, dans l'OU reprise correspondante) avec le mot de passe de
+                                  jonction à usage unique fourni (fichier 0600, effacé après) ; refuse un poste déjà joint (son mot de passe a
+                                  changé depuis la préparation : le réinitialiser casserait sa relation avec le domaine)
+  computers CONF MAPDIR           liste les postes préparés (joint ou non, système déclaré, dernière connexion) ; aucun secret
 """
 import hashlib
 import importlib.util
@@ -621,15 +627,136 @@ def accounts(conf, mapdir):
     mp = load_map(mapdir)
     t = Target(conf)
     rows = []
-    for sid, cur in _mapped_users(t, mp, ["sAMAccountName", "userPrincipalName", "mail", "displayName", "userAccountControl", "pwdLastSet", "lastLogonTimestamp"]).items():
+    for sid, cur in _mapped_users(t, mp, ["sAMAccountName", "userPrincipalName", "mail", "displayName", "userAccountControl", "pwdLastSet", "lastLogonTimestamp", "objectSid"]).items():
         uac = int(_first(cur, "userAccountControl") or 0)
         last = int(_first(cur, "lastLogonTimestamp") or 0)
-        rows.append({"id": sid, "sam": _first(cur, "sAMAccountName"), "upn": _first(cur, "userPrincipalName"), "mail": _first(cur, "mail"),
+        rows.append({"id": sid, "sid": _sid(cur), "sam": _first(cur, "sAMAccountName"), "upn": _first(cur, "userPrincipalName"), "mail": _first(cur, "mail"),
                      "name": _first(cur, "displayName"), "enabled": not (uac & UAC_DISABLE), "mustChange": _first(cur, "pwdLastSet") == "0",
                      # lastLogonTimestamp : intervalles de 100 ns depuis 1601 → secondes Unix (0 = jamais)
                      "lastLogon": int(last / 10_000_000 - 11_644_473_600) if last > 0 else 0})
     rows.sort(key=lambda r: r["sam"].lower())
     return {"realm": t.realm, "netbios": t.netbios, "accounts": rows}
+
+
+def _sid(cur):
+    from samba.dcerpc import security
+    from samba.ndr import ndr_unpack
+    return str(ndr_unpack(security.dom_sid, cur["objectSid"][0])) if "objectSid" in cur else ""
+
+
+# ---- B5.2 : comptes d'ordinateur préparés pour la jonction (mot de passe à usage unique) ----
+NB_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,14}$")
+UAC_WORKSTATION = 0x1000
+
+
+def _computers_entry(mp):
+    c = mp.setdefault("computers", {})
+    if not isinstance(c, dict):
+        die("table de correspondance illisible")
+    return c
+
+
+def computers(conf, mapdir):
+    conf, mapdir = H.confined(conf), H.confined(mapdir)
+    mp = load_map(mapdir)
+    t = Target(conf)
+    rows = []
+    for sid, e in _computers_entry(mp).items():
+        cur = t.by_guid(e.get("guid", ""), ["sAMAccountName", "dNSHostName", "pwdLastSet", "lastLogonTimestamp", "operatingSystem", "userAccountControl"]) if e.get("guid") else None
+        if cur is None:
+            rows.append({"id": sid, "sam": e.get("sam", ""), "present": False, "joined": False, "stagedAt": e.get("at", 0)})
+            continue
+        last = int(_first(cur, "lastLogonTimestamp") or 0)
+        rows.append({"id": sid, "sam": _first(cur, "sAMAccountName").rstrip("$"), "dns": _first(cur, "dNSHostName"), "present": True,
+                     # joint : le poste a changé lui-même le mot de passe à usage unique (pwdLastSet différent de celui de la préparation)
+                     "joined": _first(cur, "pwdLastSet") != str(e.get("pwdLastSet", "")), "os": _first(cur, "operatingSystem"),
+                     "lastLogon": int(last / 10_000_000 - 11_644_473_600) if last > 0 else 0, "stagedAt": e.get("at", 0)})
+    rows.sort(key=lambda r: r["sam"].lower())
+    return {"realm": t.realm, "netbios": t.netbios, "computers": rows}
+
+
+def stage(conf, mapdir, path):
+    conf, mapdir = H.confined(conf), H.confined(mapdir)
+    d = _read_secret(path)
+    if not isinstance(d, dict) or set(d) != {"computers"} or not isinstance(d["computers"], list) or not 0 < len(d["computers"]) <= 1000:
+        die("liste des postes invalide")
+    items = []
+    for c in d["computers"]:
+        if not isinstance(c, dict) or set(c) != {"id", "sam", "parent", "password"} or not isinstance(c["id"], str) or not ID.match(c["id"]) \
+                or not isinstance(c["sam"], str) or not NB_NAME.match(c["sam"]) or not (c["parent"] is None or (isinstance(c["parent"], str) and ID.match(c["parent"]))) \
+                or not isinstance(c["password"], str) or not PW_OK.match(c["password"]):
+            die("liste des postes invalide")
+        items.append(c)
+    if len({c["id"] for c in items}) != len(items) or len({c["sam"].lower() for c in items}) != len(items):
+        die("poste en double")
+    mp = load_map(mapdir)
+    if not mp.get("source"):
+        die("aucune reprise appliquée : les postes rejoignent un domaine où leurs utilisateurs ont été repris")
+    comps = _computers_entry(mp)
+    t = Target(conf)
+    ldb = t.ldb
+    results = []
+    try:
+        for c in items:
+            sam = c["sam"].upper()
+            fqdn = "%s.%s" % (c["sam"].lower(), t.realm)
+            e = comps.get(c["id"])
+            cur = t.by_guid(e["guid"], ["sAMAccountName", "pwdLastSet", "userAccountControl", "objectClass"]) if e and e.get("guid") else None
+            if cur is not None and _first(cur, "pwdLastSet") != str(e.get("pwdLastSet", "")):
+                results.append({"id": c["id"], "sam": sam, "ok": False, "error": "already_joined"})
+                continue
+            if cur is None:
+                owner = t.owner_of("sAMAccountName", sam + "$")
+                if owner:   # jamais un compte d'ordinateur qu'Ipnoria n'a pas préparé
+                    results.append({"id": c["id"], "sam": sam, "ok": False, "error": "conflict"})
+                    continue
+                parent = t.users_dn.replace("CN=Users,", "CN=Computers,", 1)
+                pg = mp["objects"].get(c["parent"]) if c["parent"] else None
+                if pg:
+                    po = t.by_guid(pg, ["objectClass"])
+                    if po is not None and "organizationalUnit" in {str(x) for x in po["objectClass"]}:
+                        parent = str(po.dn)
+                dn = t.child(parent, "CN", sam)
+                try:
+                    t.db.transaction_start()
+                    try:
+                        t.db.add({"dn": dn, "objectClass": "computer", "sAMAccountName": sam + "$", "userAccountControl": str(UAC_WORKSTATION),
+                                  "dNSHostName": fqdn, "servicePrincipalName": ["HOST/%s" % sam, "HOST/%s" % fqdn, "RestrictedKrbHost/%s" % sam, "RestrictedKrbHost/%s" % fqdn]})
+                        _set_machine_pw(t, dn, c["password"])
+                        r = t.db.search(base=dn, scope=ldb.SCOPE_BASE, attrs=["objectGUID", "pwdLastSet"])
+                        t.db.transaction_commit()
+                    except Exception:
+                        t.db.transaction_cancel()
+                        raise
+                except ldb.LdbError as ex:
+                    results.append({"id": c["id"], "sam": sam, "ok": False, "error": "ldb", "detail": str(ex.args[1] if len(ex.args) > 1 else ex)[:200]})
+                    continue
+                comps[c["id"]] = {"guid": t.guid_of(r[0]), "sam": sam, "at": int(time.time()), "pwdLastSet": _first(r[0], "pwdLastSet")}
+                results.append({"id": c["id"], "sam": sam, "ok": True, "created": True, "dn": dn})
+            else:
+                try:   # préparé mais pas encore joint : nouveau mot de passe à usage unique (le précédent ne vaut plus)
+                    _set_machine_pw(t, str(cur.dn), c["password"], enable=int(_first(cur, "userAccountControl") or 0))
+                except ldb.LdbError as ex:
+                    results.append({"id": c["id"], "sam": sam, "ok": False, "error": "ldb", "detail": str(ex.args[1] if len(ex.args) > 1 else ex)[:200]})
+                    continue
+                r = t.by_guid(e["guid"], ["pwdLastSet"])
+                e.update(at=int(time.time()), pwdLastSet=_first(r, "pwdLastSet"))
+                results.append({"id": c["id"], "sam": sam, "ok": True, "created": False, "dn": str(cur.dn)})
+    finally:
+        _write_json(os.path.join(mapdir, "map.json"), mp)
+    out = computers(conf, mapdir)
+    out["results"] = results
+    return out
+
+
+def _set_machine_pw(t, dn, pw, enable=None):
+    ldb = t.ldb
+    m = ldb.Message()
+    m.dn = ldb.Dn(t.db, dn)
+    m["unicodePwd"] = ldb.MessageElement(('"%s"' % pw).encode("utf-16-le"), ldb.FLAG_MOD_REPLACE, "unicodePwd")
+    if enable is not None:
+        m["userAccountControl"] = ldb.MessageElement(str((enable & ~UAC_DISABLE) | UAC_WORKSTATION), ldb.FLAG_MOD_REPLACE, "userAccountControl")
+    t.db.modify(m)
 
 
 def _read_secret(path):
@@ -713,8 +840,12 @@ def main():
         print(json.dumps(accounts(*a), ensure_ascii=False))
     elif cmd in ("activate", "deactivate") and len(a) == 3:
         print(json.dumps(change(cmd, *a), ensure_ascii=False))
+    elif cmd == "computers" and len(a) == 2:
+        print(json.dumps(computers(*a), ensure_ascii=False))
+    elif cmd == "stage" and len(a) == 3:
+        print(json.dumps(stage(*a), ensure_ascii=False))
     else:
-        die("usage : preview|apply|check|accounts|activate|deactivate …", 2)
+        die("usage : preview|apply|check|accounts|activate|deactivate|computers|stage …", 2)
 
 
 if __name__ == "__main__":

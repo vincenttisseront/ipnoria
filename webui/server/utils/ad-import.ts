@@ -20,6 +20,8 @@ const SAM_BAD = /["/\\[\]:;|=,+*?<>@\x00-\x1f\x7f]/
 export interface PlanOu { id: string; name: string; parent: string | null; attrs: Record<string, string> }
 export interface PlanGroup { id: string; sam: string; name: string; parent: string | null; groupType: number; members: string[]; attrs: Record<string, string> }
 export interface PlanUser { id: string; sam: string; name: string; parent: string | null; upn: string; manager: string | null; sourceEnabled: boolean; attrs: Record<string, string> }
+/** B5.2 : poste Windows de la source (bascule par vagues) ; gardé à part du plan (root n'accepte que OU, groupes, utilisateurs). */
+export interface PlanComputer { id: string; sam: string; dns: string; os: string; parent: string | null; enabled: boolean }
 export interface ImportPlan { version: 1; source: { domainDn: string; realm: string }; at: number; ous: PlanOu[]; groups: PlanGroup[]; users: PlanUser[] }
 export interface PlanStats {
   ous: number; groups: number; users: number; usersDisabledInSource: number
@@ -100,7 +102,7 @@ function pickAttrs(e: any, allowed: Record<string, number>, stats: PlanStats): R
   return out
 }
 
-export async function collectPlan(c: LdapLike, opts: { includeDisabled: boolean }, now = Date.now()): Promise<{ plan: ImportPlan; stats: PlanStats }> {
+export async function collectPlan(c: LdapLike, opts: { includeDisabled: boolean }, now = Date.now()): Promise<{ plan: ImportPlan; stats: PlanStats; computers: PlanComputer[] }> {
   const rd = (await c.search('', { scope: 'base', filter: '(objectClass=*)', attributes: ['defaultNamingContext'] })).searchEntries[0] ?? {}
   const domainDn = first(rd.defaultNamingContext)
   const rdns = splitDn(domainDn)
@@ -113,7 +115,8 @@ export async function collectPlan(c: LdapLike, opts: { includeDisabled: boolean 
   const userE = await find(c, domainDn, '(&(objectCategory=person)(objectClass=user))',
     ['objectGUID', 'objectSid', 'sAMAccountName', 'cn', 'userPrincipalName', 'userAccountControl', 'primaryGroupID', 'isCriticalSystemObject', 'manager', ...Object.keys(USER_ATTRS)], ['objectGUID', 'objectSid'])
   const groupE = await find(c, domainDn, '(objectClass=group)', ['objectGUID', 'objectSid', 'sAMAccountName', 'cn', 'groupType', 'member', 'isCriticalSystemObject', ...Object.keys(GROUP_ATTRS)], ['objectGUID', 'objectSid'])
-  if ([ouE, userE, groupE].some((l) => l.length > MAX_ENTRIES)) { stats.truncated = true; throw Object.assign(new Error('annuaire trop volumineux'), { name: 'Truncated' }) }
+  const compE = await find(c, domainDn, '(objectCategory=computer)', ['objectGUID', 'sAMAccountName', 'dNSHostName', 'operatingSystem', 'userAccountControl', 'isCriticalSystemObject'], ['objectGUID'])
+  if ([ouE, userE, groupE, compE].some((l) => l.length > MAX_ENTRIES)) { stats.truncated = true; throw Object.assign(new Error('annuaire trop volumineux'), { name: 'Truncated' }) }
 
   // unités d'organisation retenues, puis rattachement de chaque objet à l'unité retenue la plus proche (sinon : conteneur par défaut)
   const ouByDn = new Map<string, PlanOu>()
@@ -187,11 +190,20 @@ export async function collectPlan(c: LdapLike, opts: { includeDisabled: boolean 
     const gid = idByRid.get(rid), g = gid ? groups.find((x) => x.id === gid) : undefined
     if (g && !g.members.includes(uid)) { g.members.push(uid); g.members.sort((a, b) => a.localeCompare(b)) }
   }
+  // postes Windows (ni serveurs, ni contrôleurs, ni autres systèmes) : candidats à la bascule ; nom NetBIOS valide seulement
+  const computers: PlanComputer[] = []
+  for (const e of compE) {
+    const id = guidHex(buf(e.objectGUID)), sam = first(e.sAMAccountName).replace(/\$$/, ''), os = first(e.operatingSystem), uac = Number(first(e.userAccountControl)) || 0
+    if (!id || first(e.isCriticalSystemObject).toUpperCase() === 'TRUE' || (uac & 0x2000) !== 0 || !/windows/i.test(os) || /server/i.test(os)) continue
+    if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,14}$/.test(sam)) continue
+    computers.push({ id, sam, dns: first(e.dNSHostName).toLowerCase().slice(0, 255), os: os.slice(0, 128), parent: nearestOu(String(e.dn)), enabled: (uac & 2) === 0 })
+  }
+  computers.sort((a, b) => a.sam.localeCompare(b.sam))
   const ous = [...ouByDn.values()].sort((a, b) => a.id.localeCompare(b.id))
   groups.sort((a, b) => a.id.localeCompare(b.id))
   users.sort((a, b) => a.id.localeCompare(b.id))
   Object.assign(stats, { ous: ous.length, groups: groups.length, users: users.length })
-  return { plan: { version: 1, source: { domainDn: rdns.join(','), realm }, at: now, ous, groups, users }, stats }
+  return { plan: { version: 1, source: { domainDn: rdns.join(','), realm }, at: now, ous, groups, users }, stats, computers }
 }
 
 /** Texte exact déposé pour root ; son empreinte SHA-256 lie l'application à l'aperçu. */

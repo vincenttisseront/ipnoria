@@ -1,4 +1,4 @@
-# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B4, B5.0 et B5.1)
+# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B4, B5.0, B5.1 et B5.2a)
 
 Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
@@ -63,6 +63,19 @@ Carte « Activation des comptes par vagues » de l'onglet Migration, sur le nœu
 
 Limites : un courriel porte le mot de passe en clair jusqu'à la boîte du destinataire (le chiffrement ne couvre que le trajet vers le serveur d'envoi) ; d'où un mot de passe **temporaire, à changer** et la désactivation possible des comptes non utilisés. **Aucun poste Windows essayé** (changement du mot de passe à la première ouverture de session sur un poste).
 
+## Bascule des postes, côté Ipnoria (B5.2a)
+
+Décisions de l'utilisateur (2026-12-08) : **reprendre l'ancien profil** de chaque utilisateur, les postes utilisent **déjà le DNS d'Ipnoria** (le renvoi B4 suffit), le script est lancé par une **GPO de démarrage dans l'AD actuel**, limitée au groupe de la vague (B5.2b).
+
+- **Inventaire** : l'aperçu de la reprise lit aussi les postes Windows de la source (ni serveurs, ni contrôleurs, ni autres systèmes, nom NetBIOS valide), rattachés à leur OU reprise ; gardés sur le nœud (`samba-import-computers.json`), jamais dans le plan déposé pour root.
+- **Vagues** : une vague peut contenir des utilisateurs et des postes (un poste dans une seule vague). « Ouvrir la bascule » (confirmée par le nom) exige le keytab du service (celui de l'enrôlement 0.18 : les postes s'authentifient avec leur compte de l'**ancien** domaine), l'annuaire actuel connecté (vérification du compte du poste, recherche des utilisateurs de ses profils) et des comptes repris. Une vague à bascule ouverte n'est ni modifiable ni supprimable.
+- **Point de bascule** `POST /api/migrate/v1/machine`, public, ouvert par la seule authentification Kerberos « Negotiate » du compte machine ; invisible (404) quand aucune bascule n'est ouverte ; refus journalisés (borne par principal) : compte utilisateur, poste hors vague ouverte, compte désactivé dans l'ancien annuaire, plus de 6 demandes par heure. Corps : `{ "profiles": [SID…] }` (SID des profils présents sur le poste, 64 au plus).
+- **Préparation juste à temps** : la console génère un mot de passe de jonction (32 caractères, ~190 bits), le dépose pour root (0600, effacé) ; root crée le compte `NOM$` du poste dans l'OU reprise correspondante (sinon `CN=Computers`), actif, avec `dNSHostName` et SPN `HOST`, ou lui pose un nouveau mot de passe s'il est préparé mais pas encore joint ; un compte d'ordinateur qu'Ipnoria n'a pas préparé n'est jamais touché ; **un poste déjà joint** (il a changé lui-même son mot de passe) n'est plus réinitialisé. La réponse (`Cache-Control: no-store`) donne le domaine, le NetBIOS, le DN du compte, le mot de passe de jonction, les adresses des contrôleurs et la **correspondance ancien SID → nouveau SID** des seuls utilisateurs repris. Le mot de passe n'existe que le temps de la réponse : ni base, ni fichier, ni audit, ni journal.
+- Les préparations passent une à une (20 postes en attente au plus ; au-delà : 503 avec `Retry-After`, le poste réessaie).
+- **Suivi** par poste : contacté, compte préparé, profils trouvés, joint (vu par le contrôleur), erreur.
+
+Vérifié : vrai jeton Kerberos d'un poste de l'ancien domaine, préparation par le vrai root dans un vrai domaine cible, hachage NT du domaine = mot de passe renvoyé, correspondance des SID (e2e-iter69) ; sur un contrôleur en service, ticket Kerberos du poste avec le mot de passe de jonction puis changement de ce mot de passe par le poste, détecté comme « joint » (b48). **Non vérifié** : la jonction d'un vrai poste Windows (B5.2b).
+
 ## DNS du domaine (B4)
 
 Les postes trouvent leurs contrôleurs par DNS (enregistrements SRV de la zone du domaine). Dès la réservation, le rendu du BIND d'Ipnoria contient une **zone de renvoi gérée** : `zone "<domaine>" { type forward; forward only; forwarders { <adresses de tous les contrôleurs réservés>; }; }`, dans chaque vue récursive, recalculée à chaque contrôleur ajouté ou retiré (à déployer, comme l'exclusion d'adresse). Un poste qui interroge Ipnoria trouve donc le domaine ; ses **mises à jour DNS vont directement au contrôleur** désigné par le SOA de la zone (une mise à jour envoyée au BIND est refusée : vu au labo). Dans l'autre sens, chaque contrôleur renvoie au BIND d'Ipnoria ce qu'il ne sert pas (`dns forwarder`, B2.0).
@@ -120,4 +133,4 @@ Côté source, une liste découpée en tranches (`member;range=…`, AD Microsof
 
 ## Tests
 
-`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts`, `webui/tests/unit-samba-dns.test.ts`, `webui/tests/unit-samba-waves.test.ts`, `webui/tests/e2e-iter68.test.ts` : voir `TESTING.md`.
+`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts`, `webui/tests/unit-samba-dns.test.ts`, `webui/tests/unit-samba-waves.test.ts`, `webui/tests/e2e-iter68.test.ts`, `webui/tests/e2e-iter69.test.ts` : voir `TESTING.md`.

@@ -10,13 +10,16 @@ import { audit, fail, route } from '../utils/router'
 import { getSetting, query, setSetting } from '../utils/db'
 import { configStateFast } from '../utils/apply'
 import { readClusterState } from '../utils/cluster'
-import { depositSambaRequest, existingPassword, loadPlan, loadPlanMeta, readSambaImport, storePlan, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, reservedAddresses, sambaRequestPending } from '../utils/samba'
+import { depositSambaRequest, existingPassword, loadComputers, loadPlan, loadPlanMeta, readSambaImport, storeComputers, storePlan, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, reservedAddresses, sambaRequestPending } from '../utils/samba'
 import type { SambaMember, SambaSettings } from '../utils/samba'
 import { z } from 'zod'
 import { assessReport, collectReport } from '../utils/ad-report'
 import { collectPlan, planSha256, planText } from '../utils/ad-import'
 import { loadConfig } from '../utils/alert-config'
-import { currentJob, jobRunning, loadWaves, missingMail, newWave, readAccounts, saveWaves, smtpForPasswords, startActivation, startDeactivation, type Account, type Wave } from '../utils/samba-waves'
+import { computersOpen, currentJob, jobRunning, loadWaves, missingMail, newWave, readAccounts, readComputers, saveWaves, smtpForPasswords, startActivation, startDeactivation, type Account, type Wave } from '../utils/samba-waves'
+import type { PlanComputer } from '../utils/ad-import'
+import { loadKeytab } from '../utils/enroll'
+import { dirComplete, loadDir } from '../utils/radius-dir-store'
 import { withService } from '../utils/radius-dir'
 import { factoryFor } from '../utils/radius-dir-store'
 
@@ -287,6 +290,7 @@ route('POST', '/samba/migration/import/preview', 'admin', async (c) => {
     const text = planText(s.value.plan), sha256 = planSha256(text)
     const meta = { sha256, at: s.value.plan.at, server: s.server, includeDisabled: b.includeDisabled, stats: s.value.stats }
     await storePlan(text, meta)
+    await storeComputers(s.value.computers)   // B5.2 : postes Windows de la source, candidats aux vagues de bascule
     await depositSambaRequest({ action: 'import', plan: text, mode: 'preview' })
     await audit(c, 'samba_import_preview', 'samba', undefined, { ok: true, server: s.server, sha256, ous: meta.stats.ous, groups: meta.stats.groups, users: meta.stats.users })
     return { plan: meta }
@@ -320,7 +324,7 @@ async function wavePre() {
   if (!(await readSambaStatus())?.provisioned) fail(409, 'samba_not_provisioned')
   if (jobRunning()) fail(409, 'samba_busy')
 }
-function waveView(w: Wave, acc: Map<string, Account>) {
+function waveView(w: Wave, acc: Map<string, Account>, pcs: Map<string, PlanComputer> = new Map(), staged: Map<string, { joined: boolean; os?: string; lastLogon?: number }> = new Map()) {
   const now = Date.now()
   const users = w.users.map((id) => {
     const a = acc.get(id), m = w.mail[id]
@@ -328,14 +332,24 @@ function waveView(w: Wave, acc: Map<string, Account>) {
     return { id, sam: a?.sam ?? '', name: a?.name ?? '', mail: a?.mail ?? '', known: !!a, enabled: !!a?.enabled, mustChange: !!a?.mustChange, lastLogon: a?.lastLogon ?? 0, mailState: m ?? null, unused }
   })
   const n = (f: (u: (typeof users)[number]) => boolean) => users.filter(f).length
-  return { ...w, users, counts: { total: users.length, enabled: n((u) => u.enabled), signedIn: n((u) => u.enabled && !u.mustChange), mailed: n((u) => !!u.mailState?.ok), mailFailed: n((u) => u.mailState?.ok === false), missingMail: missingMail(w, acc).length, unused: n((u) => u.unused) } }
+  const computers = (w.computers ?? []).map((id) => {
+    const p = pcs.get(id), st = staged.get(id), cs = w.comp?.[id]
+    return { id, sam: p?.sam ?? '', os: p?.os ?? '', known: !!p, contacts: cs?.contacts ?? 0, lastContact: cs?.lastContact ?? 0, stagedAt: cs?.stagedAt ?? 0, profiles: cs?.profiles ?? 0,
+      error: cs?.error ?? null, joined: !!st?.joined, newOs: st?.os ?? '', lastLogon: st?.lastLogon ?? 0 }
+  })
+  return { ...w, users, computers, open: computersOpen(w), computerCounts: { total: computers.length, contacted: computers.filter((x) => x.contacts > 0).length, staged: computers.filter((x) => x.stagedAt).length, joined: computers.filter((x) => x.joined).length, errors: computers.filter((x) => x.error).length }, counts: { total: users.length, enabled: n((u) => u.enabled), signedIn: n((u) => u.enabled && !u.mustChange), mailed: n((u) => !!u.mailState?.ok), mailFailed: n((u) => u.mailState?.ok === false), missingMail: missingMail(w, acc).length, unused: n((u) => u.unused) } }
 }
 route('GET', '/samba/migration/waves', 'admin', async () => {
-  const [acc, store, c, status, pending] = await Promise.all([readAccounts(), loadWaves(), loadConfig(), readSambaStatus(), sambaRequestPending()])
+  const [acc, store, c, status, pending, pcList, staged, kt, dir] = await Promise.all([readAccounts(), loadWaves(), loadConfig(), readSambaStatus(), sambaRequestPending(), loadComputers<PlanComputer>(), readComputers(), loadKeytab(), loadDir()])
   const map = new Map((acc?.accounts ?? []).map((a) => [a.id, a]))
+  const pcs = new Map(pcList.map((p) => [p.id, p])), stagedMap = new Map((staged?.computers ?? []).map((x) => [x.id, x]))
+  const pcInWave = new Set(store.waves.flatMap((w) => w.computers ?? []))
   const inWave = new Set(store.waves.flatMap((w) => w.users))
   return { provisioned: !!status?.provisioned, accounts: acc ? { at: acc.at, ok: acc.ok, message: acc.message, list: acc.accounts.map((a) => ({ ...a, wave: store.waves.find((w) => w.users.includes(a.id))?.id ?? null })) } : null,
-    free: (acc?.accounts ?? []).filter((a) => !inWave.has(a.id)).length, waves: store.waves.map((w) => waveView(w, map)), smtp: smtpForPasswords(c), job: currentJob(), requestPending: pending, unusedDays: MIG_DAYS_UNUSED }
+    free: (acc?.accounts ?? []).filter((a) => !inWave.has(a.id)).length, waves: store.waves.map((w) => waveView(w, map, pcs, stagedMap)), smtp: smtpForPasswords(c), job: currentJob(), requestPending: pending, unusedDays: MIG_DAYS_UNUSED,
+    // B5.2 : postes Windows de la source (lus avec le plan) et prérequis de la bascule
+    computers: pcList.map((p) => ({ ...p, wave: store.waves.find((w) => (w.computers ?? []).includes(p.id))?.id ?? null })), computersAt: staged?.at ?? 0,
+    bascule: { keytab: !!kt, directory: dirComplete(dir), keytabRealm: kt?.realm ?? null, free: pcList.filter((p) => !pcInWave.has(p.id)).length } }
 })
 route('POST', '/samba/migration/accounts/refresh', 'admin', async (c) => {
   await wavePre()
@@ -343,21 +357,24 @@ route('POST', '/samba/migration/accounts/refresh', 'admin', async (c) => {
   await audit(c, 'samba_accounts_refresh', 'samba', undefined, {})
   return { ok: true }
 })
-const waveBody = z.object({ name: z.string().trim().min(1).max(64).regex(/^[^\x00-\x1f\x7f]+$/), users: z.array(z.string().regex(/^[0-9a-f]{32}$/)).min(1).max(5000) }).strict()
-async function checkMembers(users: string[], except?: string) {
-  const acc = await accountsMap(), store = await loadWaves()
+const waveBody = z.object({ name: z.string().trim().min(1).max(64).regex(/^[^\x00-\x1f\x7f]+$/), users: z.array(z.string().regex(/^[0-9a-f]{32}$/)).max(5000),
+  computers: z.array(z.string().regex(/^[0-9a-f]{32}$/)).max(5000).default([]) }).strict().refine((b) => b.users.length + b.computers.length > 0, { message: 'empty' })
+async function checkMembers(users: string[], computers: string[], except?: string) {
+  const acc = await accountsMap(), store = await loadWaves(), pcs = new Set((await loadComputers<PlanComputer>()).map((p) => p.id))
   if (new Set(users).size !== users.length || users.some((u) => !acc.has(u))) fail(409, 'samba_wave_unknown_user')
+  if (new Set(computers).size !== computers.length || computers.some((p) => !pcs.has(p))) fail(409, 'samba_wave_unknown_computer')
   if (store.waves.some((w) => w.id !== except && w.users.some((u) => users.includes(u)))) fail(409, 'samba_wave_user_taken')
+  if (store.waves.some((w) => w.id !== except && (w.computers ?? []).some((p) => computers.includes(p)))) fail(409, 'samba_wave_computer_taken')
   return store
 }
 route('POST', '/samba/migration/waves', 'admin', async (c) => {
   const b = await c.body(waveBody)
   await context()
-  const store = await checkMembers(b.users)
+  const store = await checkMembers(b.users, b.computers)
   if (store.waves.some((w) => w.name.toLowerCase() === b.name.toLowerCase())) fail(409, 'samba_wave_name_taken')
-  const w = newWave(b.name, b.users)
+  const w: Wave = { ...newWave(b.name, b.users), computers: b.computers }
   store.waves.push(w); await saveWaves(store)
-  await audit(c, 'samba_wave_create', 'samba', undefined, { wave: w.name, users: w.users.length })
+  await audit(c, 'samba_wave_create', 'samba', undefined, { wave: w.name, users: w.users.length, computers: b.computers.length })
   return { id: w.id }
 })
 async function waveOr404(id: string) { const s = await loadWaves(), w = s.waves.find((x) => x.id === id); if (!w) fail(404, 'not_found'); return { s, w: w! } }
@@ -365,11 +382,11 @@ route('PUT', '/samba/migration/waves/:id', 'admin', async (c) => {
   const b = await c.body(waveBody)
   await context()
   const { w } = await waveOr404(c.params.id!)
-  if (w.activatedAt && !w.deactivatedAt) fail(409, 'samba_wave_active')
-  const store = await checkMembers(b.users, w.id)
+  if ((w.activatedAt && !w.deactivatedAt) || computersOpen(w)) fail(409, 'samba_wave_active')
+  const store = await checkMembers(b.users, b.computers, w.id)
   if (store.waves.some((x) => x.id !== w.id && x.name.toLowerCase() === b.name.toLowerCase())) fail(409, 'samba_wave_name_taken')
   const t = store.waves.find((x) => x.id === w.id)!
-  Object.assign(t, { name: b.name, users: b.users })
+  Object.assign(t, { name: b.name, users: b.users, computers: b.computers })
   await saveWaves(store)
   await audit(c, 'samba_wave_update', 'samba', undefined, { wave: b.name, users: b.users.length })
   return { ok: true }
@@ -377,7 +394,7 @@ route('PUT', '/samba/migration/waves/:id', 'admin', async (c) => {
 route('DELETE', '/samba/migration/waves/:id', 'admin', async (c) => {
   await context()
   const { s, w } = await waveOr404(c.params.id!)
-  if (w.activatedAt && !w.deactivatedAt) fail(409, 'samba_wave_active')
+  if ((w.activatedAt && !w.deactivatedAt) || computersOpen(w)) fail(409, 'samba_wave_active')
   s.waves = s.waves.filter((x) => x.id !== w.id); await saveWaves(s)
   await audit(c, 'samba_wave_delete', 'samba', undefined, { wave: w.name })
   return { ok: true }
@@ -389,6 +406,7 @@ route('POST', '/samba/migration/waves/:id/activate', 'admin', async (c) => {
   await wavePre()
   const { w } = await waveOr404(c.params.id!)
   if (b.confirm !== w.name) fail(400, 'samba_confirm_mismatch')
+  if (!w.users.length) fail(409, 'samba_wave_no_users')
   const smtp = smtpForPasswords(await loadConfig())
   if (!smtp.ok) fail(409, `samba_wave_${smtp.reason}`)
   const acc = await accountsMap(), missing = missingMail(w, acc)
@@ -422,5 +440,40 @@ route('POST', '/samba/migration/waves/:id/deactivate', 'admin', async (c) => {
   const { w } = await waveOr404(c.params.id!)
   if (b.confirm !== w.name) fail(400, 'samba_confirm_mismatch')
   startDeactivation(w, auditJob(c, w))
+  return { ok: true }
+})
+
+// ---- B5.2 : bascule des postes d'une vague (le point de bascule /migrate/v1/machine ne sert que les vagues ouvertes de ce nœud) ----
+route('POST', '/samba/migration/computers/refresh', 'admin', async (c) => {
+  await wavePre()
+  await depositSambaRequest({ action: 'import', mode: 'computers' })
+  await audit(c, 'samba_computers_refresh', 'samba', undefined, {})
+  return { ok: true }
+})
+route('POST', '/samba/migration/waves/:id/computers/open', 'admin', async (c) => {
+  const b = await c.body(z.object({ confirm: z.string() }).strict())
+  await context()
+  if (!(await readSambaStatus())?.provisioned) fail(409, 'samba_not_provisioned')
+  const { s, w } = await waveOr404(c.params.id!)
+  if (b.confirm !== w.name) fail(400, 'samba_confirm_mismatch')
+  if (!(w.computers ?? []).length) fail(409, 'samba_wave_no_computers')
+  // le poste s'authentifie par son compte de l'ancien domaine (keytab du service, comme l'enrôlement) ; l'ancien annuaire sert à vérifier
+  // son compte et à retrouver les utilisateurs de ses profils ; il faut des comptes repris pour qu'il y ait des profils à reprendre
+  if (!(await loadKeytab())) fail(409, 'samba_bascule_no_keytab')
+  if (!dirComplete(await loadDir())) fail(409, 'samba_bascule_no_directory')
+  if (!((await readAccounts())?.accounts.length)) fail(409, 'samba_bascule_no_accounts')
+  const t = s.waves.find((x) => x.id === w.id)!
+  t.computersOpenedAt = Date.now(); delete t.computersClosedAt
+  await saveWaves(s)
+  await audit(c, 'samba_bascule_open', 'samba', undefined, { wave: w.name, computers: (w.computers ?? []).length })
+  return { ok: true }
+})
+route('POST', '/samba/migration/waves/:id/computers/close', 'admin', async (c) => {
+  await context()
+  const { s, w } = await waveOr404(c.params.id!)
+  const t = s.waves.find((x) => x.id === w.id)!
+  t.computersClosedAt = Date.now()
+  await saveWaves(s)
+  await audit(c, 'samba_bascule_close', 'samba', undefined, { wave: w.name })
   return { ok: true }
 })

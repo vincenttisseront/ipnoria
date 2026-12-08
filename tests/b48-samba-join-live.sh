@@ -159,6 +159,22 @@ printf '{"ids":["00000000000000000000000000000003"]}' > "$T/n1/gen/samba-in/acco
 expect_grep "désactivation sur un contrôleur en service" '^ok import Désactivation : 1 compte' <(res n1)
 expect_grep "compte désactivé : ouverture de session refusée (533)" 'data 533' <(bindmsg "$A1" "$TPW")
 expect_nogrep "mot de passe temporaire absent des journaux et de l'état" "$TPW" "$T/n1/run/samba-accounts.json" "$T/n1/run/samba-result.json" "$T/n1/log"/*
+# B5.2 : compte de poste préparé avec un mot de passe de jonction à usage unique ; le KDC délivre un ticket au poste avec ce mot de passe,
+# puis le poste change lui-même son mot de passe (ce que fait Windows en rejoignant) : Ipnoria le voit joint et refuse de le réinitialiser
+OTP='Otp-Kx7m-Pq4r-Zt9w-48'; CC="FILE:$T/cc-poste"
+# client d'essai : la configuration du contrôleur, plus le serveur de changement de mot de passe (inutile à Samba lui-même)
+KC="$T/krb5-poste.conf"; sed "s|^\(\t\tkdc = $A1\)$|\1\n\t\tkpasswd_server = $A1|" "$T/n1/state/samba/etc/krb5.conf" > "$KC"
+stage_pc() { rm -rf "$T/n1/gen/samba-in"; mkdir -p "$T/n1/gen/samba-in"; printf '{"mode":"stage"}' > "$T/n1/gen/samba-in/import.json"
+  printf '{"computers":[{"id":"00000000000000000000000000000050","sam":"pc-essai","parent":"00000000000000000000000000000001","password":"%s"}]}' "$1" > "$T/n1/gen/samba-in/accounts.json"; request n1 import; }
+stage_pc "$OTP"; expect_grep "poste préparé sur un contrôleur en service" '^ok import Préparation : 1 poste' <(res n1)
+if printf '%s\n' "$OTP" | KRB5_CONFIG="$KC" KRB5CCNAME="$CC" kinit --password-file=STDIN "PC-ESSAI\$@${REALM^^}" >/dev/null 2>&1 \
+   || printf '%s\n' "$OTP" | KRB5_CONFIG="$KC" KRB5CCNAME="$CC" kinit "PC-ESSAI\$@${REALM^^}" >/dev/null 2>&1; then ok "ticket Kerberos du poste avec le mot de passe de jonction"; else ko "ticket Kerberos du poste refusé"; fi
+NEWPW='Poste-Nouveau-Mdp-Machine-2026-xyz'
+if printf '%s\n%s\n%s\n' "$OTP" "$NEWPW" "$NEWPW" | KRB5_CONFIG="$KC" KRB5CCNAME="$CC" kpasswd "PC-ESSAI\$@${REALM^^}" >/dev/null 2>&1; then ok "le poste change lui-même son mot de passe (comme à la jonction)"; else ko "changement de mot de passe par le poste refusé"; fi
+rm -rf "$T/n1/gen/samba-in"; mkdir -p "$T/n1/gen/samba-in"; printf '{"mode":"computers"}' > "$T/n1/gen/samba-in/import.json"; request n1 import
+expect_eq "poste vu joint" "True" "$(python3 -c 'import json,sys; print([x for x in json.load(open(sys.argv[1]))["computers"] if x["sam"]=="PC-ESSAI"][0]["joined"])' "$T/n1/run/samba-computers.json")"
+stage_pc 'Otp-Autre-Mdp-Kx7m-99'; expect_eq "poste joint : nouvelle préparation refusée" "already_joined" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["results"][0].get("error"))' "$T/n1/run/samba-computers.json")"
+if printf '%s\n' "$NEWPW" | KRB5_CONFIG="$KC" KRB5CCNAME="$CC" kinit "PC-ESSAI\$@${REALM^^}" >/dev/null 2>&1; then ok "relation du poste intacte (son mot de passe vaut toujours)"; else ko "relation du poste cassée"; fi
 
 echo "== rôles FSMO vers le nœud 2"
 rm -rf "$T/n2/gen/samba-in"; mkdir -p "$T/n2/gen/samba-in"; printf '%s' "mauvais-$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo

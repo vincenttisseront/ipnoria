@@ -60,6 +60,14 @@ function fixture() {
     group(`CN=G-Big,CN=Users,${D}`, 'G-Big', 1106, -2147483640, { 'member;range=0-1': [alice.dn, bob.dn] }),
     group(`CN=App,CN=Users,${D}`, 'App', 1107, 32),
   ]
+  const pcs = [
+    { dn: `CN=PC1,OU=Compta,OU=Siege,${D}`, objectGUID: guid(), sAMAccountName: 'PC1$', dNSHostName: 'PC1.old.example.test', operatingSystem: 'Windows 11 Pro', userAccountControl: '4096' },
+    { dn: `CN=PC2,CN=Computers,${D}`, objectGUID: guid(), sAMAccountName: 'PC2$', operatingSystem: 'Windows 10 Enterprise', userAccountControl: '4098' },
+    { dn: `CN=SRV1,CN=Computers,${D}`, objectGUID: guid(), sAMAccountName: 'SRV1$', operatingSystem: 'Windows Server 2022 Standard', userAccountControl: '4096' },
+    { dn: `CN=DC1,OU=Domain Controllers,${D}`, objectGUID: guid(), sAMAccountName: 'DC1$', operatingSystem: 'Windows Server 2022', userAccountControl: '532480', isCriticalSystemObject: 'TRUE' },
+    { dn: `CN=LNX1,CN=Computers,${D}`, objectGUID: guid(), sAMAccountName: 'LNX1$', operatingSystem: 'Ubuntu', userAccountControl: '4096' },
+    { dn: `CN=TROP-LONG,CN=Computers,${D}`, objectGUID: guid(), sAMAccountName: 'NOM-BIEN-TROP-LONG$', operatingSystem: 'Windows 11 Pro', userAccountControl: '4096' },
+  ]
   const c: LdapLike & { calls: string[] } = {
     calls: [],
     async bind() { return undefined }, async unbind() { return undefined },
@@ -69,6 +77,7 @@ function fixture() {
       if (o.filter === '(objectClass=organizationalUnit)') return { searchEntries: ous }
       if (o.filter.includes('objectCategory=person')) return { searchEntries: users }
       if (o.filter === '(objectClass=group)') return { searchEntries: groups }
+      if (o.filter === '(objectCategory=computer)') return { searchEntries: pcs }
       if (base === `CN=G-Big,CN=Users,${D}` && o.attributes[0] === 'member;range=2-*') return { searchEntries: [{ dn: base, 'member;range=2-*': [users[9]!.dn] }] }
       return { searchEntries: [] }
     },
@@ -140,5 +149,11 @@ describe('plan de reprise', () => {
     const { c } = fixture()
     const bad: LdapLike = { ...c, async search(base, o) { return base === '' ? { searchEntries: [{ defaultNamingContext: 'O=Exemple' }] } : c.search(base, o) } }
     await expect(collectPlan(bad, { includeDisabled: false })).rejects.toThrow(/inattendu/)
+  })
+  it('B5.2 : postes Windows de la source (ni serveurs, ni contrôleurs, ni autres systèmes, ni noms NetBIOS invalides), rattachés à leur OU', async () => {
+    const { computers, plan } = await collectPlan(fixture().c, { includeDisabled: false })
+    const compta = plan.ous.find((o) => o.name === 'Compta')!.id
+    expect(computers.map((x) => [x.sam, x.parent, x.enabled, x.dns])).toEqual([['PC1', compta, true, 'pc1.old.example.test'], ['PC2', null, false, '']])
+    expect(JSON.stringify(plan)).not.toContain('PC1')   // jamais dans le plan déposé pour root
   })
 })

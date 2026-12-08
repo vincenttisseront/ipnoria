@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_CONFIG } from '../server/utils/alert-config'
-import { genTempPassword, missingMail, parseAccounts, passwordMail, smtpForPasswords, type Account } from '../server/utils/samba-waves'
+import { genJoinPassword, genTempPassword, missingMail, parseAccounts, parseComputers, passwordMail, sidFilter, smtpForPasswords, stageSerial, STAGE_MAX_WAITING, type Account } from '../server/utils/samba-waves'
 
 describe('mot de passe temporaire', () => {
   it('quatre groupes de quatre, lisibles, quatre catégories, aléatoires', () => {
@@ -77,8 +77,41 @@ describe('état publié par root', () => {
 describe('routeur', () => {
   it('routes des vagues permises sur un secondaire (dépôts et état local seulement), rien d\'autre sous le préfixe', () => {
     const src = readFileSync(join(__dirname, '../server/utils/router.ts'), 'utf8')
-    expect(src).toContain("'/samba/migration/accounts/refresh', '/samba/migration/waves'])")
+    expect(src).toContain("'/samba/migration/accounts/refresh', '/samba/migration/waves', '/samba/migration/computers/refresh',")
+    expect(src).toContain("  '/migrate/v1/machine'])")
     expect(src).toContain("const REPLICA_WRITABLE_PREFIX = ['/samba/migration/waves/']")
     expect(src).toMatch(/REPLICA_WRITABLE_PREFIX\.some\(\(p\) => path\.startsWith\(p\) && !path\.slice\(p\.length\)\.includes\('\.\.'\)\)/)
+  })
+})
+
+describe('B5.2 : bascule des postes', () => {
+  it('SID → filtre LDAP échappé octet par octet (forme binaire d\'un objectSid) ; formes fausses refusées', () => {
+    expect(sidFilter('S-1-5-21-1111-2222-3333-1105')).toBe('(objectSid=\\01\\05\\00\\00\\00\\00\\00\\05\\15\\00\\00\\00\\57\\04\\00\\00\\ae\\08\\00\\00\\05\\0d\\00\\00\\51\\04\\00\\00)')
+    for (const bad of ['S-1-5-21-1-2-3-4)(objectClass=*', 'S-1-5', 'S-1-5-21-99999999999-1', 'pas un sid', 'S-1-5-21-1-2-3-4-'] ) expect(sidFilter(bad)).toBeNull()
+  })
+  it('mot de passe de jonction : 32 caractères alphanumériques, trois catégories, aléatoire, accepté par root', () => {
+    const seen = new Set<string>()
+    for (let i = 0; i < 300; i++) { const p = genJoinPassword(); expect(p).toMatch(/^[A-Za-z0-9]{32}$/); expect(p).toMatch(/[A-Z]/); expect(p).toMatch(/[a-z]/); expect(p).toMatch(/\d/); seen.add(p) }
+    expect(seen.size).toBe(300)
+  })
+  it('état des postes publié par root assaini', () => {
+    const s = parseComputers(JSON.stringify({ at: 3, mode: 'stage', ok: true, realm: 'r.test', netbios: 'R; rm -rf', computers: [{ id: 'c'.repeat(32), sam: 'PC1-trop-long-pour-netbios', present: true, joined: 'yes', os: 'Windows 11' }, { id: 'x' }],
+      results: [{ id: 'c'.repeat(32), ok: true, created: true, dn: 'CN=PC1', password: 'jamais' }] }))!
+    expect(s.netbios).toBe('')
+    expect(s.computers).toEqual([{ id: 'c'.repeat(32), sam: 'PC1-trop-long-p', dns: '', present: true, joined: false, os: 'Windows 11', lastLogon: 0, stagedAt: 0 }])
+    expect(s.results).toEqual([{ id: 'c'.repeat(32), sam: '', ok: true, error: '', dn: 'CN=PC1', created: true }])
+    expect(JSON.stringify(s)).not.toContain('jamais')
+  })
+  it('préparations une à une, file bornée (les postes en trop réessaieront)', async () => {
+    const order: number[] = []
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    const runs = Array.from({ length: STAGE_MAX_WAITING }, (_, i) => stageSerial(async () => { if (i === 0) await gate; order.push(i); return i }))
+    expect(runs.every((r) => r !== null)).toBe(true)
+    expect(stageSerial(async () => 99)).toBeNull()
+    release()
+    expect(await Promise.all(runs as Promise<number>[])).toEqual(Array.from({ length: STAGE_MAX_WAITING }, (_, i) => i))
+    expect(order).toEqual(Array.from({ length: STAGE_MAX_WAITING }, (_, i) => i))
+    expect(await stageSerial(async () => 7)).toBe(7)
   })
 })

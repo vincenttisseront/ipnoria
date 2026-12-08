@@ -13,10 +13,15 @@ import { ADDRESS_RE, sendMail } from './smtp'
 import { loadConfig, plain, type AlertConfig } from './alert-config'
 import { depositSambaRequest } from './samba'
 
-export interface Account { id: string; sam: string; upn: string; mail: string; name: string; enabled: boolean; mustChange: boolean; lastLogon: number }
+export interface Account { id: string; sid?: string; sam: string; upn: string; mail: string; name: string; enabled: boolean; mustChange: boolean; lastLogon: number }
 export interface AccountsState { at: number; mode: string; ok: boolean; message?: string; realm?: string; netbios?: string; accounts: Account[]; results?: { id: string; sam?: string; ok: boolean; error?: string; detail?: string }[] }
 export interface MailState { at: number; ok: boolean; detail?: string }
-export interface Wave { id: string; name: string; createdAt: number; users: string[]; activatedAt?: number; deactivatedAt?: number; mail: Record<string, MailState> }
+/** B5.2 : état d'un poste de la vague (aucun secret : le mot de passe de jonction n'existe que le temps de la réponse au poste). */
+export interface ComputerState { contacts: number; lastContact: number; stagedAt?: number; profiles?: number; error?: string }
+export interface Wave {
+  id: string; name: string; createdAt: number; users: string[]; activatedAt?: number; deactivatedAt?: number; mail: Record<string, MailState>
+  computers?: string[]; computersOpenedAt?: number; computersClosedAt?: number; comp?: Record<string, ComputerState>
+}
 export interface WaveStore { waves: Wave[] }
 
 const ID = /^[0-9a-f]{32}$/
@@ -32,7 +37,7 @@ export function parseAccounts(text: string): AccountsState | null {
   out.realm = str(j.realm, 255)
   out.netbios = /^[A-Z0-9-]{1,15}$/.test(j.netbios) ? j.netbios : ''
   out.accounts = (Array.isArray(j.accounts) ? j.accounts : []).filter((a: any) => ID.test(a?.id)).slice(0, 50_000).map((a: any) => ({
-    id: a.id, sam: str(a.sam, 64), upn: str(a.upn, 320), mail: str(a.mail, 256), name: str(a.name, 256), enabled: a.enabled === true, mustChange: a.mustChange === true, lastLogon: num(a.lastLogon),
+    id: a.id, sid: /^S-1-5-21(-\d{1,10}){4}$/.test(a.sid) ? a.sid : '', sam: str(a.sam, 64), upn: str(a.upn, 320), mail: str(a.mail, 256), name: str(a.name, 256), enabled: a.enabled === true, mustChange: a.mustChange === true, lastLogon: num(a.lastLogon),
   }))
   if (Array.isArray(j.results)) out.results = j.results.filter((r: any) => ID.test(r?.id)).slice(0, 50_000).map((r: any) => ({ id: r.id, sam: str(r.sam, 64), ok: r.ok === true, error: str(r.error, 32), detail: str(r.detail, 200) }))
   return out
@@ -180,4 +185,69 @@ export function startDeactivation(w: Wave, onDone: (j: WaveJob) => Promise<void>
     } catch (err: any) { j.phase = 'failed'; j.message = String(err?.message ?? err).slice(0, 200) } finally { await onDone(j).catch(() => undefined) }
   })()
   return j
+}
+
+// ---- B5.2 : bascule des postes ----
+export interface StagedComputer { id: string; sam: string; dns?: string; present: boolean; joined: boolean; os?: string; lastLogon?: number; stagedAt: number }
+export interface ComputersState { at: number; mode: string; ok: boolean; message?: string; realm?: string; netbios?: string; computers: StagedComputer[]; results?: { id: string; sam?: string; ok: boolean; error?: string; dn?: string; created?: boolean }[] }
+export function parseComputers(text: string): ComputersState | null {
+  let j: any
+  try { j = JSON.parse(text) } catch { return null }
+  if (!j || typeof j !== 'object') return null
+  const out: ComputersState = { at: num(j.at), mode: str(j.mode, 16), ok: j.ok === true, computers: [] }
+  if (!out.ok) { out.message = str(j.message, 400); return out }
+  out.realm = str(j.realm, 255); out.netbios = /^[A-Z0-9-]{1,15}$/.test(j.netbios) ? j.netbios : ''
+  out.computers = (Array.isArray(j.computers) ? j.computers : []).filter((x: any) => ID.test(x?.id)).slice(0, 50_000).map((x: any) => ({
+    id: x.id, sam: str(x.sam, 15), dns: str(x.dns, 255), present: x.present === true, joined: x.joined === true, os: str(x.os, 128), lastLogon: num(x.lastLogon), stagedAt: num(x.stagedAt) }))
+  if (Array.isArray(j.results)) out.results = j.results.filter((r: any) => ID.test(r?.id)).slice(0, 1000).map((r: any) => ({ id: r.id, sam: str(r.sam, 15), ok: r.ok === true, error: str(r.error, 32), dn: str(r.dn, 512), created: r.created === true }))
+  return out
+}
+export async function readComputers(): Promise<ComputersState | null> {
+  try {
+    const st = await fs.stat(cfg().sambaComputersFile)
+    if (!st.isFile() || st.size > 16 * 1024 * 1024) return null
+    return parseComputers(await fs.readFile(cfg().sambaComputersFile, 'utf8'))
+  } catch { return null }
+}
+export const computersOpen = (w: Wave) => !!w.computersOpenedAt && !w.computersClosedAt && (w.computers?.length ?? 0) > 0
+
+/** Mot de passe de jonction à usage unique (32 caractères, ~190 bits) : n'existe que le temps de la réponse au poste. */
+export function genJoinPassword(): string {
+  const all = UP + LO + DG + 'abcdefghjkmnpqrstuvwxyz'
+  for (;;) {
+    const pw = Array.from({ length: 32 }, () => all[randomInt(all.length)]!).join('')
+    if (/[A-Z]/.test(pw) && /[a-z]/.test(pw) && /\d/.test(pw)) return pw
+  }
+}
+
+/** Les préparations passent une à une : une seule demande root à la fois, et les postes qui démarrent ensemble attendent leur tour. */
+let stageChain: Promise<unknown> = Promise.resolve()
+let stageWaiting = 0
+export const STAGE_MAX_WAITING = 20
+export function stageSerial<T>(fn: () => Promise<T>): Promise<T> | null {
+  if (stageWaiting >= STAGE_MAX_WAITING) return null
+  stageWaiting++
+  const run = stageChain.then(fn, fn)
+  stageChain = run.catch(() => undefined).finally(() => { stageWaiting-- })
+  return run
+}
+export async function waitComputers(mode: string, since: number, timeoutMs: number): Promise<ComputersState | null> {
+  for (const t0 = Date.now(); Date.now() - t0 < timeoutMs;) {
+    await new Promise((r) => setTimeout(r, 500))
+    const s = await readComputers()
+    if (s && s.at * 1000 >= since - 1000 && s.mode === mode) return s
+  }
+  return null
+}
+
+/** objectSid texte (S-1-5-21-…) → filtre LDAP échappé octet par octet ; null si la forme est fausse. */
+export function sidFilter(sid: string): string | null {
+  const m = /^S-1-(\d+)((?:-\d+){1,15})$/.exec(sid)
+  if (!m) return null
+  const subs = m[2]!.slice(1).split('-').map(Number), auth = Number(m[1])
+  if (auth > 0xffffffffffff || subs.some((x) => !Number.isInteger(x) || x < 0 || x > 0xffffffff)) return null
+  const b = Buffer.alloc(8 + 4 * subs.length)
+  b[0] = 1; b[1] = subs.length; b.writeUIntBE(auth, 2, 6)
+  subs.forEach((x, i) => b.writeUInt32LE(x, 8 + 4 * i))
+  return `(objectSid=${[...b].map((x) => `\\${x.toString(16).padStart(2, '0')}`).join('')})`
 }

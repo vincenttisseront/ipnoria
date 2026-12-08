@@ -207,7 +207,7 @@ export type SambaRequest =
   | { action: 'nets'; nets: string[] } | { action: 'uninstall'; realm: string; password?: string | null } | { action: 'start' } | { action: 'stop' } | { action: 'status' }
   | { action: 'import'; plan: string; mode: 'preview' } | { action: 'import'; plan: string; mode: 'apply'; sha256: string }
   // B5.1 : comptes repris ; « accounts » (texte JSON, 0600) porte les mots de passe temporaires (activate) ou les identifiants (deactivate)
-  | { action: 'import'; mode: 'accounts' } | { action: 'import'; mode: 'activate' | 'deactivate'; accounts: string }
+  | { action: 'import'; mode: 'accounts' | 'computers' } | { action: 'import'; mode: 'activate' | 'deactivate' | 'stage'; accounts: string }
 export async function depositSambaRequest(req: SambaRequest): Promise<{ requestedAt: number }> {
   const dir = cfg().generatedDir, ind = join(dir, 'samba-in')
   // un dépôt ancien (non traité) ne doit jamais être relu : on repart d'un dossier propre
@@ -219,7 +219,7 @@ export async function depositSambaRequest(req: SambaRequest): Promise<{ requeste
       await fs.writeFile(join(ind, 'import.json'), JSON.stringify(req.mode === 'apply' ? { mode: 'apply', sha256: req.sha256 } : { mode: 'preview' }) + '\n', { mode: 0o640 })
     } else if (req.action === 'import') {   // B5.1 : liste, activation ou désactivation de comptes repris ; mots de passe en 0600, effacés par root
       await fs.writeFile(join(ind, 'import.json'), JSON.stringify({ mode: req.mode }) + '\n', { mode: 0o640 })
-      if (req.mode !== 'accounts') await fs.writeFile(join(ind, 'accounts.json'), req.accounts, { mode: 0o600 })
+      if ('accounts' in req) await fs.writeFile(join(ind, 'accounts.json'), req.accounts, { mode: 0o600 })
     }
     if (req.action === 'join') {
       await fs.writeFile(join(ind, 'join.json'), JSON.stringify(req.join) + '\n', { mode: 0o640 })
@@ -295,6 +295,14 @@ export async function loadPlan(): Promise<{ text: string; meta: StoredPlanMeta }
     return { text, meta: JSON.parse(meta) }
   } catch { return null }
 }
+// B5.2 : postes Windows lus dans la source avec le plan (candidats à la bascule), sans secret
+const computersFile = () => join(cfg().generatedDir, 'samba-import-computers.json')
+export async function storeComputers(list: unknown[]): Promise<void> {
+  const tmp = `${computersFile()}.tmp`
+  await fs.writeFile(tmp, JSON.stringify(list) + '\n', { mode: 0o640 })
+  await fs.rename(tmp, computersFile())
+}
+export async function loadComputers<T>(): Promise<T[]> { try { const j = JSON.parse(await fs.readFile(computersFile(), 'utf8')); return Array.isArray(j) ? j : [] } catch { return [] } }
 export async function loadPlanMeta(): Promise<StoredPlanMeta | null> {
   try { return JSON.parse(await fs.readFile(planMetaFile(), 'utf8')) } catch { return null }
 }

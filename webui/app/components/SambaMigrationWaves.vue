@@ -4,8 +4,8 @@
 // Les mots de passe ne passent que par la mémoire de la console, le temps de l'envoi : ils ne sont jamais affichés ni conservés.
 const { t } = useT(); const api = useApi(); const toast = useToast(); const fmt = useFmt()
 const data = ref<any>(null), busy = ref(''), err = ref('')
-const edit = reactive({ open: false, id: '' as string, name: '', users: [] as string[], filter: '' })
-const confirm = reactive({ open: false, kind: '' as '' | 'activate' | 'deactivate' | 'resend', wave: null as any, text: '', ids: [] as string[] })
+const edit = reactive({ open: false, id: '' as string, name: '', users: [] as string[], computers: [] as string[], filter: '', tab: 'users' as 'users' | 'computers' })
+const confirm = reactive({ open: false, kind: '' as '' | 'activate' | 'deactivate' | 'resend' | 'open', wave: null as any, text: '', ids: [] as string[] })
 const shown = reactive<Record<string, boolean>>({})
 const active = computed(() => !!data.value?.requestPending || ['root', 'mail'].includes(data.value?.job?.phase))
 async function load() { try { data.value = await api.call('GET', '/samba/migration/waves', undefined, { silent: true }) } catch (e: any) { err.value = e?.info?.message ?? '' } }
@@ -16,29 +16,47 @@ async function act(key: string, fn: () => Promise<unknown>, done?: string) {
   try { await fn(); await settle(); if (done) toast.add({ title: done, color: 'success' }) } catch (e: any) { err.value = e?.info?.message ?? t('err.internal') } finally { busy.value = '' }
 }
 const refresh = () => act('refresh', () => api.call('POST', '/samba/migration/accounts/refresh', {}))
+const refreshPcs = () => act('refresh-pcs', () => api.call('POST', '/samba/migration/computers/refresh', {}))
+const closePcs = (w: any) => act(`act-${w.id}`, () => api.call('POST', `/samba/migration/waves/${w.id}/computers/close`, {}))
+const allPcs = computed<any[]>(() => data.value?.computers ?? [])
+const pcCandidates = computed(() => allPcs.value.filter((p) => !p.wave || p.wave === edit.id).filter((p) => !edit.filter || `${p.sam} ${p.os} ${p.dns}`.toLowerCase().includes(edit.filter.toLowerCase())))
+const pcReady = computed(() => !!data.value?.bascule?.keytab && !!data.value?.bascule?.directory)
 const accounts = computed<any[]>(() => data.value?.accounts?.list ?? [])
 const byId = computed(() => new Map(accounts.value.map((a) => [a.id, a])))
 const candidates = computed(() => accounts.value.filter((a) => !a.wave || a.wave === edit.id)
   .filter((a) => !edit.filter || `${a.sam} ${a.name} ${a.mail}`.toLowerCase().includes(edit.filter.toLowerCase())))
 const noMail = (a: any) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(a?.mail ?? '')
 const editMissing = computed(() => edit.users.filter((id) => noMail(byId.value.get(id))).length)
-function openEdit(w?: any) { Object.assign(edit, { open: true, id: w?.id ?? '', name: w?.name ?? '', users: w ? w.users.map((u: any) => u.id) : [], filter: '' }) }
-function toggleAll() { const ids = candidates.value.map((a) => a.id), all = ids.every((i) => edit.users.includes(i)); edit.users = all ? edit.users.filter((i) => !ids.includes(i)) : [...new Set([...edit.users, ...ids])] }
+function openEdit(w?: any) { Object.assign(edit, { open: true, id: w?.id ?? '', name: w?.name ?? '', users: w ? w.users.map((u: any) => u.id) : [], computers: w ? (w.computers ?? []).map((p: any) => p.id) : [], filter: '', tab: 'users' }) }
+function toggleAll() {
+  const key = edit.tab, ids = (key === 'users' ? candidates.value : pcCandidates.value).map((a) => a.id), cur = edit[key], all = ids.every((i) => cur.includes(i))
+  edit[key] = all ? cur.filter((i) => !ids.includes(i)) : [...new Set([...cur, ...ids])]
+}
 async function saveEdit() {
-  const body = { name: edit.name, users: edit.users }
+  const body = { name: edit.name, users: edit.users, computers: edit.computers }
   await act('edit', async () => { await (edit.id ? api.call('PUT', `/samba/migration/waves/${edit.id}`, body) : api.call('POST', '/samba/migration/waves', body)); edit.open = false })
 }
 const remove = (w: any) => act(`del-${w.id}`, () => api.call('DELETE', `/samba/migration/waves/${w.id}`))
-function ask(kind: 'activate' | 'deactivate' | 'resend', w: any, ids: string[] = []) { Object.assign(confirm, { open: true, kind, wave: w, text: '', ids }) }
+function ask(kind: 'activate' | 'deactivate' | 'resend' | 'open', w: any, ids: string[] = []) { Object.assign(confirm, { open: true, kind, wave: w, text: '', ids }) }
 async function run() {
   const w = confirm.wave, kind = confirm.kind, ids = confirm.ids
   confirm.open = false
   if (kind === 'activate') await act(`act-${w.id}`, () => api.call('POST', `/samba/migration/waves/${w.id}/activate`, { confirm: confirm.text }), t('awave.activated'))
   else if (kind === 'deactivate') await act(`act-${w.id}`, () => api.call('POST', `/samba/migration/waves/${w.id}/deactivate`, { confirm: confirm.text }), t('awave.deactivated'))
+  else if (kind === 'open') await act(`act-${w.id}`, () => api.call('POST', `/samba/migration/waves/${w.id}/computers/open`, { confirm: confirm.text }), t('awave.pc_opened'))
   else await act(`act-${w.id}`, () => api.call('POST', `/samba/migration/waves/${w.id}/resend`, { ids }), t('awave.resent'))
 }
 const resendable = (w: any) => w.users.filter((u: any) => u.enabled && u.mustChange && !noMail(u)).map((u: any) => u.id)
 const isActive = (w: any) => !!w.activatedAt && !w.deactivatedAt
+const locked = (w: any) => isActive(w) || w.open
+function pcState(p: any): { label: string; color: string } {
+  if (!p.known) return { label: t('awave.u_unknown'), color: 'error' }
+  if (p.joined) return { label: t('awave.pc_joined'), color: 'success' }
+  if (p.error) return { label: t(`err.${p.error}`), color: 'error' }
+  if (p.stagedAt) return { label: t('awave.pc_staged'), color: 'info' }
+  if (p.contacts) return { label: t('awave.pc_contacted'), color: 'info' }
+  return { label: t('awave.pc_waiting'), color: 'neutral' }
+}
 function stateOf(u: any): { label: string; color: string } {
   if (!u.known) return { label: t('awave.u_unknown'), color: 'error' }
   if (!u.enabled) return { label: t('awave.u_disabled'), color: 'neutral' }
@@ -79,14 +97,14 @@ await load()
             <UBadge :color="isActive(w) ? 'success' : w.deactivatedAt ? 'neutral' : 'info'" variant="subtle" :label="isActive(w) ? t('awave.s_active', { date: fmt.dateTime(w.activatedAt) }) : w.deactivatedAt ? t('awave.s_deactivated') : t('awave.s_ready')" />
           </div>
           <div class="flex flex-wrap gap-2">
-            <UButton v-if="!isActive(w)" size="sm" icon="i-lucide-send" :label="t('awave.activate')" :loading="busy === `act-${w.id}`" :disabled="!!busy || active || !data.smtp.ok || w.counts.missingMail > 0" :data-test="`awave-activate-${w.name}`" @click="ask('activate', w)" />
+            <UButton v-if="!isActive(w) && w.users.length" size="sm" icon="i-lucide-send" :label="t('awave.activate')" :loading="busy === `act-${w.id}`" :disabled="!!busy || active || !data.smtp.ok || w.counts.missingMail > 0" :data-test="`awave-activate-${w.name}`" @click="ask('activate', w)" />
             <UButton v-if="isActive(w) && resendable(w).length" size="sm" color="neutral" variant="outline" icon="i-lucide-mail" :label="t('awave.resend', { n: resendable(w).length })" :disabled="!!busy || active || !data.smtp.ok" @click="ask('resend', w, resendable(w))" />
             <UButton v-if="isActive(w)" size="sm" color="error" variant="outline" icon="i-lucide-undo-2" :label="t('awave.deactivate')" :disabled="!!busy || active" :data-test="`awave-deactivate-${w.name}`" @click="ask('deactivate', w)" />
-            <UButton v-if="!isActive(w)" size="sm" color="neutral" variant="ghost" icon="i-lucide-pencil" :aria-label="t('common.edit')" :disabled="!!busy || active" @click="openEdit(w)" />
-            <UButton v-if="!isActive(w)" size="sm" color="error" variant="ghost" icon="i-lucide-trash-2" :aria-label="t('common.delete')" :loading="busy === `del-${w.id}`" :disabled="!!busy || active" @click="remove(w)" />
+            <UButton v-if="!locked(w)" size="sm" color="neutral" variant="ghost" icon="i-lucide-pencil" :aria-label="t('common.edit')" :disabled="!!busy || active" @click="openEdit(w)" />
+            <UButton v-if="!locked(w)" size="sm" color="error" variant="ghost" icon="i-lucide-trash-2" :aria-label="t('common.delete')" :loading="busy === `del-${w.id}`" :disabled="!!busy || active" @click="remove(w)" />
           </div>
         </div>
-        <p class="text-xs text-muted">{{ t('awave.counts', w.counts) }}</p>
+        <p v-if="w.users.length" class="text-xs text-muted">{{ t('awave.counts', w.counts) }}</p>
         <p v-if="w.counts.missingMail" class="text-xs text-error">{{ t('awave.missing_mail', { n: w.counts.missingMail }) }}</p>
         <button type="button" class="text-xs text-left underline text-muted" @click="shown[w.id] = !shown[w.id]">{{ shown[w.id] ? t('awave.hide') : t('awave.show') }}</button>
         <table v-if="shown[w.id]" class="w-full text-sm">
@@ -100,19 +118,53 @@ await load()
             </tr>
           </tbody>
         </table>
+        <template v-if="w.computers.length">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-default pt-2" :data-test="`awave-pcs-${w.name}`">
+            <span class="text-sm">{{ t('awave.pc_counts', w.computerCounts) }}</span>
+            <div class="flex gap-2">
+              <UBadge v-if="w.open" color="success" variant="subtle" :label="t('awave.pc_open_since', { date: fmt.dateTime(w.computersOpenedAt) })" />
+              <UButton v-if="!w.open" size="sm" color="neutral" variant="outline" icon="i-lucide-monitor-up" :label="t('awave.pc_open')" :disabled="!!busy || active || !pcReady" :data-test="`awave-pc-open-${w.name}`" @click="ask('open', w)" />
+              <UButton v-else size="sm" color="neutral" variant="outline" icon="i-lucide-monitor-x" :label="t('awave.pc_close')" :loading="busy === `act-${w.id}`" :disabled="!!busy" :data-test="`awave-pc-close-${w.name}`" @click="closePcs(w)" />
+            </div>
+          </div>
+          <table v-if="shown[w.id]" class="w-full text-sm">
+            <thead><tr class="text-left text-muted"><th class="py-1">{{ t('awave.c_pc') }}</th><th>{{ t('awave.c_os') }}</th><th>{{ t('awave.c_state') }}</th><th class="num">{{ t('awave.c_profiles') }}</th></tr></thead>
+            <tbody>
+              <tr v-for="p in w.computers" :key="p.id" class="border-t border-default">
+                <td class="py-1 font-mono text-xs">{{ p.sam || p.id }}</td>
+                <td class="text-xs text-muted">{{ p.newOs || p.os }}</td>
+                <td><UBadge :color="(pcState(p).color as any)" variant="subtle" :label="pcState(p).label" /></td>
+                <td class="num">{{ p.stagedAt ? p.profiles : '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
       </div>
-      <div><UButton icon="i-lucide-plus" color="neutral" variant="outline" :label="t('awave.new')" :disabled="!!busy || active || !accounts.length" data-test="awave-new" @click="openEdit()" /></div>
+      <UAlert v-if="data?.computers?.length && !pcReady" color="info" variant="subtle" icon="i-lucide-info" :title="t('awave.pc_prereq')" data-test="awave-pc-prereq" />
+      <div class="flex flex-wrap gap-2">
+        <UButton v-if="data?.computers?.length" icon="i-lucide-refresh-cw" color="neutral" variant="outline" :label="t('awave.pc_refresh')" :loading="busy === 'refresh-pcs'" :disabled="!!busy || active || !data?.provisioned" data-test="awave-pc-refresh" @click="refreshPcs" />
+      </div>
+      <div><UButton icon="i-lucide-plus" color="neutral" variant="outline" :label="t('awave.new')" :disabled="!!busy || active || (!accounts.length && !allPcs.length)" data-test="awave-new" @click="openEdit()" /></div>
     </div>
 
     <UModal v-model:open="edit.open" :title="edit.id ? t('awave.edit_title') : t('awave.new_title')">
       <template #body>
         <div class="flex flex-col gap-3">
           <UFormField :label="t('awave.name')" required><UInput v-model="edit.name" class="w-full" data-test="awave-name" /></UFormField>
+          <UTabs v-model="edit.tab" :items="[{ label: t('awave.tab_users', { n: edit.users.length }), value: 'users' }, { label: t('awave.tab_pcs', { n: edit.computers.length }), value: 'computers' }]" :content="false" />
           <div class="flex gap-2 items-end">
             <UFormField :label="t('awave.filter')" class="flex-1"><UInput v-model="edit.filter" icon="i-lucide-search" class="w-full" /></UFormField>
             <UButton color="neutral" variant="outline" :label="t('awave.toggle_all')" @click="toggleAll" />
           </div>
-          <div class="max-h-72 overflow-auto border border-default rounded-md p-2 flex flex-col gap-1">
+          <div v-if="edit.tab === 'computers'" class="max-h-72 overflow-auto border border-default rounded-md p-2 flex flex-col gap-1">
+            <label v-for="p in pcCandidates" :key="p.id" class="flex items-center gap-2 text-sm">
+              <input v-model="edit.computers" type="checkbox" :value="p.id" :data-test="`awave-pick-pc-${p.sam}`">
+              <span class="font-mono text-xs">{{ p.sam }}</span><span class="text-muted truncate">{{ p.os }}</span>
+              <span v-if="!p.enabled" class="ms-auto text-xs text-dimmed">{{ t('awave.u_disabled') }}</span>
+            </label>
+            <p v-if="!pcCandidates.length" class="text-xs text-muted">{{ t('awave.pc_none') }}</p>
+          </div>
+          <div v-else class="max-h-72 overflow-auto border border-default rounded-md p-2 flex flex-col gap-1">
             <label v-for="a in candidates" :key="a.id" class="flex items-center gap-2 text-sm">
               <input v-model="edit.users" type="checkbox" :value="a.id" :data-test="`awave-pick-${a.sam}`">
               <span class="font-mono text-xs">{{ a.sam }}</span><span class="text-muted truncate">{{ a.name }}</span>
@@ -122,7 +174,7 @@ await load()
           <p class="text-xs text-muted">{{ t('awave.selected', { n: edit.users.length }) }}<span v-if="editMissing" class="text-error"> — {{ t('awave.missing_mail', { n: editMissing }) }}</span></p>
           <div class="flex justify-end gap-2">
             <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="edit.open = false" />
-            <UButton icon="i-lucide-save" :label="t('common.save')" :loading="busy === 'edit'" :disabled="!edit.name.trim() || !edit.users.length || !!busy" data-test="awave-save" @click="saveEdit" />
+            <UButton icon="i-lucide-save" :label="t('common.save')" :loading="busy === 'edit'" :disabled="!edit.name.trim() || (!edit.users.length && !edit.computers.length) || !!busy" data-test="awave-save" @click="saveEdit" />
           </div>
         </div>
       </template>
@@ -131,7 +183,7 @@ await load()
     <UModal v-model:open="confirm.open" :title="t(`awave.confirm_${confirm.kind}_title`, { name: confirm.wave?.name ?? '' })">
       <template #body>
         <div class="flex flex-col gap-3">
-          <p class="text-sm">{{ t(`awave.confirm_${confirm.kind}`, { n: confirm.kind === 'resend' ? confirm.ids.length : confirm.wave?.users?.length ?? 0 }) }}</p>
+          <p class="text-sm">{{ t(`awave.confirm_${confirm.kind}`, { n: confirm.kind === 'resend' ? confirm.ids.length : confirm.kind === 'open' ? confirm.wave?.computers?.length ?? 0 : confirm.wave?.users?.length ?? 0 }) }}</p>
           <UFormField v-if="confirm.kind !== 'resend'" :label="t('awave.confirm_type', { name: confirm.wave?.name ?? '' })"><UInput v-model="confirm.text" class="w-full" autocomplete="off" data-test="awave-confirm-text" /></UFormField>
           <div class="flex justify-end gap-2">
             <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="confirm.open = false" />
