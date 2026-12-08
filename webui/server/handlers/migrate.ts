@@ -75,7 +75,7 @@ route('POST', '/migrate/v1/machine', 'public', async (c) => {
     const r = await waitComputers('stage', since, 120_000)
     return { r, otp }
   })
-  if (!staged) { setResponseHeader(c.event, 'Retry-After', 300); return refuse(c, 503, 'migrate_busy_retry', sam) }
+  if (staged === null) { setResponseHeader(c.event, 'Retry-After', 300); return refuse(c, 503, 'migrate_busy_retry', sam) }
   const out = await staged
   if ('busy' in out) { setResponseHeader(c.event, 'Retry-After', 300); return refuse(c, 503, 'migrate_busy_retry', sam) }
   const res = out.r?.ok ? out.r.results?.find((x) => x.id === pc.id) : undefined

@@ -25,7 +25,11 @@ const accounts = computed<any[]>(() => data.value?.accounts?.list ?? [])
 const byId = computed(() => new Map(accounts.value.map((a) => [a.id, a])))
 const candidates = computed(() => accounts.value.filter((a) => !a.wave || a.wave === edit.id)
   .filter((a) => !edit.filter || `${a.sam} ${a.name} ${a.mail}`.toLowerCase().includes(edit.filter.toLowerCase())))
-const noMail = (a: any) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(a?.mail ?? '')
+// adresse : une seule « @ », une partie locale, un domaine avec un point, aucun blanc (sans expression à retours arrière)
+function noMail(a: any): boolean {
+  const m = String(a?.mail ?? ''), at = m.indexOf('@'), dom = m.slice(at + 1)
+  return /\s/.test(m) || at < 1 || m.indexOf('@', at + 1) !== -1 || dom.indexOf('.') < 1 || dom.endsWith('.')
+}
 const editMissing = computed(() => edit.users.filter((id) => noMail(byId.value.get(id))).length)
 function openEdit(w?: any) { Object.assign(edit, { open: true, id: w?.id ?? '', name: w?.name ?? '', users: w ? w.users.map((u: any) => u.id) : [], computers: w ? (w.computers ?? []).map((p: any) => p.id) : [], filter: '', tab: 'users' }) }
 function toggleAll() {
