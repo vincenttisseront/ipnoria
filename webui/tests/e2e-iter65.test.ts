@@ -92,7 +92,7 @@ describe('réservation', () => {
     const zf = (await admin.get('/api/system/render')).json.files.find((f: any) => f.path === 'named.conf.zones')
     expect(zf.content).toContain('zone "corp.example.test" { type forward; forward only; forwarders { 10.77.5.50; }; };')
     const g = (await admin.get('/api/samba')).json
-    expect(g.dns.forward).toEqual({ realm: 'corp.example.test', forwarders: ['10.77.5.50'], conflict: false })
+    expect(g.dns.forward).toEqual({ realm: 'corp.example.test', forwarders: ['10.77.5.50'], conflict: false, ownForward: false, existing: false })
     expect(g.dns.reservationDeployed).toBe(false)
     expect((await rows("select action, detail from audit_log where action = 'samba_reserve'"))[0].detail).toMatchObject({ realm: 'corp.example.test', address: '10.77.5.50' })
   })
@@ -230,7 +230,7 @@ describe('cluster', () => {
     const r = await admin.post('/api/samba/join', { password: 'Exist1ng-Admin-Pw' })
     expect(r.status, r.text).toBe(200)
     expect(JSON.parse(readFileSync(REQ, 'utf8'))).toEqual({ action: 'join' })
-    expect(JSON.parse(readFileSync(join(IN, 'join.json'), 'utf8'))).toEqual({ realm: 'corp.example.test', netbios: 'CORP', dc: 'dc2', address: '10.77.5.51', nets: ['10.77.5.0/24'], level: '2016', server: '10.77.5.50' })
+    expect(JSON.parse(readFileSync(join(IN, 'join.json'), 'utf8'))).toEqual({ realm: 'corp.example.test', netbios: 'CORP', dc: 'dc2', address: '10.77.5.51', nets: ['10.77.5.0/24'], level: '2016', server: '10.77.5.50', account: 'Administrator' })
     expect(statSync(join(IN, 'admin.pw')).mode & 0o777).toBe(0o600)
     expect(await passwordSeen('Exist1ng-Admin-Pw')).toBe(false)
     rootDone()
@@ -274,8 +274,49 @@ describe('état publié par root', () => {
   it('codes d\'erreur traduits', async () => {
     const fr = (await import('../app/i18n/fr')).default as Record<string, string>, en = (await import('../app/i18n/en')).default as Record<string, string>
     for (const c of ['samba_witness', 'samba_busy', 'samba_other_node', 'samba_provisioned', 'samba_password_not_here', 'samba_not_reserved', 'samba_dns_not_deployed', 'samba_not_provisioned', 'samba_confirm_mismatch',
-      'samba_not_clustered', 'samba_member_node', 'samba_member_conflict', 'samba_members_left', 'samba_not_member', 'samba_password_needed', 'samba_realm_zone_exists']) {
+      'samba_not_clustered', 'samba_member_node', 'samba_member_conflict', 'samba_members_left', 'samba_not_member', 'samba_password_needed', 'samba_realm_zone_exists', 'samba_join_mode']) {
       expect(fr[`err.${c}`], c).toBeTruthy(); expect(en[`err.${c}`], c).toBeTruthy()
     }
+  })
+})
+
+describe('B2.2 — rejoindre le domaine existant', () => {
+  const EX = { ...RES, existing: { server: '10.77.5.10', account: 'adm-migration' } }
+  it('réservation : serveur et compte validés, zone de renvoi déjà gérée tolérée (zone primaire refusée)', async () => {
+    // la réservation laissée par la partie « cluster » a été faite sur n1 : libérée depuis n1, puis retour à un nœud seul
+    writeFileSync(CLUSTER, JSON.stringify({ cluster: 'lab', node: 'n1', role: 'data', local_role: 'leader', at: Math.floor(Date.now() / 1000), bind: 'primary', etcd: { healthy: true, members: 3 }, peers: [], patroni: { members: [] }, kea: null, vip: null }))
+    setStatus()
+    const del = await admin.delete('/api/samba/settings'); expect(del.status, del.text).toBe(200)
+    rmSync(CLUSTER, { force: true })
+    for (const bad of [{ server: '10.77.5.50' }, { server: '10.77.5' }, { server: '10.77.5.10', account: 'adm;id' }, { server: '10.77.5.10', x: 1 }])
+      code(await admin.put('/api/samba/settings', { ...RES, existing: bad }), 400, 'validation')
+    const prim = await admin.post('/api/dns/zones', { name: 'corp.example.test', type: 'primary' })
+    expect(prim.status, prim.text).toBe(200)
+    code(await admin.put('/api/samba/settings', EX), 409, 'samba_realm_zone_exists')
+    expect((await admin.delete(`/api/dns/zones/${prim.json.id}`)).status).toBe(200)
+    const fw = await admin.post('/api/dns/zones', { name: 'corp.example.test', type: 'forward', forwarders: ['10.77.5.10'] })
+    expect(fw.status, fw.text).toBe(200)
+    code(await admin.put('/api/samba/settings', RES), 409, 'samba_realm_zone_exists')   // domaine neuf : toute zone homonyme reste refusée
+    const r = await admin.put('/api/samba/settings', EX)
+    expect(r.status, r.text).toBe(200); expect(r.json).toMatchObject({ existing: { server: '10.77.5.10', account: 'adm-migration' }, level: '2016' })
+    const g = (await admin.get('/api/samba')).json
+    expect(g.dns.forward).toMatchObject({ forwarders: ['10.77.5.10', '10.77.5.50'], conflict: false, ownForward: true, existing: true })
+    expect((await rows("select detail from audit_log where action = 'samba_reserve' order by id desc limit 1"))[0].detail.existing).toEqual({ server: '10.77.5.10', account: 'adm-migration' })
+    expect((await admin.delete(`/api/dns/zones/${fw.json.id}`)).status).toBe(200)
+    const zf = (await admin.get('/api/system/render')).json.files.find((f: any) => f.path === 'named.conf.zones')
+    expect(zf.content).toContain('zone "corp.example.test" { type forward; forward only; forwarders { 10.77.5.10; 10.77.5.50; }; };')
+  })
+  it('pas de création de domaine ; jonction du premier contrôleur par le contrôleur existant, avec le compte choisi', async () => {
+    await markDeployed()
+    code(await admin.post('/api/samba/provision', {}), 409, 'samba_join_mode')
+    expect(existsSync(REQ)).toBe(false)
+    const r = await admin.post('/api/samba/join', { password: 'Exist1ng-Admin-Pw' })
+    expect(r.status, r.text).toBe(200)
+    expect(JSON.parse(readFileSync(REQ, 'utf8'))).toEqual({ action: 'join' })
+    expect(JSON.parse(readFileSync(join(IN, 'join.json'), 'utf8'))).toEqual({ realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: ['10.77.5.0/24'], level: '2016', server: '10.77.5.10', account: 'adm-migration' })
+    expect(statSync(join(IN, 'admin.pw')).mode & 0o777).toBe(0o600)
+    expect(await passwordSeen('Exist1ng-Admin-Pw')).toBe(false)
+    expect((await rows("select detail from audit_log where action = 'samba_join' order by id desc limit 1"))[0].detail).toMatchObject({ server: '10.77.5.10', account: 'adm-migration', existing: true })
+    rootDone()
   })
 })

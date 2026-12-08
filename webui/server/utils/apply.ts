@@ -15,7 +15,7 @@ import type { ViewInfo } from './views'
 import { keaClasses } from './dhcp-classes'
 import { DNS_DEFAULTS, KEA_DEFAULTS, deployFiles, fileSums, renderKea, renderNamedOptions, renderNamedZones, renderRpz, rpzBase, validateFiles, zoneFile } from './render'
 import type { CheckResult, DnsSettings, KeaScope, KeaSettings, OutFile, ZoneRow } from './render'
-import { reservedAddresses } from './samba'
+import { hostedForwarders, reservedAddresses } from './samba'
 import type { SambaSettings } from './samba'
 
 export async function loadDns(): Promise<DnsSettings> { return { ...DNS_DEFAULTS, ...(await getSetting<Partial<DnsSettings>>('dns', {})) } }
@@ -31,7 +31,7 @@ export async function buildConfig(): Promise<{ files: OutFile[]; bumps: Array<{ 
   const samba = await getSetting<SambaSettings | null>('samba', null)
   const listenExclude = reservedAddresses(samba)
   // B4 : la zone du domaine hébergé est renvoyée vers ses contrôleurs (tous ceux réservés : le premier et les membres)
-  const hostedDomain = samba ? { realm: samba.realm, forwarders: listenExclude } : undefined
+  const hostedDomain = samba ? { realm: samba.realm, forwarders: hostedForwarders(samba) } : undefined
   const dns: DnsSettings = { ...(await loadDns()), kerberosRealm: (await readAdState())?.realm ?? '', listenExclude, hostedDomain }
   const warnings: string[] = []
   const views = await loadViews()

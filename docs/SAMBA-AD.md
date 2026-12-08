@@ -1,4 +1,4 @@
-# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B4, B5.0, B5.1 et B5.2a)
+# Contrôleurs de domaine Samba AD hébergés (itérations B1, B2.0, B2.1, B2.2, B4, B5.0, B5.1 et B5.2a)
 
 Ipnoria peut héberger un **contrôleur de domaine Samba AD** pour remplacer un contrôleur Windows (comptes, groupes, postes joints, stratégies de groupe). B2.0 crée **un domaine neuf** avec un premier contrôleur sur le nœud où l'on travaille ; B2.1 ajoute **un contrôleur par autre nœud de données** du cluster, qui rejoint ce domaine. La jonction à un domaine existant hors d'Ipnoria, la copie de SYSVOL et l'intégration DNS / DHCP viennent ensuite (voir `ROADMAP.md`).
 
@@ -32,6 +32,25 @@ Après la jonction, root lance `samba_dnsupdate`, le KCC local, puis **réplique
 **Entretien** (`ddibuntu-samba-maint.timer`, toutes les 2 minutes) : recalcule `krb5.conf` et le bloc de `/etc/hosts` depuis l'annuaire local (redémarre le contrôleur si ses KDC changent, par exemple quand un autre nœud vient de rejoindre), et rejoue la réplication initiale s'il manque des `repsTo`. L'état publie les contrôleurs du domaine et la réplication entrante par partition (lue avec le compte machine, aucun mot de passe).
 
 **Rôles et retrait** : *Prendre les rôles FSMO* transfère les sept rôles vers le contrôleur local (mot de passe `Administrator`, l'autre contrôleur doit répondre). Supprimer un contrôleur parmi plusieurs le **rétrograde** d'abord (mot de passe exigé ; refusé s'il détient encore des rôles), puis efface ses fichiers après 14 jours.
+
+## Rejoindre le domaine existant (B2.2) — chemin de migration retenu
+
+Décision du 2026-12-08 : la migration se fait **dans le domaine actuel**, pas vers un domaine neuf. Les contrôleurs d'Ipnoria rejoignent l'AD existant comme contrôleurs supplémentaires ; comptes, mots de passe, stratégies, postes joints et profils ne bougent pas. Ensuite : vérifier la réplication, transférer les rôles FSMO vers Ipnoria, puis retirer les contrôleurs Windows.
+
+1. **Réserver** avec « Rejoindre le domaine existant » : domaine et nom NetBIOS **du domaine actuel**, nom et adresse du contrôleur d'Ipnoria, adresse d'un contrôleur existant (de préférence l'émulateur PDC) et **compte d'administration** (membre de « Domain Admins » ; `Administrator` par défaut, il peut avoir été renommé). Le niveau est imposé à 2016. Une zone de renvoi du domaine déjà gérée dans Ipnoria est tolérée (elle garde la main et n'est pas modifiée ; y ajouter les contrôleurs d'Ipnoria après la jonction) ; une zone primaire ou secondaire homonyme reste refusée. Sans zone gérée, le renvoi d'Ipnoria vise le contrôleur existant puis ceux d'Ipnoria.
+2. **Déployer la configuration DNS.**
+3. **Rejoindre le domaine** (pas de création : `samba_join_mode`) : mot de passe du compte choisi, utilisé une fois par root (`samba-tool domain join … DC --server=<contrôleur existant> --username=<compte>` avec `ad dc functional level = 2016`), effacé, jamais conservé. Le compte (sans secret) est noté dans `ipnoria-samba.json` et resservira pour les rôles et la rétrogradation.
+4. Les contrôleurs supplémentaires (B2.1) rejoignent ensuite par le premier contrôleur d'Ipnoria.
+
+**Ce qu'il faut savoir avant l'essai contre Windows (rien de cela n'est vérifié contre un contrôleur Windows ici) :**
+- **Niveau 2016** : Samba 4.19 annonce le niveau 2016 avec l'option ci-dessus, mais ne le met en œuvre qu'en partie (documenté comme expérimental par les développeurs de Samba). Essayer sur un premier contrôleur, vérifier la réplication et garder les contrôleurs Windows tant que tout n'est pas vérifié.
+- **SYSVOL** : Windows le réplique par DFS-R, que Samba ne parle pas. Il faut le copier à sens unique depuis un contrôleur Windows puis `samba-tool ntacl sysvolreset` (à venir dans Ipnoria).
+- **Heure** : le contrôleur qui détient l'émulateur PDC doit servir un NTP signé (`ntp signd socket directory`, chrony `ntpsigndsocket`) (à venir).
+- **Dernier contrôleur Windows** : il ne se retire pas proprement (il cherche un autre hôte de ses partitions DNS, et Samba ne s'annonce pas comme tel) : rétrogradation forcée côté Windows, puis `samba-tool domain demote --remove-other-dead-server=<nom>` et `samba-tool dbcheck --cross-ncs --fix` depuis Ipnoria (à venir).
+- **AD CS** : retirer l'autorité de son serveur avant de rétrograder ce contrôleur.
+- Le nom du contrôleur ne doit pas se résoudre en `127.0.0.1` (Ipnoria pose le bloc géré de `/etc/hosts`).
+
+Le parcours « domaine neuf » (B5.0 à B5.2) reste dans le code comme solution de repli ; il n'est plus le chemin retenu.
 
 ## Contrôles de root avant tout démarrage
 

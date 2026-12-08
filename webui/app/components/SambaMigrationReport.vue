@@ -100,8 +100,11 @@ await load()
 
       <UCard data-test="mig-waves">
         <template #header><span class="font-medium">{{ t('admig.waves') }}</span></template>
-        <p class="text-sm">{{ a.waves.clients ? t('admig.waves_body', { n: a.waves.clients, pilot: a.waves.pilot, waves: a.waves.waves, per: a.waves.perWave }) : t('admig.waves_none') }}</p>
-        <p class="text-xs text-dimmed mt-2">{{ t('admig.waves_note') }}</p>
+        <p v-if="a.path === 'join'" class="text-sm" data-test="mig-waves-join">{{ t('admig.waves_join') }}</p>
+        <template v-else>
+          <p class="text-sm">{{ a.waves.clients ? t('admig.waves_body', { n: a.waves.clients, pilot: a.waves.pilot, waves: a.waves.waves, per: a.waves.perWave }) : t('admig.waves_none') }}</p>
+          <p class="text-xs text-dimmed mt-2">{{ t('admig.waves_note') }}</p>
+        </template>
       </UCard>
     </template>
   </div>

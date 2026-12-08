@@ -10,7 +10,7 @@ import { audit, fail, route } from '../utils/router'
 import { getSetting, query, setSetting } from '../utils/db'
 import { configStateFast } from '../utils/apply'
 import { readClusterState } from '../utils/cluster'
-import { depositSambaRequest, existingPassword, loadComputers, loadPlan, loadPlanMeta, readSambaImport, storeComputers, storePlan, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, reservedAddresses, sambaRequestPending } from '../utils/samba'
+import { depositSambaRequest, existingPassword, loadComputers, loadPlan, loadPlanMeta, readSambaImport, storeComputers, storePlan, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, hostedForwarders, reservedAddresses, sambaRequestPending } from '../utils/samba'
 import type { SambaMember, SambaSettings } from '../utils/samba'
 import { z } from 'zod'
 import { assessReport, collectReport } from '../utils/ad-report'
@@ -43,8 +43,8 @@ async function context() {
   return { node, cl }
 }
 /** Zones gérées dans Ipnoria qui portent le nom du domaine hébergé (toutes vues confondues). */
-async function realmZones(realm: string): Promise<number> {
-  const r = await query<{ n: string }>("select count(*)::text as n from dns_zones where lower(trim(trailing '.' from name)) = $1 and not disabled", [realm.toLowerCase()])
+async function realmZones(realm: string, kind?: 'forward' | 'other'): Promise<number> {
+  const r = await query<{ n: string }>(`select count(*)::text as n from dns_zones where lower(trim(trailing '.' from name)) = $1 and not disabled${kind === 'forward' ? " and type = 'forward'" : kind === 'other' ? " and type <> 'forward'" : ''}`, [realm.toLowerCase()])
   return Number(r[0]?.n ?? 0)
 }
 async function guardPending() { if (await sambaRequestPending()) fail(409, 'samba_busy') }
@@ -63,7 +63,7 @@ route('GET', '/samba', 'admin', async () => {
     clustered: !!cl, role: cl?.localRole ?? null, candidates,
     // B4 : renvoi de la zone du domaine par le BIND d'Ipnoria vers les contrôleurs réservés (absent si une zone homonyme est gérée ici)
     dns: { pending: cfgState.pending, reservationDeployed,
-      forward: settings ? { realm: settings.realm, forwarders: reservedAddresses(settings), conflict: (await realmZones(settings.realm)) > 0 } : null } }
+      forward: settings ? { realm: settings.realm, forwarders: hostedForwarders(settings), conflict: (await realmZones(settings.realm, 'other')) > 0, ownForward: (await realmZones(settings.realm, 'forward')) > 0, existing: !!settings.existing } : null } }
 })
 
 // 1) Réservation du premier contrôleur : domaine, contrôleur, adresse et réseaux (sans mot de passe). Rien n'est créé ; le rendu de named.conf.options exclut l'adresse.
@@ -77,11 +77,13 @@ route('PUT', '/samba/settings', 'admin', async (c) => {
   if (b.password) fail(400, 'samba_password_not_here')
   if ((cur?.members ?? []).some((m) => m.address === b.address || m.dc === b.dc)) fail(409, 'samba_member_conflict')
   // B4 : la zone du domaine est renvoyée vers ses contrôleurs ; une zone homonyme gérée dans Ipnoria la masquerait (postes sans contrôleur)
-  if (await realmZones(b.realm)) fail(409, 'samba_realm_zone_exists', undefined, { realm: b.realm })
+  // B2.2 : pour un domaine existant, la zone de renvoi déjà gérée ici (vers ses contrôleurs actuels) reste permise et n'est jamais modifiée
+  if (await realmZones(b.realm, b.existing ? 'other' : undefined)) fail(409, 'samba_realm_zone_exists', undefined, { realm: b.realm })
   await bumpGeneration()
-  const next: SambaSettings = { realm: b.realm, netbios: b.netbios, dc: b.dc, address: b.address, nets: b.nets, level: b.level, node, at: Math.floor(Date.now() / 1000), generation: await currentGeneration(), members: cur?.members ?? [] }
+  const next: SambaSettings = { realm: b.realm, netbios: b.netbios, dc: b.dc, address: b.address, nets: b.nets, level: b.level, node, at: Math.floor(Date.now() / 1000), generation: await currentGeneration(), members: cur?.members ?? [],
+    ...(b.existing ? { existing: b.existing } : {}) }
   await setSetting('samba', next)
-  await audit(c, 'samba_reserve', 'samba', b.realm, { realm: b.realm, netbios: b.netbios, dc: b.dc, address: b.address, nets: b.nets })
+  await audit(c, 'samba_reserve', 'samba', b.realm, { realm: b.realm, netbios: b.netbios, dc: b.dc, address: b.address, nets: b.nets, existing: b.existing ?? null })
   return next
 })
 
@@ -140,6 +142,7 @@ route('POST', '/samba/provision', 'admin', async (c) => {
   if (s.node !== node) fail(409, 'samba_other_node', undefined, { node: s.node })
   if (st?.provisioned) fail(409, 'samba_provisioned')
   if (!(await deployedFor(s.generation))) fail(409, 'samba_dns_not_deployed')
+  if (s.existing) fail(409, 'samba_join_mode')   // B2.2 : ce contrôleur rejoint le domaine existant, il ne le crée pas
   // revalidation complète (réglage relu depuis la base : il peut avoir été modifié à la main)
   const v = provisionBody.safeParse({ realm: s.realm, netbios: s.netbios, dc: s.dc, address: s.address, nets: s.nets, level: s.level, password: b.password ?? null })
   if (!v.success) fail(400, 'validation', undefined, { issues: v.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) })
@@ -161,12 +164,14 @@ route('POST', '/samba/join', 'admin', async (c) => {
   const s = await loadSambaSettings(), st = await readSambaStatus()
   const me = mine(s, node)
   if (!s || !me) fail(409, 'samba_not_reserved')
-  if (me.kind !== 'member') fail(409, 'samba_not_member')
+  // B2.1 : un contrôleur supplémentaire rejoint le premier ; B2.2 : le premier rejoint le domaine EXISTANT (contrôleur réservé avec lui)
+  if (me.kind !== 'member' && !s.existing) fail(409, 'samba_not_member')
   if (st?.provisioned) fail(409, 'samba_provisioned')
   if (!(await deployedFor(me.generation))) fail(409, 'samba_dns_not_deployed')
   if (!normDcName(me.dc)) fail(400, 'validation')
-  await depositSambaRequest({ action: 'join', join: { realm: s.realm, netbios: s.netbios, dc: me.dc, address: me.address, nets: me.nets, level: s.level, server: s.address }, password: b.password })
-  await audit(c, 'samba_join', 'samba', s.realm, { realm: s.realm, dc: me.dc, address: me.address, server: s.address })
+  const server = me.kind === 'member' ? s.address : s.existing!.server, account = s.existing?.account ?? 'Administrator'
+  await depositSambaRequest({ action: 'join', join: { realm: s.realm, netbios: s.netbios, dc: me.dc, address: me.address, nets: me.nets, level: s.level, server, account }, password: b.password })
+  await audit(c, 'samba_join', 'samba', s.realm, { realm: s.realm, dc: me.dc, address: me.address, server, account, existing: !!s.existing && me.kind !== 'member' })
   return { ok: true }
 })
 // B2.1 : les sept rôles FSMO vers le contrôleur de CE nœud (avant de retirer l'autre, ou après sa perte… si l'autre répond encore).

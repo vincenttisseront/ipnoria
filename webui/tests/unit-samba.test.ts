@@ -32,7 +32,7 @@ describe('provisionBody', () => {
   it('accepte et normalise une réservation valide', () => {
     const r = parse({ ...GOOD, realm: ' Corp.Example.Test. ', netbios: 'corp', dc: 'DC1', nets: ['10.77.5.7/24', '10.77.5.0/24'] })
     expect(r.success).toBe(true)
-    if (r.success) expect(r.data).toEqual({ realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: ['10.77.5.0/24'], level: '2016', password: null })
+    if (r.success) expect(r.data).toEqual({ realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: ['10.77.5.0/24'], level: '2016', password: null, existing: null })
   })
   const cases: Array<[string, Record<string, unknown>]> = [
     ['domaine sans point', { realm: 'corp' }], ['étiquette vide', { realm: 'corp..test' }], ['dernier niveau numérique', { realm: 'corp.example.1' }], ['souligné', { realm: 'co_rp.test' }],
@@ -60,6 +60,38 @@ describe('provisionBody', () => {
   it('accepte un mot de passe solide (console et root)', () => {
     expect(parse({ ...GOOD, password: 'Lab-Ctrl-Passw0rd-7!' }).success).toBe(true)
     expect(rootPassword('Lab-Ctrl-Passw0rd-7!')).toBe(true)
+  })
+})
+
+/** B2.2 : verdict de root sur join.json (contrôleur qui rejoint un domaine existant, compte d'administration choisi). */
+function rootJoin(d: Record<string, unknown>): Record<string, unknown> | null {
+  const f = join(TMP, 'j.json'); writeFileSync(f, JSON.stringify(d))
+  const r = spawnSync('python3', ['-I', HELPER, 'check-join', f], { encoding: 'utf8' })
+  return r.status === 0 ? JSON.parse(r.stdout) : null
+}
+describe('B2.2 — rejoindre le domaine existant', () => {
+  const EX = { ...GOOD, existing: { server: '10.77.5.10', account: 'adm-migration' } }
+  it('accepte serveur et compte (compte par défaut Administrator), niveau 2016', () => {
+    const r = parse(EX)
+    expect(r.success).toBe(true)
+    if (r.success) { expect(r.data.existing).toEqual({ server: '10.77.5.10', account: 'adm-migration' }); expect(r.data.level).toBe('2016') }
+    const d = parse({ ...GOOD, existing: { server: ' 10.77.5.10 ' } })
+    expect(d.success && d.data.existing).toEqual({ server: '10.77.5.10', account: 'Administrator' })
+  })
+  it.each([['même adresse que ce contrôleur', { server: '10.77.5.50' }], ['adresse invalide', { server: '10.77.5' }], ['bouclage', { server: '127.0.0.1' }],
+    ['compte avec espace', { server: '10.77.5.10', account: 'adm migration' }], ['compte piégé', { server: '10.77.5.10', account: 'adm;id' }], ['compte trop long', { server: '10.77.5.10', account: 'a'.repeat(21) }],
+    ['champ inconnu', { server: '10.77.5.10', x: 1 }]])('refuse : %s', (_n, ex) => { expect(parse({ ...GOOD, existing: ex }).success).toBe(false) })
+  it('root : même compte accepté, compte piégé refusé, compte par défaut Administrator', () => {
+    const j = { ...GOOD, level: '2016', server: '10.77.5.10' }
+    expect(rootJoin({ ...j, account: 'adm-migration' })).toMatchObject({ server: '10.77.5.10', account: 'adm-migration' })
+    expect(rootJoin(j)).toMatchObject({ account: 'Administrator' })
+    for (const bad of ['adm;id', 'adm migration', '-x', 'a'.repeat(21), '']) { expect(rootJoin({ ...j, account: bad })).toBeNull(); expect(s.normAdminAccount(bad)).toBeNull() }
+    expect(rootJoin({ ...j, server: '10.77.5.50' })).toBeNull()
+  })
+  it('renvoi DNS : le contrôleur existant d\'abord, puis ceux d\'Ipnoria', () => {
+    const base = { realm: GOOD.realm, netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: GOOD.nets, level: '2016', node: 'standalone', at: 1 } as any
+    expect(s.hostedForwarders(base)).toEqual(['10.77.5.50'])
+    expect(s.hostedForwarders({ ...base, existing: { server: '10.77.5.10', account: 'Administrator' } })).toEqual(['10.77.5.10', '10.77.5.50'])
   })
 })
 

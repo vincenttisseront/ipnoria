@@ -89,10 +89,14 @@ export function genAdminPassword(len = 24): string {
   return c.join('')
 }
 
+/** B2.2 : compte d'administration du domaine existant (nom de compte seul : « Administrator » peut avoir été renommé). */
+export const normAdminAccount = (v: unknown): string | null => (typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$/.test(v.trim()) ? v.trim() : null)
 export const provisionBody = z.object({
   realm: z.string().max(200), netbios: z.string().max(15), dc: z.string().max(15), address: z.string().max(15),
   nets: z.array(z.string().max(18)).min(1).max(50), level: z.enum(LEVELS).default('2016'),
   password: z.string().max(128).nullish(),
+  // B2.2 : rejoindre un domaine EXISTANT (un contrôleur de ce domaine, de préférence le détenteur des rôles) au lieu d'en créer un
+  existing: z.object({ server: z.string().max(15), account: z.string().max(20).default('Administrator') }).strict().nullish(),
 }).strict().transform((b, ctx) => {
   const realm = normRealm(b.realm), netbios = normNetbios(b.netbios), dc = normDcName(b.dc), address = normAddress(b.address), nets = normSambaNets(b.nets)
   if (!realm) ctx.addIssue({ code: 'custom', path: ['realm'], message: 'realm' })
@@ -101,13 +105,23 @@ export const provisionBody = z.object({
   if (dc && netbios && dc.toUpperCase() === netbios) ctx.addIssue({ code: 'custom', path: ['dc'], message: 'dc_same_as_domain' })
   if (!address) ctx.addIssue({ code: 'custom', path: ['address'], message: 'address' })
   if (!nets) ctx.addIssue({ code: 'custom', path: ['nets'], message: 'nets' })
+  let existing: { server: string; account: string } | null = null
+  if (b.existing) {
+    const server = normAddress(b.existing.server), account = normAdminAccount(b.existing.account)
+    if (!server) ctx.addIssue({ code: 'custom', path: ['existing', 'server'], message: 'address' })
+    if (!account) ctx.addIssue({ code: 'custom', path: ['existing', 'account'], message: 'account' })
+    if (server && server === address) ctx.addIssue({ code: 'custom', path: ['existing', 'server'], message: 'same_address' })
+    if (!server || !account || server === address) return z.NEVER
+    existing = { server, account }
+  }
   if (!realm || !netbios || !dc || !address || !nets || dc.toUpperCase() === netbios) return z.NEVER
   const password = b.password ? b.password : null
   if (password !== null) {
     const p = passwordProblem(password, { realm, netbios, dc })
     if (p) { ctx.addIssue({ code: 'custom', path: ['password'], message: `password_${p}` }); return z.NEVER }
   }
-  return { realm, netbios, dc, address, nets, level: b.level, password }
+  // un domaine existant impose son niveau ; Samba 4.19 annonce au plus 2016 (mise en œuvre partielle), ce qui suffit pour rejoindre jusqu'à 2016
+  return { realm, netbios, dc, address, nets, level: existing ? '2016' as const : b.level, password, existing }
 })
 export const netsBody = z.object({ nets: z.array(z.string().max(18)).min(1).max(50) }).strict().transform((b, ctx) => {
   const nets = normSambaNets(b.nets)
@@ -118,10 +132,17 @@ export const netsBody = z.object({ nets: z.array(z.string().max(18)).min(1).max(
 // ---- Réglage enregistré (table settings, répliquée) : sans secret ----
 /** Ce que la console a réservé : l'adresse dédiée sert au rendu de named.conf.options (exclusion de « listen-on »). */
 export interface SambaSettings { realm: string; netbios: string; dc: string; address: string; nets: string[]; level: string; node: string; at: number; generation: number
+  /** B2.2 : le premier contrôleur d'Ipnoria rejoint ce domaine existant au lieu de le créer */
+  existing?: { server: string; account: string } | null
   /** B2.1 : contrôleurs supplémentaires réservés depuis le leader (un par nœud de données) ; chacun rejoint le domaine depuis SON nœud. */
   members?: SambaMember[] }
 export interface SambaMember { node: string; dc: string; address: string; nets: string[]; at: number; generation: number }
 /** Toutes les adresses réservées (premier contrôleur et membres) : exclues de « listen-on » du BIND d'Ipnoria sur tous les nœuds. */
+/** B4 / B2.2 : renvoi de la zone du domaine ; pour un domaine existant, son contrôleur d'abord (il répond avant la jonction), puis ceux d'Ipnoria. */
+export function hostedForwarders(s: SambaSettings | null): string[] {
+  const own = reservedAddresses(s)
+  return s?.existing ? [...new Set([s.existing.server, ...own])] : own
+}
 export function reservedAddresses(s: SambaSettings | null): string[] {
   if (!s) return []
   return [...new Set([s.address, ...(s.members ?? []).map((m) => m.address)].filter((a) => typeof a === 'string' && normAddress(a) === a))]
@@ -202,7 +223,7 @@ export async function sambaRequestPending(): Promise<boolean> {
 // ---- Dépôt de la demande ----
 export type SambaRequest =
   | { action: 'provision'; provision: { realm: string; netbios: string; dc: string; address: string; nets: string[]; level: string }; password: string }
-  | { action: 'join'; join: { realm: string; netbios: string; dc: string; address: string; nets: string[]; level: string; server: string }; password: string }
+  | { action: 'join'; join: { realm: string; netbios: string; dc: string; address: string; nets: string[]; level: string; server: string; account?: string }; password: string }
   | { action: 'fsmo'; password: string }
   | { action: 'nets'; nets: string[] } | { action: 'uninstall'; realm: string; password?: string | null } | { action: 'start' } | { action: 'stop' } | { action: 'status' }
   | { action: 'import'; plan: string; mode: 'preview' } | { action: 'import'; plan: string; mode: 'apply'; sha256: string }

@@ -70,7 +70,9 @@ deposit() {   # $1 = nœud, $2 = fichier, $3 = contenu, [$4 = mot de passe]
   rm -rf "$T/$1/gen/samba-in"; mkdir -p "$T/$1/gen/samba-in"; printf '%s' "$3" > "$T/$1/gen/samba-in/$2"
   [[ -n "${4:-}" ]] && printf '%s' "$4" > "$T/$1/gen/samba-in/admin.pw"; return 0
 }
-JOIN='{"realm":"lab2.example.test","netbios":"LAB2","dc":"dc2","address":"10.77.7.51","nets":["10.77.7.0/24"],"level":"2016","server":"10.77.7.50"}'
+# B2.2 : la jonction se fait avec un compte d'administration du domaine choisi (membre de « Domain Admins »), pas forcément Administrator
+MIGPW='Mg4-Migr-Passw0rd-7!'
+JOIN='{"realm":"lab2.example.test","netbios":"LAB2","dc":"dc2","address":"10.77.7.51","nets":["10.77.7.0/24"],"level":"2016","server":"10.77.7.50","account":"adm-mig"}'
 SAM() { "$PY" "$(command -v samba-tool)" "$@"; }
 has_user() { ldbsearch -H "$T/$1/state/samba/private/sam.ldb" "(sAMAccountName=$2)" dn 2>/dev/null | grep -c '^dn:'; }
 wait_user() { local _i; for _i in $(seq 1 "${3:-90}"); do [[ "$(has_user "$1" "$2")" = 1 ]] && return 0; sleep 1; done; return 1; }
@@ -84,24 +86,32 @@ expect_grep "/etc/hosts : bloc géré avec dc1 et son nom GUID._msdcs" "^$A1	dc1
 expect_grep "/etc/hosts : le reste du fichier est conservé" "$(head -n1 "$T/hosts.orig" | sed 's/[.[\*^$]/\\&/g')" /etc/hosts
 check_fail "/etc/krb5.conf jamais modifié" grep -q "$REALM" /etc/krb5.conf
 
+echo "== compte d'administration de la jonction (B2.2), créé sur le nœud 1"
+SAM user create adm-mig "$MIGPW" -H "ldap://$A1" -U Administrator --password="$PW" >/dev/null 2>&1
+SAM group addmembers "Domain Admins" adm-mig -H "ldap://$A1" -U Administrator --password="$PW" >/dev/null 2>&1
+check "adm-mig membre de Domain Admins" sh -c "\"$PY\" \"$(command -v samba-tool)\" group listmembers 'Domain Admins' -H ldap://$A1 -U Administrator --password='$PW' 2>/dev/null | grep -qx adm-mig"
+
 echo "== nœud 2 : jonctions refusées"
-for case in 'd["server"]="10.77.7.51"' 'd["server"]="127.0.0.1"' 'd["realm"]="lab2"' 'd["extra"]=1' 'd["address"]="10.77.7.1"'; do
+for case in 'd["server"]="10.77.7.51"' 'd["server"]="127.0.0.1"' 'd["realm"]="lab2"' 'd["extra"]=1' 'd["address"]="10.77.7.1"' 'd["account"]="adm;id"' 'd["account"]="-U"'; do
   deposit n2 join.json "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); exec(sys.argv[2]); print(json.dumps(d))' "$JOIN" "$case")" "$PW"
   request n2 join; expect_grep "jonction refusée : $case" '^ko join' <(res n2)
 done
 deposit n2 join.json "$JOIN"; request n2 join; expect_grep "jonction refusée sans mot de passe" '^ko join' <(res n2)
 deposit n2 join.json "$JOIN" "$PW"; ln -sf /etc/hostname "$T/n2/gen/samba-in/admin.pw"; request n2 join; expect_grep "mot de passe en lien symbolique refusé" '^ko join' <(res n2)
-deposit n2 join.json "$JOIN" "mauvais-$PW"; request n2 join
+deposit n2 join.json "$JOIN" "$PW"; request n2 join
+expect_grep "mot de passe d'Administrator pour le compte adm-mig : refusé (le compte de join.json est bien celui utilisé)" '^ko join .*échec de samba-tool domain join' <(res n2)
+deposit n2 join.json "$JOIN" "mauvais-$MIGPW"; request n2 join
 expect_grep "mauvais mot de passe : jonction refusée par le domaine" '^ko join .*échec de samba-tool domain join' <(res n2)
 check_fail "rien ne reste sur le nœud 2" test -e "$T/n2/state/samba"
 expect_eq "l'annuaire ne connaît toujours qu'un contrôleur" '["DC1"]' "$(on n1 "$SMB_CMD" status >/dev/null 2>&1; st n1 directory.dcs)"
 
 echo "== nœud 2 : jonction réelle (résolveur étranger)"
-deposit n2 join.json "$JOIN" "$PW"; t0=$(date +%s); request n2 join; t1=$(date +%s)
+deposit n2 join.json "$JOIN" "$MIGPW"; t0=$(date +%s); request n2 join; t1=$(date +%s)
 expect_grep "jonction réussie" '^ok join Contrôleur dc2 joint au domaine lab2\.example\.test' <(res n2)
 note "durée de la jonction et du premier démarrage : $((t1 - t0)) s"
 check_fail "dépôt (mot de passe) effacé" test -e "$T/n2/gen/samba-in"
 expect_eq "nœud 2 : mode « join »" join "$(st n2 domain.mode)"
+expect_eq "nœud 2 : compte de jonction noté (sans secret)" adm-mig "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["account"])' "$T/n2/state/samba/etc/ipnoria-samba.json")"
 expect_eq "nœud 2 : deux contrôleurs dans l'annuaire" '["DC1", "DC2"]' "$(st n2 directory.dcs)"
 expect_eq "nœud 2 : en service" true "$(st n2 active)"
 expect_eq "nœud 2 : LDAPS en écoute" true "$(st n2 listening.ldaps)"
@@ -179,13 +189,13 @@ if printf '%s\n' "$NEWPW" | KRB5_CONFIG="$KC" KRB5CCNAME="$CC" kinit "PC-ESSAI\$
 echo "== rôles FSMO vers le nœud 2"
 rm -rf "$T/n2/gen/samba-in"; mkdir -p "$T/n2/gen/samba-in"; printf '%s' "mauvais-$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
 expect_grep "mauvais mot de passe : transfert refusé" '^ko fsmo' <(res n2)
-mkdir -p "$T/n2/gen/samba-in"; printf '%s' "$PW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
+mkdir -p "$T/n2/gen/samba-in"; printf '%s' "$MIGPW" > "$T/n2/gen/samba-in/admin.pw"; request n2 fsmo
 expect_grep "transfert des rôles" '^ok fsmo Rôles FSMO transférés vers dc2' <(res n2)
 expect_eq "sept rôles sur DC2" 7 "$(python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["directory"]["fsmo"]; print(sum(1 for v in f.values() if v=="DC2"))' "$T/n2/run/samba-status.json")"
 
 echo "== désinstallation du nœud 1 (rétrogradation)"
 mkdir -p "$T/n1/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n1/gen/samba-in/confirm.json"; request n1 uninstall
-expect_grep "sans mot de passe : refus (d'autres contrôleurs existent)" "^ko uninstall .*mot de passe du compte Administrator" <(res n1)
+expect_grep "sans mot de passe : refus (d'autres contrôleurs existent)" "^ko uninstall .*mot de passe du compte d'administration du domaine" <(res n1)
 mkdir -p "$T/n1/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n1/gen/samba-in/confirm.json"; printf '%s' "$PW" > "$T/n1/gen/samba-in/admin.pw"; request n1 uninstall
 expect_grep "nœud 1 rétrogradé puis supprimé" "^ok uninstall Contrôleur rétrogradé" <(res n1)
 on n2 "$SMB_CMD" maintain >/dev/null 2>&1
@@ -200,7 +210,7 @@ echo "== désinstallation du dernier contrôleur"
 mkdir -p "$T/n2/gen/samba-in"; printf '{"realm":"lab2.example.test"}' > "$T/n2/gen/samba-in/confirm.json"; request n2 uninstall
 expect_grep "dernier contrôleur supprimé" "^ok uninstall Contrôleur supprimé" <(res n2)
 expect_nogrep "/etc/hosts : bloc géré retiré" '^# BEGIN ipnoria-samba' /etc/hosts
-if grep -rqF -- "$PW" "$T"/n1/run "$T"/n2/run "$T"/n1/gen "$T"/n2/gen "$T"/n1/log "$T"/n2/log "$T"/n1/state/samba-removed/*/etc "$T"/n2/state/samba-removed/*/etc /etc/hosts 2>/dev/null; then
+if grep -rqF -e "$PW" -e "$MIGPW" "$T"/n1/run "$T"/n2/run "$T"/n1/gen "$T"/n2/gen "$T"/n1/log "$T"/n2/log "$T"/n1/state/samba-removed/*/etc "$T"/n2/state/samba-removed/*/etc /etc/hosts 2>/dev/null; then
   ko "aucun mot de passe dans l'état, les dépôts, les journaux, la configuration ni /etc/hosts"
 else ok "aucun mot de passe dans l'état, les dépôts, les journaux, la configuration ni /etc/hosts"; fi
 finish

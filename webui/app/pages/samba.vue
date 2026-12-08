@@ -30,12 +30,14 @@ async function run(kind: string, fn: () => Promise<unknown>, wait = true) {
 }
 
 // ---- Étape 1 : réservation ----
-const form = reactive({ realm: '', netbios: '', dc: '', address: '', nets: '' })
+const form = reactive({ realm: '', netbios: '', dc: '', address: '', nets: '', mode: 'existing' as 'existing' | 'new', server: '', account: 'Administrator' })
 const split = (v: string) => v.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean)
-watch(settings, (s) => { if (s) Object.assign(form, { realm: s.realm, netbios: s.netbios, dc: s.dc, address: s.address, nets: s.nets.join(', ') }) }, { immediate: true })
+watch(settings, (s) => { if (s) Object.assign(form, { realm: s.realm, netbios: s.netbios, dc: s.dc, address: s.address, nets: s.nets.join(', '), mode: s.existing ? 'existing' : 'new', server: s.existing?.server ?? '', account: s.existing?.account ?? 'Administrator' }) }, { immediate: true })
+const joinsExisting = computed(() => !!settings.value?.existing)
 function suggestNetbios() { if (!form.netbios && form.realm) form.netbios = (form.realm.split('.')[0] ?? '').toUpperCase().slice(0, 15) }
 const reserve = () => run('reserve', async () => {
-  await api.call('PUT', '/samba/settings', { realm: form.realm, netbios: form.netbios, dc: form.dc, address: form.address, nets: split(form.nets), level: '2016' })
+  await api.call('PUT', '/samba/settings', { realm: form.realm, netbios: form.netbios, dc: form.dc, address: form.address, nets: split(form.nets), level: '2016',
+    ...(form.mode === 'existing' ? { existing: { server: form.server, account: form.account || 'Administrator' } } : {}) })
   toast.add({ title: t('samba.reserved'), color: 'success' })
 }, false)
 async function release() {
@@ -78,7 +80,8 @@ async function removeMember(n: string) {
 }
 const jp = reactive({ text: '', show: false })
 async function joinDomain() {
-  if (!(await ask(t('samba.join_title'), t('samba.join_body', { realm: settings.value?.realm ?? '', address: mine.value?.address ?? '' }), false))) return
+  const ex = joinsExisting.value && !isMember.value
+  if (!(await ask(t(ex ? 'samba.joinx_title' : 'samba.join_title'), t(ex ? 'samba.joinx_body' : 'samba.join_body', { realm: settings.value?.realm ?? '', address: mine.value?.address ?? '', server: settings.value?.existing?.server ?? '' }), false))) return
   await run('join', async () => { try { await api.call('POST', '/samba/join', { password: jp.text }) } finally { jp.text = '' } })
 }
 const fs = reactive({ open: false, text: '' })
@@ -235,12 +238,18 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
       <UCard data-test="samba-step1">
         <template #header><span class="font-medium">{{ t('samba.step1') }}</span></template>
         <p class="text-sm text-muted mb-3">{{ t('samba.step1_help') }}</p>
+        <URadioGroup v-model="form.mode" :disabled="!!settings" class="mb-3" orientation="horizontal" data-test="samba-mode"
+          :items="[{ label: t('samba.mode_existing'), value: 'existing', description: t('samba.mode_existing_help') }, { label: t('samba.mode_new'), value: 'new', description: t('samba.mode_new_help') }]" />
         <div class="grid gap-3 sm:grid-cols-2">
           <UFormField :label="t('samba.realm')" :help="t('samba.realm_hint')" required><UInput v-model="form.realm" class="w-full font-mono" placeholder="corp.example.test" :disabled="!!settings" data-test="samba-realm" @blur="suggestNetbios" /></UFormField>
           <UFormField :label="t('samba.netbios')" :help="t('samba.netbios_hint')" required><UInput v-model="form.netbios" class="w-full font-mono" placeholder="CORP" :disabled="!!settings" data-test="samba-netbios" /></UFormField>
           <UFormField :label="t('samba.dc')" :help="t('samba.dc_hint')" required><UInput v-model="form.dc" class="w-full font-mono" placeholder="dc1" :disabled="!!settings" data-test="samba-dc" /></UFormField>
           <UFormField :label="t('samba.address')" :help="t('samba.address_hint')" required><UInput v-model="form.address" class="w-full font-mono" placeholder="192.0.2.50" :disabled="!!settings" data-test="samba-address" /></UFormField>
           <UFormField :label="t('samba.nets_label')" :help="t('samba.nets_hint')" required class="sm:col-span-2"><UInput v-model="form.nets" class="w-full font-mono" placeholder="192.0.2.0/24" :disabled="!!settings" data-test="samba-form-nets" /></UFormField>
+          <template v-if="form.mode === 'existing'">
+            <UFormField :label="t('samba.existing_server')" :help="t('samba.existing_server_hint')" required><UInput v-model="form.server" class="w-full font-mono" placeholder="192.0.2.10" :disabled="!!settings" data-test="samba-existing-server" /></UFormField>
+            <UFormField :label="t('samba.existing_account')" :help="t('samba.existing_account_hint')" required><UInput v-model="form.account" class="w-full font-mono" :disabled="!!settings" data-test="samba-existing-account" /></UFormField>
+          </template>
         </div>
         <p class="text-xs text-dimmed mt-3">{{ t('samba.level_note') }}</p>
         <div class="flex flex-wrap gap-2 mt-4">
@@ -257,12 +266,27 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
           </div>
         </template>
         <p class="text-sm text-muted mb-3">{{ t('samba.step2_help', { address: settings.address }) }}</p>
-        <p v-if="data?.dns?.forward && !data.dns.forward.conflict" class="text-sm mb-3" data-test="samba-dns-forward">{{ t('samba.dns_forward', { realm: data.dns.forward.realm, list: data.dns.forward.forwarders.join(', ') }) }}</p>
+        <UAlert v-if="data?.dns?.forward?.ownForward && !data.dns.forward.conflict" color="info" variant="subtle" icon="i-lucide-info" class="mb-3" :title="t('samba.dns_own_forward', { realm: data.dns.forward.realm, list: data.dns.forward.forwarders.join(', ') })" data-test="samba-dns-own-forward" />
+        <p v-else-if="data?.dns?.forward && !data.dns.forward.conflict" class="text-sm mb-3" data-test="samba-dns-forward">{{ t('samba.dns_forward', { realm: data.dns.forward.realm, list: data.dns.forward.forwarders.join(', ') }) }}</p>
         <UAlert v-else-if="data?.dns?.forward?.conflict" color="error" variant="subtle" icon="i-lucide-triangle-alert" class="mb-3" :title="t('samba.dns_forward_conflict', { realm: data.dns.forward.realm })" data-test="samba-dns-forward-conflict" />
         <UButton icon="i-lucide-rocket" :color="data?.dns?.reservationDeployed ? 'neutral' : 'primary'" :variant="data?.dns?.reservationDeployed ? 'outline' : 'solid'" :label="t('samba.dns_deploy')" :loading="busy === 'dns'" :disabled="waiting" data-test="samba-dns-deploy" @click="deployDns" />
       </UCard>
 
-      <UCard v-if="settings && !data?.otherNode" data-test="samba-step3">
+      <UCard v-if="settings && !data?.otherNode && joinsExisting" data-test="samba-step3-join">
+        <template #header><span class="font-medium">{{ t('samba.step3_join') }}</span></template>
+        <p class="text-sm text-muted mb-3">{{ t('samba.step3_join_help', { realm: settings.realm, server: settings.existing.server, account: settings.existing.account }) }}</p>
+        <UAlert color="warning" variant="subtle" icon="i-lucide-flask-conical" class="mb-3" :title="t('samba.joinx_level')" />
+        <UFormField :label="t('samba.existing_password', { account: settings.existing.account })" :help="t('samba.join_password_hint')">
+          <UInput v-model="jp.text" :type="jp.show ? 'text' : 'password'" class="w-full font-mono" autocomplete="off" data-test="samba-joinx-password">
+            <template #trailing><UButton size="xs" color="neutral" variant="link" :icon="jp.show ? 'i-lucide-eye-off' : 'i-lucide-eye'" :aria-label="t('samba.password_toggle')" @click="jp.show = !jp.show" /></template>
+          </UInput>
+        </UFormField>
+        <div class="flex flex-wrap gap-2 mt-4">
+          <UButton icon="i-lucide-git-merge" :label="t('samba.joinx')" :loading="busy === 'join'" :disabled="waiting || !jp.text || !data?.dns?.reservationDeployed || !status?.installed" data-test="samba-joinx-run" @click="joinDomain" />
+        </div>
+        <p v-if="!data?.dns?.reservationDeployed" class="text-xs text-warning mt-2">{{ t('samba.provision_needs_dns') }}</p>
+      </UCard>
+      <UCard v-if="settings && !data?.otherNode && !joinsExisting" data-test="samba-step3">
         <template #header><span class="font-medium">{{ t('samba.step3') }}</span></template>
         <p class="text-sm text-muted mb-3">{{ t('samba.step3_help') }}</p>
         <UFormField :label="t('samba.password')" :help="t('samba.password_hint')">

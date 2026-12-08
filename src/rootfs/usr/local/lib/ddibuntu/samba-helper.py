@@ -194,9 +194,23 @@ def _validate(d):
     return {"realm": realm, "netbios": netbios, "dc": dc, "address": address, "nets": nets, "level": level}
 
 
+# B2.2 : compte d'administration du domaine (rejoindre un domaine existant, où « Administrator » peut avoir été renommé) ; nom de compte seul
+ACCOUNT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,19}$")
+
+
+def account_of(conf):
+    """Compte d'administration du domaine noté à la jonction (métadonnées du contrôleur, à côté de smb.conf) ; « Administrator » sinon."""
+    try:
+        d = json.loads(read_small(os.path.join(os.path.dirname(confined(conf)), "ipnoria-samba.json")).decode("utf-8"))
+        a = d.get("account") if isinstance(d, dict) else None
+    except (OSError, ValueError, SystemExit):
+        a = None
+    return a if isinstance(a, str) and ACCOUNT.match(a) else "Administrator"
+
+
 def check_join(path):
     d = load_json(path)
-    allowed = {"realm", "netbios", "dc", "address", "nets", "level", "server"}
+    allowed = {"realm", "netbios", "dc", "address", "nets", "level", "server", "account"}
     extra = set(d) - allowed
     if extra:
         die("champ inattendu : %s" % sorted(extra)[0])
@@ -209,6 +223,10 @@ def check_join(path):
     if server == meta["address"]:
         die("le contrôleur existant et celui qui rejoint ont la même adresse")
     meta["server"] = server
+    account = d.get("account", "Administrator")
+    if not isinstance(account, str) or not ACCOUNT.match(account):
+        die("compte d'administration du domaine invalide")
+    meta["account"] = account
     return meta
 
 
@@ -352,7 +370,7 @@ def provision(meta, pw, sdir, rundir, logdir, forwarder):
 
 
 def join(meta, pw, sdir, rundir, logdir, forwarder):
-    args = ["domain", "join", meta["realm"], "DC", "--server=" + meta["server"], "--username=Administrator", "--password=" + pw,
+    args = ["domain", "join", meta["realm"], "DC", "--server=" + meta["server"], "--username=" + meta.get("account", "Administrator"), "--password=" + pw,
             "--targetdir=" + sdir, "--option=netbios name = " + meta["dc"].upper(), "--option=ad dc functional level = " + meta["level"],
             "--option=interfaces = " + meta["address"], "--option=bind interfaces only = yes", "--option=pid directory = " + rundir,
             "--option=ncalrpc dir = %s/ncalrpc" % rundir, "--option=winbindd socket directory = %s/winbindd" % rundir,
@@ -366,7 +384,7 @@ def join(meta, pw, sdir, rundir, logdir, forwarder):
 
 
 def demote(conf, pw, server):
-    rc, out, err = samba_tool(["domain", "demote", "-s", conf, "--server=" + server, "--username=Administrator", "--password=" + pw])
+    rc, out, err = samba_tool(["domain", "demote", "-s", conf, "--server=" + server, "--username=" + account_of(conf), "--password=" + pw])
     sys.stdout.write("\n".join([l for l in (out + err).replace(pw, "***").splitlines() if l.strip()][-4:]) + "\n")
     return rc
 
@@ -374,7 +392,7 @@ def demote(conf, pw, server):
 def fsmo_transfer(conf, pw, address):
     # NOSONAR : samba-tool s'authentifie en SASL GSS-SPNEGO avec signature et chiffrement du canal (aucune liaison simple en clair, que le contrôleur
     # refuse d'ailleurs), vers l'adresse du contrôleur LOCAL : le trafic ne quitte pas la machine
-    rc, out, err = samba_tool(["fsmo", "transfer", "--role=all", "-s", conf, "-H", "ldap://" + address, "--username=Administrator", "--password=" + pw])  # NOSONAR : voir ci-dessus
+    rc, out, err = samba_tool(["fsmo", "transfer", "--role=all", "-s", conf, "-H", "ldap://" + address, "--username=" + account_of(conf), "--password=" + pw])  # NOSONAR : voir ci-dessus
     sys.stdout.write("\n".join([l for l in (out + err).replace(pw, "***").splitlines() if l.strip()][-8:]) + "\n")
     return rc
 

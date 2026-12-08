@@ -187,7 +187,8 @@ export function assessReport(r: AdRawReport): AdAssessment {
   let path: Path, alternatives: Path[]
   if (r.source === 'samba') { path = 'join'; alternatives = ['new_domain']; f.push({ code: 'source_samba', severity: 'info' }) }
   else if (lvl <= 6) { path = 'join'; alternatives = ['new_domain']; f.push({ code: 'level_joinable', severity: 'info', values: { level: LEVEL_NAMES[lvl] ?? String(lvl) } }) }
-  else if (lvl === 7) { path = 'new_domain'; alternatives = ['join_trial']; f.push({ code: 'level_2016', severity: 'warning' }) }
+  // niveau 2016 (Windows Server 2016 à 2022) : jonction avec « ad dc functional level = 2016 » (Samba 4.19 n'en met en œuvre qu'une partie)
+  else if (lvl === 7) { path = 'join'; alternatives = ['new_domain']; f.push({ code: 'level_2016', severity: 'warning' }) }
   else { path = 'new_domain'; alternatives = []; f.push({ code: 'level_unsupported', severity: 'warning', values: { level: LEVEL_NAMES[lvl] ?? String(lvl) } }) }
 
   if (r.exchangeSchema !== null) f.push({ code: 'exchange', severity: 'blocker', values: { version: r.exchangeSchema } })
@@ -196,6 +197,13 @@ export function assessReport(r: AdRawReport): AdAssessment {
   if (r.bitlockerKeys) f.push({ code: 'bitlocker', severity: 'warning', values: { n: r.bitlockerKeys } })
   if (r.fgpp) f.push({ code: 'fgpp', severity: 'warning', values: { n: r.fgpp } })
   if (r.adcs.cas.length) f.push({ code: 'adcs', severity: 'info', values: { cas: r.adcs.cas.join(', '), templates: r.adcs.templates } })
+  // jonction à un AD Microsoft : SYSVOL (DFS-R) n'est pas répliqué vers Samba ; le dernier contrôleur Windows ne se retire pas « proprement »
+  // (Windows cherche un autre hôte des partitions DNS par le localisateur, et Samba ne s'y annonce pas) : retrait forcé puis nettoyage
+  if (path === 'join' && r.source !== 'samba') {
+    f.push({ code: 'dfsr_sysvol', severity: 'warning' })
+    f.push({ code: 'last_dc_forced', severity: 'info' })
+    if (r.adcs.cas.length) f.push({ code: 'adcs_on_dc', severity: 'warning' })
+  }
   if (path !== 'join') f.push({ code: 'passwords_reset', severity: 'warning', values: { n: Math.max(0, r.users.total - r.users.system - r.users.disabled) } })
   if (path !== 'join' && r.gpos > 2) f.push({ code: 'gpos_recreate', severity: 'warning', values: { n: r.gpos, links: r.gpoLinks } })
   else if (r.gpos) f.push({ code: 'gpos', severity: 'info', values: { n: r.gpos, links: r.gpoLinks } })

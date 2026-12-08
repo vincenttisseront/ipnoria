@@ -55,7 +55,7 @@ usage() {
 Usage : ddibuntu-samba <commande>
   request              traite la demande déposée par la console (.samba-request + samba-in/)
   provision DOSSIER    crée un domaine neuf à partir d'un dossier déposé (provision.json, admin.pw)
-  join DOSSIER         (B2.1) joint ce nœud au domaine comme contrôleur (join.json, admin.pw : mot de passe d'Administrator, utilisé puis effacé)
+  join DOSSIER         (B2.1) joint ce nœud au domaine comme contrôleur (join.json, admin.pw : mot de passe du compte d'administration du domaine — Administrator, ou celui de join.json pour un domaine existant —, utilisé puis effacé)
   fsmo DOSSIER         (B2.1) transfère les sept rôles FSMO vers ce contrôleur (admin.pw)
   maintain             (B2.1) recalcule krb5.conf et le bloc de /etc/hosts depuis l'annuaire, puis publie l'état (minuterie)
   start | stop         démarre (et active) ou arrête (et désactive) le contrôleur ; « stop » referme le pare-feu
@@ -361,7 +361,7 @@ cmd_join() {   # $1 = dossier déposé (join.json, admin.pw)
   # Kerberos de la jonction : le contrôleur existant comme KDC (le résolveur de l'appliance ne connaît pas le domaine)
   tmp="$(mktemp "$SDIR/etc/.peers.XXXXXX")"; printf '{"peers": [{"fqdn": "%s", "guid": "00000000-0000-0000-0000-000000000000", "addresses": ["%s"]}]}' "$(meta_get realm)" "$server" > "$tmp"
   helper render-krb5 "$META" "$tmp" > "$KRB5"; rm -f "$tmp"
-  log "jonction au domaine $(meta_get realm) depuis $server (contrôleur $(meta_get dc), $addr sur $iface)"
+  log "jonction au domaine $(meta_get realm) depuis $server avec le compte $(meta_get account) (contrôleur $(meta_get dc), $addr sur $iface)"
   if ! out="$(helper join "$META" "$d/admin.pw" "$SDIR" "$SRUN" "$LOGDIR" "$fwd" 2>&1)"; then
     log "échec de la jonction : $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
     rm -rf "$SDIR"
@@ -528,13 +528,13 @@ cmd_uninstall() {   # $1 = dossier (confirm.json)
   local d="${1:-}" realm dest; [[ -d "$d" && ! -L "$d" ]] || ddi_die "confirmation absente"
   realm="$(meta_get realm)"
   helper check-confirm "$d/confirm.json" "$realm" || return 1
-  # d'autres contrôleurs dans le domaine : celui-ci est rétrogradé (retiré de l'annuaire) avant d'être supprimé, avec le compte Administrator déposé
+  # d'autres contrôleurs dans le domaine : celui-ci est rétrogradé (retiré de l'annuaire) avant d'être supprimé, avec le compte d'administration du domaine (celui de la jonction) déposé
   local others pf
   pf="$(mktemp)"; timeout 30 "$PY" -I "$HELPER" peers "$CONF" > "$pf" 2>/dev/null || printf '{"peers": []}' > "$pf"
   others="$(ME="$(meta_get dc)" python3 -c 'import json,os,sys; print(" ".join(a for p in json.load(open(sys.argv[1]))["peers"] if p["name"] != os.environ["ME"].upper() for a in p["addresses"][:1]))' "$pf" 2>/dev/null || true)"
   rm -f "$pf"
   if [[ -n "$others" ]]; then
-    [[ -f "$d/admin.pw" && ! -L "$d/admin.pw" ]] || ddi_die "d'autres contrôleurs existent ($others) : le mot de passe du compte Administrator est nécessaire pour retirer celui-ci du domaine"
+    [[ -f "$d/admin.pw" && ! -L "$d/admin.pw" ]] || ddi_die "d'autres contrôleurs existent ($others) : le mot de passe du compte d'administration du domaine est nécessaire pour retirer celui-ci du domaine"
     local out; out="$(helper demote "$CONF" "$d/admin.pw" "${others%% *}" 2>&1)" || ddi_die "rétrogradation refusée (transférer d'abord les rôles FSMO vers un autre contrôleur ?) : $(printf '%s' "$out" | grep -v '^INFO' | tail -n 2 | tr '\n' ' ')"
   fi
   cmd_stop >/dev/null || true

@@ -16,10 +16,16 @@ const raw = (o: Partial<AdRawReport> = {}, lvl = 7): AdRawReport => ({
 const codes = (r: AdRawReport) => assessReport(r).findings.map((f) => f.code)
 
 describe('chemin proposé', () => {
-  it('Windows Server 2016 à 2022 (niveau 2016) : domaine neuf, essai de jonction en option', () => {
+  it('Windows Server 2016 à 2022 (niveau 2016) : jonction (niveau 2016 partiel de Samba signalé), domaine neuf en option', () => {
     const a = assessReport(raw())
-    expect(a.path).toBe('new_domain'); expect(a.alternatives).toEqual(['join_trial']); expect(a.levelName).toBe('2016')
-    expect(codes(raw())).toContain('level_2016'); expect(codes(raw())).toContain('passwords_reset')
+    expect(a.path).toBe('join'); expect(a.alternatives).toEqual(['new_domain']); expect(a.levelName).toBe('2016')
+    expect(codes(raw())).toContain('level_2016'); expect(codes(raw())).not.toContain('passwords_reset')
+  })
+  it('jonction à un AD Microsoft : SYSVOL (DFS-R) à copier, retrait forcé du dernier contrôleur Windows, AD CS à retirer avant', () => {
+    expect(codes(raw())).toEqual(expect.arrayContaining(['dfsr_sysvol', 'last_dc_forced']))
+    expect(codes(raw({ adcs: { cas: ['CA1'], templates: 3 } }))).toContain('adcs_on_dc')
+    expect(codes(raw({ source: 'samba' }))).not.toContain('dfsr_sysvol')
+    expect(codes(raw({}, 10))).not.toContain('dfsr_sysvol')
   })
   it('niveau 2012 R2 ou plus ancien : jonction, sans réinitialisation des mots de passe', () => {
     expect(assessReport(raw({}, 6)).path).toBe('join'); expect(codes(raw({}, 6))).not.toContain('passwords_reset')
@@ -39,7 +45,7 @@ describe('constats', () => {
   })
   it('AD CS : information (remplacé par la PKI d\'Ipnoria)', () => { expect(assessReport(raw({ adcs: { cas: ['CORP-CA'], templates: 30 } })).findings.find((f) => f.code === 'adcs')?.severity).toBe('info') })
   it('GPO : à recréer en domaine neuf au-delà des deux stratégies par défaut ; simple information en jonction', () => {
-    expect(assessReport(raw({ gpos: 7 })).findings.find((f) => f.code === 'gpos_recreate')?.severity).toBe('warning')
+    expect(assessReport(raw({ gpos: 7 }, 10)).findings.find((f) => f.code === 'gpos_recreate')?.severity).toBe('warning')
     expect(codes(raw({ gpos: 7 }, 6))).toContain('gpos'); expect(codes(raw({ gpos: 7 }, 6))).not.toContain('gpos_recreate')
   })
   it('lecture incomplète et listes tronquées signalées', () => {
