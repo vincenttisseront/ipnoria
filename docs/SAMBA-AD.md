@@ -98,6 +98,20 @@ Les postes Windows d'un domaine prennent l'heure sur un contrôleur et **refusen
 - Carte SYSVOL : état (source, à jour, synchronisé, suspendu, arrêtée, en échec), **Synchroniser maintenant**, **Arrêter** / **Remettre en marche** (marque root `state/sysvol-pull/auto-disabled`). Résultat publié dans `/run/ddibuntu/samba-sysvol-auto.json` (à part de la copie manuelle) ; le journal ne note que les copies, conflits et erreurs.
 - **Vérifié au banc** (`b48`) : nœud 2 miroir du nœud 1 sans aucun secret ; second passage sans téléchargement ; ajout à la source copié ; fichier changé ici → suspendu, rien écrasé, puis forcé ; arrêt et remise en marche ; après le transfert des rôles, le sens s'inverse et un script créé sur le nouvel émulateur PDC arrive sur l'autre contrôleur. **Non vérifié** : un contrôleur Windows comme source (le compte machine y a le droit de lecture de SYSVOL comme tout compte authentifié).
 
+## Alertes des contrôleurs de domaine
+
+Chaque nœud ajoute à sa santé (`ddibuntu-health`, chaque minute, relayée par etcd) un **résumé sans secret** de son contrôleur, relu depuis les états publiés par `ddibuntu-samba` : nom, état, nombre de contrôleurs, partitions en échec, heure signée, synchronisation de SYSVOL, niveau de correctif. Le service `ddibuntu-samba` entre aussi dans la liste des services (attendu s'il est activé). Le moteur d'alertes du leader en tire, **pour chaque contrôleur du cluster** (notifications, silences et rappels habituels) :
+
+| Règle | Gravité | Quand |
+|---|---|---|
+| `node.service_down` (« samba ») | avertissement | le contrôleur activé n'est pas actif |
+| `samba.replication_failing` | avertissement | au moins deux contrôleurs et une partition à **3 échecs consécutifs** ou plus (un échec isolé, connexion coupée pendant un redémarrage du pair, se résorbe seul : vu au banc) |
+| `samba.time_unsigned` | avertissement | chrony absent, bloc absent, socket de signature absent, ou port 123 non écouté (la cause est dans le message) |
+| `samba.sysvol_conflict` | avertissement | synchronisation de SYSVOL suspendue (fichiers changés sur ce contrôleur) |
+| `samba.sysvol_failing` | avertissement | synchronisation de SYSVOL en échec depuis moins d'une heure |
+| `samba.status_stale` | avertissement | état du contrôleur non republié depuis 15 minutes (entretien arrêté : réplication, SYSVOL et heure ne sont plus suivis) |
+| `samba.cve` | **critique** | révision du paquet Samba sous le minimum corrigé connu (même contrôleur arrêté) |
+
 ## RADIUS (PEAP-MSCHAPv2) par le contrôleur hébergé
 
 Sur un nœud qui héberge un contrôleur, PEAP-MSCHAPv2 est vérifié par **le winbindd du contrôleur lui-même** : aucun compte machine de RADIUS, aucun second winbindd, aucun secret.

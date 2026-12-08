@@ -4897,5 +4897,17 @@ const messages: Record<string, string> = {
   "samba.sva_off_title": "Stop automatic synchronisation",
   "samba.sva_off_body": "This controller no longer receives policy changes: computers using it may apply outdated policies.",
   "samba.sv_manual": "Manual copy (administration account)",
+  "alerts.rule.samba.replication_failing": "Domain controller {subject} ({node}) fails to replicate {failing} partition(s) out of {partitions}: accounts and passwords may diverge.",
+  "alerts.rule.samba.time_unsigned": "Domain controller {subject} ({node}) is not serving signed time: Windows computers will refuse its time (controller page, “Computer time”).",
+  "alerts.rule.samba.sysvol_conflict": "SYSVOL synchronisation paused on {subject} ({node}): {count} file(s) changed here differ from the source (SYSVOL card).",
+  "alerts.rule.samba.sysvol_failing": "SYSVOL synchronisation is failing on {subject} ({node}): {message}",
+  "alerts.rule.samba.status_stale": "The state of domain controller {subject} ({node}) has not been updated for {minutes} min: maintenance is not running.",
+  "alerts.rule.samba.cve": "Domain controller {subject} ({node}) runs Samba {version}, below the fixed minimum ({min}): security update needed.",
+  "alerts.rn.samba.replication_failing": "Domain controller: replication failing",
+  "alerts.rn.samba.time_unsigned": "Domain controller: unsigned time",
+  "alerts.rn.samba.sysvol_conflict": "SYSVOL: synchronisation paused",
+  "alerts.rn.samba.sysvol_failing": "SYSVOL: synchronisation failing",
+  "alerts.rn.samba.status_stale": "Domain controller: state not updated",
+  "alerts.rn.samba.cve": "Domain controller: security fix missing",
 }
 export default messages

@@ -333,6 +333,12 @@ expect_eq "arrêtée : rien n'est copié" disabled "$(sva n2 state)"
 rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"auto-on"}'; on n2 "$SMB_CMD" maintain >/dev/null 2>&1
 check "remise en marche : la modification de la source arrive" cmp -s "$SV1/scripts/lecteurs.cmd" "$SV2/scripts/lecteurs.cmd"
 rm -rf "$T/n2/gen/samba-in"; SVP '{"mode":"auto-ttt"}'; expect_grep "mode inconnu refusé" '^ko sysvol .*invalide' <(res n2)
+# santé du nœud (alertes du leader) : ddibuntu-health relit les VRAIS états publiés par ddibuntu-samba
+HR="$T/hroot"; mkdir -p "$HR/run"; ln -sfn "$T/n2/run" "$HR/run/ddibuntu"
+on n2 "$SMB_CMD" status >/dev/null 2>&1
+HS="$(env DDI_ROOT="$HR" DDI_TEST=1 DDI_SYSTEMCTL=/bin/true DDI_PGBIN=/nonexistent bash "$RFS/usr/local/sbin/ddibuntu-health" show 2>/dev/null)"
+expect_eq "santé du nœud 2 : résumé du contrôleur (nom, actif, pairs, réplication saine, SYSVOL à jour)" '["dc2", true, 2, 0, true, "uptodate"]' "$(printf '%s' "$HS" | python3 -c 'import json,sys; s=json.load(sys.stdin)["samba"]; r=s["replication"]; print(json.dumps([s["dc"].lower(), s["active"], s["peers"], r["failing"], r["partitions"] > 0, s["sysvol"]["state"]]))' 2>&1)"
+expect_eq "…heure signée en place (bloc, socket)" '[true, true]' "$(printf '%s' "$HS" | python3 -c 'import json,sys; n=json.load(sys.stdin)["samba"]["ntp"]; print(json.dumps([n["configured"], n["signd"]]))' 2>&1)"
 
 echo "== contrôleur disparu (B2.2) : DC3 joint puis jamais démarré, retiré de l'annuaire depuis le nœud 2"
 ip addr add 10.77.7.52/32 dev lo 2>/dev/null || true

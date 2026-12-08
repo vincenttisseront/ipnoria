@@ -93,6 +93,27 @@ hc run; expect_eq "certificat illisible : ignoré sans erreur" "0" "$(hj "$HJ" '
 check "show n'écrit rien" bash -c "rm -f '$HJ'; env DDI_ROOT='$B/s' DDI_TEST=1 DDI_SYSTEMCTL='$B/systemctl' DDI_DF='$B/df' bash '$HC' show | python3 -c 'import json,sys; json.load(sys.stdin)'; [ ! -e '$HJ' ]"
 check_fail "sous-commande inconnue refusée" hc nimportequoi
 
+echo "== Contrôleur de domaine hébergé : résumé sans secret (états publiés par ddibuntu-samba) =="
+SR="$B/s/run/ddibuntu"; mkdir -p "$SR"
+hjs() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d
+for k in sys.argv[2].split("."): v = v.get(k) if isinstance(v, dict) else None
+print(json.dumps(v))' "$HJ" "$1"; }
+hc run >/dev/null 2>&1; expect_eq "aucun contrôleur : samba nul" null "$(hjs samba)"
+printf '{"at": %d, "provisioned": false}' "$(date +%s)" > "$SR/samba-status.json"; hc run >/dev/null 2>&1; expect_eq "contrôleur non provisionné : samba nul" null "$(hjs samba)"
+cat > "$SR/samba-status.json" <<JSON
+{"at": $(date +%s), "provisioned": true, "active": true, "version": "2:4.19.5+dfsg-4ubuntu9.9", "cveFixed": true, "cveMin": "2:4.19.5+dfsg-4ubuntu9.7",
+ "domain": {"realm": "corp.example.test", "dc": "dc1", "netbios": "CORP"}, "peers": [{"name": "DC1"}, {"name": "DC2"}],
+ "replication": {"ok": false, "partitions": [{"nc": "DC=corp", "failures": 3}, {"nc": "CN=Configuration", "failures": 1}]},
+ "ntp": {"chrony": true, "configured": true, "signd": false, "listening": true}, "adminPassword": "ne-doit-pas-passer"}
+JSON
+printf '{"mode": "auto", "state": "conflict", "at": 5, "localChangesCount": 2, "localChanges": ["scripts/a.cmd"]}' > "$SR/samba-sysvol-auto.json"
+hc run >/dev/null 2>&1
+expect_eq "résumé : contrôleur, réplication (partitions en échec), heure, SYSVOL" '["dc1", 2, 1, false, "conflict", 2]' "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["samba"]; print(json.dumps([s["dc"], s["peers"], s["replication"]["failing"], s["ntp"]["signd"], s["sysvol"]["state"], s["sysvol"]["count"]]))' "$HJ")"
+expect_nogrep "aucun champ étranger ni secret relayé" 'ne-doit-pas-passer|scripts/a.cmd' "$HJ"
+printf '{pas du json' > "$SR/samba-status.json"; hc run >/dev/null 2>&1
+expect_eq "état illisible : samba nul, la santé reste publiée" null "$(hjs samba)"
+rm -f "$SR/samba-status.json" "$SR/samba-sysvol-auto.json"
+
 echo "== Arbitre (faux fichier de cluster) : pas de base, etcd seul =="
 mkdir -p "$B/s/etc/ddibuntu-cluster"
 printf 'CLUSTER_NAME=lab\nNODE_NAME=n3\nNODE_ROLE=witness\n' > "$B/s/etc/ddibuntu-cluster/cluster.conf"

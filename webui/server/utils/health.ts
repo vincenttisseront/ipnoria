@@ -11,6 +11,27 @@ export interface NodeHealth {
   node: string; cluster: string | null; role: string; hostname: string
   uptimeSeconds: number; load1: number; memory: { totalKb: number; availKb: number }
   services: ServiceHealth[]; postgres: boolean | null; disks: DiskHealth[]; certs: CertHealth[]; timeSynced: boolean | null
+  /** contrôleur de domaine hébergé sur ce nœud (module Samba AD), sans secret ; null = aucun */
+  samba: SambaHealth | null
+}
+export interface SambaHealth {
+  dc: string; realm: string; active: boolean; statusAt: number; peers: number
+  replication: { ok: boolean; failing: number; partitions: number } | null
+  ntp: { chrony: boolean; configured: boolean; signd: boolean; listening: boolean } | null
+  cveFixed: boolean | null; version: string; cveMin: string
+  sysvol: { state: string; at: number; count: number; message: string } | null
+}
+const SYSVOL_STATES = new Set(['source', 'uptodate', 'copied', 'conflict', 'disabled', 'error'])
+function parseSambaHealth(s: any): SambaHealth | null {
+  if (!s || typeof s !== 'object') return null
+  const b = (v: unknown) => v === true
+  const r = s.replication && typeof s.replication === 'object' ? s.replication : null, n = s.ntp && typeof s.ntp === 'object' ? s.ntp : null
+  const v = s.sysvol && typeof s.sysvol === 'object' && SYSVOL_STATES.has(s.sysvol.state) ? s.sysvol : null
+  return { dc: str(s.dc, 15), realm: str(s.realm, 253), active: b(s.active), statusAt: Math.max(0, nint(s.statusAt)), peers: Math.max(0, Math.min(64, nint(s.peers))),
+    replication: r ? { ok: b(r.ok), failing: Math.max(0, Math.min(64, nint(r.failing))), partitions: Math.max(0, Math.min(64, nint(r.partitions))) } : null,
+    ntp: n ? { chrony: b(n.chrony), configured: b(n.configured), signd: b(n.signd), listening: b(n.listening) } : null,
+    cveFixed: tri(s.cveFixed), version: str(s.version, 64), cveMin: str(s.cveMin, 64),
+    sysvol: v ? { state: v.state, at: Math.max(0, nint(v.at)), count: Math.max(0, nint(v.count)), message: str(v.message, 160) } : null }
 }
 
 export const HEALTH_MAX_AGE_SECONDS = 180   // publiée chaque minute : au-delà de trois minutes, le nœud est considéré silencieux
@@ -36,6 +57,7 @@ export function parseNodeHealth(j: any, nowSec = Date.now() / 1000): NodeHealth 
     disks: arr(j.disks, 16).filter((d) => d && typeof d.mount === 'string' && nint(d.sizeBytes) > 0).map((d) => ({ mount: str(d.mount, 100), sizeBytes: nint(d.sizeBytes), availBytes: Math.max(0, nint(d.availBytes)) })),
     certs: arr(j.certs, 16).filter((c) => c && NAME_RE.test(c.name ?? '') && nint(c.notAfter) > 0).map((c) => ({ name: c.name, notAfter: nint(c.notAfter) })),
     timeSynced: tri(j.timeSynced),
+    samba: parseSambaHealth(j.samba),
   }
 }
 

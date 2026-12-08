@@ -4897,5 +4897,17 @@ const messages: Record<string, string> = {
   "samba.sva_off_title": "Arrêter la synchronisation automatique",
   "samba.sva_off_body": "Ce contrôleur ne reçoit plus les changements de stratégies : les postes qui s'adressent à lui risquent d'appliquer des stratégies périmées.",
   "samba.sv_manual": "Copie manuelle (compte d'administration)",
+  "alerts.rule.samba.replication_failing": "Le contrôleur de domaine {subject} ({node}) échoue à répliquer {failing} partition(s) sur {partitions} : comptes et mots de passe peuvent diverger.",
+  "alerts.rule.samba.time_unsigned": "Le contrôleur de domaine {subject} ({node}) ne sert pas d’heure signée : les postes Windows refuseront son heure (page du contrôleur, « Heure des postes »).",
+  "alerts.rule.samba.sysvol_conflict": "Synchronisation de SYSVOL suspendue sur {subject} ({node}) : {count} fichier(s) changé(s) ici diffèrent de la source (carte SYSVOL).",
+  "alerts.rule.samba.sysvol_failing": "La synchronisation de SYSVOL échoue sur {subject} ({node}) : {message}",
+  "alerts.rule.samba.status_stale": "L’état du contrôleur de domaine {subject} ({node}) n’est plus mis à jour depuis {minutes} min : l’entretien ne tourne plus.",
+  "alerts.rule.samba.cve": "Le contrôleur de domaine {subject} ({node}) tourne avec Samba {version}, sous le minimum corrigé ({min}) : mise à jour de sécurité à faire.",
+  "alerts.rn.samba.replication_failing": "Contrôleur de domaine : réplication en échec",
+  "alerts.rn.samba.time_unsigned": "Contrôleur de domaine : heure non signée",
+  "alerts.rn.samba.sysvol_conflict": "SYSVOL : synchronisation suspendue",
+  "alerts.rn.samba.sysvol_failing": "SYSVOL : synchronisation en échec",
+  "alerts.rn.samba.status_stale": "Contrôleur de domaine : état non mis à jour",
+  "alerts.rn.samba.cve": "Contrôleur de domaine : correctif de sécurité manquant",
 }
 export default messages

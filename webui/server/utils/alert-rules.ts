@@ -47,6 +47,8 @@ export const RULES: Record<string, Severity> = {
   'pki.no_recovery_key': 'warning', 'pki.backup_disabled': 'warning', 'pki.bundle_missing': 'warning',
   'pki.update_available': 'info', 'pki.update_pending': 'warning', 'pki.update_failed': 'warning',
   'ipam.subnet_full': 'warning', 'ipam.ghosts': 'info', 'ipam.unknown_hosts': 'warning', 'ipam.mac_changed': 'warning',
+  'samba.replication_failing': 'warning', 'samba.time_unsigned': 'warning', 'samba.sysvol_conflict': 'warning', 'samba.sysvol_failing': 'warning',
+  'samba.status_stale': 'warning', 'samba.cve': 'critical',
 }
 export const RULE_IDS = Object.keys(RULES)
 
@@ -56,6 +58,7 @@ const TRANSIENT = new Set(['activating', 'reloading', 'deactivating'])
 const LEADER_CHANGED_WINDOW_S = 3600
 const RECOVERED_WINDOW_S = 3600            // « nœud revenu » reste affiché une heure
 const SYNC_LAG_BYTES = 1024 * 1024         // en dessous : réplique considérée comme rattrapée
+const SAMBA_STATUS_MAX_AGE_S = 900        // état du contrôleur republié toutes les 2 min par l'entretien : au-delà de 15 min, l'entretien ne tourne plus
 
 const f = (rule: string, severity: Severity, node = '', subject = '', params: Record<string, string | number> = {}): Finding => ({ key: `${rule}|${node}|${subject}`, rule, severity, node, subject, params })
 
@@ -210,6 +213,23 @@ export function evaluate(s: Snapshot, th: Thresholds, memory: Memory): { finding
       if (hy.unknown > 0) out.push(f('ipam.unknown_hosts', 'warning', '', '', { count: hy.unknown }))
       if (hy.macChanged > 0) out.push(f('ipam.mac_changed', 'warning', '', '', { count: hy.macChanged }))
     }
+  }
+
+  // ------------------------------------------------------------ contrôleurs de domaine hébergés (module Samba AD) : un constat par contrôleur, d'après la santé
+  // publiée par chaque nœud (relayée par etcd). L'arrêt du service lui-même est couvert par node.service_down (« samba »).
+  for (const h of Object.values(mergedHealth(s))) {
+    const sb = h.samba
+    if (!sb || h.stale) continue
+    const node = h.node, dc = sb.dc
+    if (sb.cveFixed === false) out.push(f('samba.cve', 'critical', node, dc, { version: sb.version, min: sb.cveMin }))
+    if (!sb.active) continue
+    if (sb.statusAt > 0 && s.now - sb.statusAt > SAMBA_STATUS_MAX_AGE_S) out.push(f('samba.status_stale', 'warning', node, dc, { minutes: Math.floor((s.now - sb.statusAt) / 60) }))
+    if (sb.peers > 1 && sb.replication && sb.replication.failing > 0) out.push(f('samba.replication_failing', 'warning', node, dc, { failing: sb.replication.failing, partitions: sb.replication.partitions }))
+    const n = sb.ntp
+    if (n && !(n.chrony && n.configured && n.signd && n.listening)) out.push(f('samba.time_unsigned', 'warning', node, dc, { reason: !n.chrony ? 'chrony' : !n.configured ? 'config' : !n.signd ? 'signd' : 'listen' }))
+    const v = sb.sysvol
+    if (v?.state === 'conflict') out.push(f('samba.sysvol_conflict', 'warning', node, dc, { count: v.count }))
+    else if (v?.state === 'error' && s.now - v.at < 3600) out.push(f('samba.sysvol_failing', 'warning', node, dc, { message: v.message.slice(0, 120) }))
   }
 
   // un seul constat par clé (la première occurrence gagne)
