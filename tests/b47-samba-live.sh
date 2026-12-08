@@ -119,7 +119,7 @@ echo "" > "$T/role"; deposit "$GOOD" "$PW"; request '{"action":"provision"}'; ex
 rm -f "$T/cluster.conf" "$T/role"
 
 mkdir -p "$T/state/radius-winbind"; printf '{}' > "$T/state/radius-winbind/joined.json"
-deposit "$GOOD" "$PW"; request '{"action":"provision"}'; expect_grep "winbindd de RADIUS configuré sur ce nœud : refusé (un seul winbindd par machine)" "^ko provision .*winbindd de RADIUS" <(res)
+deposit "$GOOD" "$PW"; request '{"action":"provision"}'; expect_grep "winbindd de RADIUS configuré sur ce nœud : refusé (un seul winbindd par machine)" "^ko provision .*joint au domaine pour RADIUS" <(res)
 rm -rf "$T/state/radius-winbind"
 echo "== provisionnement réel (domaine neuf, niveau 2016)"
 deposit "$GOOD" "$PW"; t0=$(date +%s); request '{"action":"provision"}'; t1=$(date +%s)
@@ -161,6 +161,62 @@ check_fail "rien n'écoute le LDAPS sur l'adresse principale" ldapsearch -H "lda
 if command -v dig >/dev/null; then
   expect_grep "DNS du contrôleur : SRV _ldap._tcp" "0 100 389 dc1\.corp\.example\.test\." <(dig +short +time=3 @"$ADDR" _ldap._tcp.corp.example.test SRV)
 fi
+
+echo "== RADIUS : PEAP-MSCHAPv2 par le contrôleur hébergé (ntlm_auth réel, sous une identité non privilégiée)"
+# FreeRADIUS (absent ici) lance ntlm_auth en tant que « freerad » : on rejoue la ligne exacte du module mschap généré, en tant que nobody:nogroup
+RAD="$RFS/usr/local/sbin/ddibuntu-radius"
+radenv() { DDI_RADIUS_DIR="$T/radius-etc" DDI_RADIUS_LOCK="$T/radius.lock" DDI_RADIUS_GROUP=nogroup DDI_RADIUS_SYSTEMCTL="$T/bin/systemctl" DDI_RADIUS_AUTHLOG_DIR="$T/radlog" "$@"; }
+chmod 0711 "$T"   # dossier du banc (mktemp, 0700) : traversée, comme /var/lib sur l'appliance
+"$PY" "$(command -v samba-tool)" user create alice 'Al1ce-Passw0rd!' -H "$SDIR/private/sam.ldb" -s "$CONF" >/dev/null 2>&1
+expect_grep "contrôleur : MSCHAPv2 accepté, NTLMv1 toujours refusé" 'ntlm auth = mschapv2-and-ntlmv2-only' "$CONF"
+mkdir -p "$T/state/radius-winbind"; printf '{}' > "$T/state/radius-winbind/joined.json"
+radenv "$RAD" usedc > "$T/usedc0.out" 2>&1; expect_grep "RADIUS joint au domaine (compte machine) : mode « contrôleur hébergé » refusé" 'retirer d.abord la jonction' "$T/usedc0.out"
+rm -f "$T/state/radius-winbind/joined.json"
+radenv "$RAD" usedc > "$T/usedc.out" 2>&1
+expect_grep "mode « contrôleur hébergé » activé" "passera par le contrôleur de domaine de ce nœud \(corp.example.test, NetBIOS CORP\)" "$T/usedc.out"
+expect_grep "configuration cliente : canal du winbindd du contrôleur" "state directory = $SDIR/state" "$T/state/radius-winbind/ntlm-hosted.conf"
+expect_eq "configuration cliente lisible par FreeRADIUS (0644), aucun secret" 644 "$(stat -c %a "$T/state/radius-winbind/ntlm-hosted.conf")"
+expect_eq "canal privilégié du contrôleur ouvert au groupe de RADIUS (0750)" "nogroup 750" "$(stat -c '%G %a' "$SDIR/state/winbindd_privileged")"
+expect_eq "état RADIUS : mode hébergé, winbindd du contrôleur joignable" '[true, true, "CORP"]' "$(python3 -c 'import json,sys; w=json.load(open(sys.argv[1]))["winbind"]; print(json.dumps([w.get("hosted"), w.get("active"), w.get("netbios")]))' "$T/run/radius-status.json")"
+# module mschap généré par le même code que le déploiement (check-authz), avec PEAP demandé
+AZ="$T/az"; mkdir -p "$AZ"
+printf '{"rules":[{"name":"Wi-Fi","action":"accept","kind":"user","groups":["CN=Domain Users,CN=Users,DC=corp,DC=example,DC=test"]}]}\n' > "$AZ/rules.json"
+printf '{"urls":["ldaps://dc1.corp.example.test"],"baseDn":"DC=corp,DC=example,DC=test","bindDn":"svc@corp.example.test","bindPassword":"x","tlsRejectUnauthorized":true}\n' > "$AZ/ldap.json"
+cp "$SDIR/private/tls/ca.pem" "$AZ/ldap-ca.pem"; printf '{"peap":true,"ttls":false,"netbios":"CORP"}\n' > "$AZ/auth.json"; chmod 0600 "$AZ"/*
+printf 'client "wifi" {\n\tipaddr = 10.1.0.2\n\tsecret = "%s"\n\tshortname = wifi\n\trequire_message_authenticator = yes\n\tnas_type = other\n}\n' "$(openssl rand -hex 16)" > "$T/clients.in"
+radenv "$RAD" check-authz "$AZ" "$T/clients.in" > "$T/authz.out" 2>&1 || ko "check-authz" "$(tail -n 3 "$T/authz.out" | tr '\n' ' ')"
+expect_grep "module mschap : ntlm_auth par la configuration du contrôleur hébergé" "ntlm_auth --configfile=$T/state/radius-winbind/ntlm-hosted.conf --allow-mschapv2 --request-nt-key .* --domain=CORP " "$T/authz.out"
+NTLM_LINE="$(sed -n 's/^\tntlm_auth = "\(.*\)"$/\1/p' "$T/authz.out")"
+mschap_resp() { "$PY" - "$1" "$2" <<'MSCHAP'
+import sys, warnings; warnings.filterwarnings("ignore")
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from samba.crypto import md4_hash_blob
+def des(k7, data):
+    b = int.from_bytes(k7, "big"); k = bytes((((b >> (56 - 7 * (i + 1))) & 0x7f) << 1) for i in range(8))
+    e = Cipher(algorithms.TripleDES(k), modes.ECB()).encryptor(); return e.update(data) + e.finalize()
+h = md4_hash_blob(sys.argv[1].encode("utf-16-le")) + bytes(5); c = bytes.fromhex(sys.argv[2])
+print((des(h[0:7], c) + des(h[7:14], c) + des(h[14:21], c)).hex())   # ChallengeResponse (RFC 2759), comme le client PEAP
+MSCHAP
+}
+peap_try() {   # $1 = compte, $2 = mot de passe : ligne exacte du module, en tant que nobody:nogroup
+  local ch=0123456789abcdef line; line="${NTLM_LINE//%\{control:Tmp-String-9\}/$1}"
+  line="${line//%\{%\{mschap:Challenge\}:-00\}/$ch}"; line="${line//%\{%\{mschap:NT-Response\}:-00\}/$(mschap_resp "$2" "$ch")}"
+  # shellcheck disable=SC2086
+  (cd / && setpriv --reuid=nobody --regid=nogroup --clear-groups $line 2>&1 | tail -n 1)
+}
+expect_grep "PEAP : bon mot de passe accepté par le contrôleur (clé de session NT renvoyée)" '^NT_KEY: [0-9A-F]{32}$' <(peap_try alice 'Al1ce-Passw0rd!')
+expect_grep "PEAP : mauvais mot de passe refusé" 'logon is invalid' <(peap_try alice 'Mauvais-1')
+expect_grep "PEAP : compte inconnu refusé" 'logon is invalid|No such user' <(peap_try personne 'Al1ce-Passw0rd!')
+chgrp root "$SDIR/state/winbindd_privileged"
+expect_grep "sans le groupe sur le canal privilégié : refus (la garde du canal tient)" 'winbind reply failed|Access denied|0xc0000001' <(peap_try alice 'Al1ce-Passw0rd!')
+DDI_RADIUS_GROUP=nogroup "$SMB_CMD" maintain >/dev/null 2>&1
+expect_eq "l'entretien du contrôleur rouvre le canal au groupe de RADIUS" "nogroup 750" "$(stat -c '%G %a' "$SDIR/state/winbindd_privileged")"
+expect_grep "…et PEAP repasse" '^NT_KEY: ' <(peap_try alice 'Al1ce-Passw0rd!')
+radenv "$RAD" nodc > "$T/nodc.out" 2>&1
+expect_grep "retour au mode sans contrôleur" 'ne passe plus par le contrôleur' "$T/nodc.out"
+check_fail "configuration cliente retirée" test -e "$T/state/radius-winbind/ntlm-hosted.conf"
+radenv "$RAD" check-authz "$AZ" "$T/clients.in" > "$T/authz2.out" 2>&1
+expect_nogrep "plus de module mschap sans jonction ni contrôleur" 'ntlm_auth' "$T/authz2.out"
 
 echo "== second provisionnement, réseaux"
 deposit "$GOOD" "$PW"; request '{"action":"provision"}'; expect_grep "second provisionnement refusé" "^ko provision .*déjà provisionné" <(res)

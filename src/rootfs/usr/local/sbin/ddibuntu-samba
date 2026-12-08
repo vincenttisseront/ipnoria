@@ -95,7 +95,7 @@ svc_state() { "$SYSCTL" "$1" --quiet "$SERVICE" >/dev/null 2>&1 && echo true || 
 RADIUS_WB="${DDI_RADIUS_WINBIND_DIR:-$STATE/radius-winbind}"
 winbind_refusal() {
   if [[ -f "$RADIUS_WB/joined.json" ]]; then   # compte machine de RADIUS sur ce nœud : son winbindd démarre avec RADIUS (Conflicts= dans l'unité en filet)
-    echo "le winbindd de RADIUS (PEAP-MSCHAPv2, membre du domaine) est configuré sur ce nœud : il partagerait /run/samba avec le contrôleur ; retirer d'abord la vérification des mots de passe de RADIUS sur ce nœud"
+    echo "ce nœud est joint au domaine pour RADIUS (PEAP-MSCHAPv2, winbindd membre) : un seul winbindd par machine ; retirer d'abord la jonction de RADIUS sur ce nœud, puis, le contrôleur en place, « Utiliser ce contrôleur » dans RADIUS"
     return 1
   fi
 }
@@ -245,7 +245,14 @@ ntp_state() {   # JSON : chrony présent, bloc en place, socket de signature, po
 # SYSVOL et NETLOGON sont servis depuis $SDIR/state/sysvol : smbd y ouvre les fichiers SOUS L'IDENTITÉ de l'utilisateur du domaine (seul
 # Administrator correspond à root). Sans droit de traversée sur $SDIR et $SDIR/state, tout autre compte — postes compris — reçoit « accès
 # refusé » et ne lit ni GPO ni script (vu au labo). Traversée seule (0711) : rien ne s'y liste ; private/, etc/ et les bases restent 0700/0600.
-sysvol_traverse() { chmod 0711 "$SDIR" 2>/dev/null || true; [[ -d "$SDIR/state" && ! -L "$SDIR/state" ]] && chmod 0711 "$SDIR/state" 2>/dev/null; return 0; }
+sysvol_traverse() {
+  chmod 0711 "$SDIR" 2>/dev/null || true; [[ -d "$SDIR/state" && ! -L "$SDIR/state" ]] && chmod 0711 "$SDIR/state" 2>/dev/null
+  # RADIUS de ce nœud en mode « contrôleur hébergé » (ddibuntu-radius usedc) : canal privilégié de winbindd au groupe de FreeRADIUS, gardé
+  # après un nouveau provisionnement ou une jonction (winbindd n'exige que root propriétaire et 0750)
+  local p="$SDIR/state/winbindd_privileged"
+  if [[ -f "$RADIUS_WB/hosted.json" && ! -L "$RADIUS_WB/hosted.json" && -d "$p" && ! -L "$p" ]]; then chgrp "${DDI_RADIUS_GROUP:-freerad}" "$p" 2>/dev/null && chmod 0750 "$p"; fi
+  return 0
+}
 cmd_net_up() {
   provisioned || ddi_die "aucun domaine provisionné"
   sysvol_traverse

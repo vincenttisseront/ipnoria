@@ -64,7 +64,7 @@ Windows réplique SYSVOL (stratégies de groupe, scripts) par DFS-R, que Samba n
 
 **Deux défauts trouvés en l'essayant (corrigés)** : (1) `winbindd socket directory` ne déplace que le socket du serveur ; les clients (smbd compris) le cherchent toujours à `/run/samba/winbindd`, si bien que **toute session SMB échouait** (`NT_STATUS_INTERNAL_ERROR` : GPO et scripts illisibles par les postes). L'option n'est plus écrite ; l'unité crée `/run/samba`. (2) SYSVOL est sous le dossier du contrôleur, fermé (0700) : smbd ouvre les fichiers sous l'identité de l'utilisateur, et **seul Administrator** (associé à root) passait. Le dossier du contrôleur et `state/` sont maintenant en **traversée seule (0711)** à chaque démarrage et à chaque entretien ; `private/`, `etc/` et les bases restent fermés.
 
-**Un seul winbindd par machine** : le winbindd de RADIUS (PEAP-MSCHAPv2, membre du domaine) utiliserait aussi `/run/samba`, et smbd lui demanderait les identités (droits de fichiers faux). Root refuse donc de créer, joindre ou démarrer un contrôleur sur un nœud où la vérification des mots de passe de RADIUS est configurée (`Conflicts=` dans l'unité en filet). Faire passer RADIUS par le winbindd du contrôleur hébergé reste à faire.
+**Un seul winbindd par machine** : le winbindd de RADIUS (PEAP-MSCHAPv2, membre du domaine) utiliserait aussi `/run/samba`, et smbd lui demanderait les identités (droits de fichiers faux). Root refuse donc de créer, joindre ou démarrer un contrôleur sur un nœud **joint au domaine pour RADIUS** (`Conflicts=` dans l'unité en filet). Sur un nœud qui héberge un contrôleur, RADIUS passe par le winbindd du contrôleur (section suivante).
 
 ## Retrait d'un contrôleur disparu (dernier contrôleur Windows)
 
@@ -83,8 +83,25 @@ Les postes Windows d'un domaine prennent l'heure sur un contrôleur et **refusen
 - Sur un nœud qui héberge un contrôleur, root écrit `/etc/chrony/conf.d/ipnoria-samba.conf` : `ntpsigndsocket /var/lib/ddibuntu/samba/ntp_signd` et un `allow` par réseau client du contrôleur ; le dossier du socket est `root:_chrony` 0750. Le bloc suit les réseaux (entretien toutes les 2 minutes et après chaque demande) et disparaît à la désinstallation ; chrony n'est redémarré que s'il change.
 - `smb.conf` déclare `ntp signd socket directory` ; Samba signe chaque réponse que chrony lui transmet. Le pare-feu ouvre UDP 123 sur l'adresse du contrôleur aux seuls réseaux clients.
 - L'état publie : chrony présent, bloc en place, socket de signature, port 123 écouté ; la carte du contrôleur l'affiche (« Heure des postes »).
-- **Vérifié au banc** (`b48`) : la réponse signée par Samba se vérifie avec le mot de passe réel d'un compte de poste, pas avec un autre ; un compte inexistant est refusé. **Non vérifié** : chrony lui-même (absent du banc) et un poste Windows.
+- **Vérifié au banc** (`b48`) : un **chronyd réel** chargé avec le bloc généré répond à une requête MS-SNTP en UDP (NTP v3 + RID + 16 octets, comme w32time) par une réponse signée par Samba, qui se vérifie avec le mot de passe réel d'un compte de poste et pas avec un autre ; par le socket `ntp_signd` directement, un compte inexistant est refusé. À savoir : chrony ignore une requête NTP **v4** suivie de ces 20 octets. **Non vérifié** : un poste Windows.
 - Le contrôleur qui détient l'émulateur PDC doit avoir une bonne source de temps (celle de chrony, ou à régler) : c'est la référence du domaine une fois les rôles transférés.
+
+## RADIUS (PEAP-MSCHAPv2) par le contrôleur hébergé
+
+Sur un nœud qui héberge un contrôleur, PEAP-MSCHAPv2 est vérifié par **le winbindd du contrôleur lui-même** : aucun compte machine de RADIUS, aucun second winbindd, aucun secret.
+
+- Onglet RADIUS → Mot de passe : « Ce nœud héberge un contrôleur du domaine… » → **Utiliser ce contrôleur**, puis **redéployer** RADIUS depuis le leader. Root (`ddibuntu-radius usedc`) écrit `hosted.json` et une configuration cliente minimale `ntlm-hosted.conf` (0644 : nom du domaine et dossier d'état du contrôleur, pour trouver son canal privilégié), et ouvre `state/winbindd_privileged` du contrôleur au groupe `freerad` (0750 ; l'entretien du contrôleur le maintient). Le module `mschap` appelle `ntlm_auth --configfile=…/ntlm-hosted.conf`.
+- Refus : nœud **joint** pour RADIUS (retirer d'abord la jonction), nœud sans contrôleur. « Ne plus utiliser ce contrôleur » (`nodc`) revient au mode sans contrôleur.
+- Le contrôleur déclare `ntlm auth = mschapv2-and-ntlmv2-only` : MSCHAPv2 accepté (RADIUS de ce nœud, et RADIUS ou NPS d'ailleurs par NETLOGON), **NTLMv1 toujours refusé**. Sans cela (valeur par défaut `ntlmv2-only`), le bon mot de passe est refusé (vu au labo).
+- **Vérifié au banc** : `b40`, **FreeRADIUS réel et vraies poignées de main PEAP (`eapol_test`)** contre un contrôleur Samba réel : bon mot de passe accepté avec le VLAN de la règle, UPN accepté, mauvais mot de passe, compte désactivé et compte sans règle refusés, aucun winbindd de RADIUS lancé ; `b47`, contrôleur provisionné par Ipnoria : la ligne `ntlm_auth` exacte du module, sous identité non privilégiée (réponse MSCHAPv2 calculée, RFC 2759), clé NT pour le bon mot de passe, refus sinon ; sans le groupe sur le canal, refus. **Non vérifié** : un poste Windows.
+- `ntlm_auth` utilise **aussi** le canal public de winbindd (`/run/samba/winbindd`) : rien ne doit le masquer à FreeRADIUS (l'unité du paquet ne le fait pas ; seul `PrivateTmp`).
+
+**Migrer un nœud qui sert PEAP** (le compte machine de RADIUS doit partir avant le contrôleur) :
+1. de préférence sur le **secondaire** du cluster d'abord (RADIUS n'y tourne pas) : RADIUS → **Retirer la jonction** de ce nœud ;
+2. contrôleur : réserver, déployer le DNS, **rejoindre le domaine** ;
+3. RADIUS → **Utiliser ce contrôleur**, puis redéployer ;
+4. basculer le cluster sur ce nœud, et refaire 1 à 3 sur l'autre.
+Sur un appareil seul, PEAP est interrompu entre les étapes 1 et 3 (le temps de la jonction du contrôleur, quelques minutes).
 
 ## Contrôles de root avant tout démarrage
 

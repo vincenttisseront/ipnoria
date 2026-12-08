@@ -223,6 +223,31 @@ PYEOF
 expect_eq "réponse NTP signée avec la clé du compte machine du poste" ok "$(signd "$RID" "$NEWPW" 2>&1 | tail -n 1)"
 expect_eq "un autre mot de passe ne vérifie pas la signature" "signature fausse" "$(signd "$RID" 'Autre-Mot-De-Passe-1' 2>&1 | tail -n 1)"
 expect_grep "compte inexistant : signature refusée par Samba" '^(refus|fermé)' <(signd 999999 x 2>&1 | tail -n 1)
+# chrony RÉEL avec le bloc généré (si installé) : requête MS-SNTP en UDP, comme un poste Windows (paquet NTP + RID + 16 octets nuls)
+if command -v chronyd >/dev/null && getent group _chrony >/dev/null; then
+  printf 'port 11123\nbindaddress %s\ncmdport 0\npidfile %s/chronyd.pid\nlocal stratum 10\nconfdir %s/n1/chrony\n' "$A1" "$T" "$T" > "$T/chrony-test.conf"
+  chronyd -x -f "$T/chrony-test.conf" -l "$T/chronyd.log" >/dev/null 2>&1
+  for _ in $(seq 1 20); do [[ -s "$T/chronyd.pid" ]] && break; sleep 0.3; done; sleep 1
+  sntp() { "$PY" - "$A1" "$1" "$2" <<'SNTPEOF'
+import hashlib, socket, struct, sys
+from samba.crypto import md4_hash_blob
+addr, rid, pw = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+# NTP v3, mode client (0x1b) comme w32time : chrony ignore un paquet v4 suivi de ces 20 octets (vu au banc)
+req = bytes([0x1b]) + bytes(39) + struct.pack(">Q", 0x0123456789abcdef) + struct.pack("<I", rid) + bytes(16)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5); s.sendto(req, (addr, 11123))
+try: r, _ = s.recvfrom(1024)
+except socket.timeout: print("pas de réponse"); raise SystemExit(0)
+if len(r) != 68: print("réponse de %d octets (non signée)" % len(r)); raise SystemExit(0)
+ok = struct.unpack("<I", r[48:52])[0] == rid and r[52:] == hashlib.md5(md4_hash_blob(pw.encode("utf-16-le")) + r[:48]).digest()
+print("ok" if ok else "signature fausse")
+SNTPEOF
+  }
+  expect_eq "chrony réel : réponse MS-SNTP signée par Samba, vérifiée avec la clé du poste" ok "$(sntp "$RID" "$NEWPW" 2>&1 | tail -n 1)"
+  expect_eq "chrony réel : un autre mot de passe ne vérifie pas la signature" "signature fausse" "$(sntp "$RID" 'Autre-Mot-De-Passe-1' 2>&1 | tail -n 1)"
+  kill "$(cat "$T/chronyd.pid" 2>/dev/null)" 2>/dev/null || true
+else
+  note "chrony absent : essai réel du service de temps ignoré"
+fi
 
 echo "== SYSVOL (B3) : copie à sens unique du nœud 1 (source, comme un contrôleur Windows) vers le nœud 2"
 SV1="$T/n1/state/samba/state/sysvol/$REALM"; SV2="$T/n2/state/samba/state/sysvol/$REALM"

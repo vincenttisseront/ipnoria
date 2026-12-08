@@ -297,6 +297,9 @@ def render_conf(meta, sdir, rundir, logdir, forwarder):
         # heure signée (MS-SNTP) : chrony fait signer ses réponses par Samba avec la clé du compte machine du poste (sans quoi Windows
         # refuse l'heure du contrôleur) ; dossier root:_chrony 0750 créé par ddibuntu-samba
         "\tntp signd socket directory = %s/ntp_signd" % sdir,
+        # PEAP-MSCHAPv2 (RADIUS de ce nœud par ntlm_auth, ou RADIUS / NPS d'ailleurs par NETLOGON) : MSCHAPv2 accepté, NTLMv1 toujours refusé
+        # (valeur par défaut d'un contrôleur : ntlmv2-only, qui refuse MSCHAPv2 ; vu au labo : « logon invalide » avec le bon mot de passe)
+        "\tntlm auth = mschapv2-and-ntlmv2-only",
         "\ttls enabled = yes",
         # enregistrements DNS du contrôleur publiés par RPC auprès de lui-même : par défaut samba_dnsupdate cherche le serveur primaire de la
         # zone par le résolveur de l'appliance, qui ne connaît pas le domaine, et échoue sans bruit (vu au labo sur le second contrôleur)

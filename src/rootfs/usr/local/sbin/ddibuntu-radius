@@ -38,6 +38,10 @@ WBSTATE="${DDI_RADIUS_WB_STATE:-$STATE/radius-winbind}"
 NTLM_AUTH="${DDI_NTLM_AUTH:-/usr/bin/ntlm_auth}"
 NET_BIN="${DDI_NET_BIN:-/usr/bin/net}"
 WBSERVICE="ddibuntu-radius-winbind.service"
+# Contrôleur de domaine hébergé sur ce nœud (module Samba AD) : PEAP-MSCHAPv2 passe alors par SON winbindd (même domaine), sans compte machine de RADIUS
+# ni second winbindd (un seul winbindd par machine : leurs clients le cherchent tous à /run/samba/winbindd).
+SAMBA_SDIR="${DDI_SAMBA_SDIR:-$STATE/samba}"
+HOSTED="$WBSTATE/hosted.json"
 CLCONF="${DDI_CLUSTER_CONF:-/etc/ddibuntu-cluster/cluster.conf}"   # 0.15.0 : présent = ce nœud fait partie d'un cluster
 CLUSTER_CMD="${DDI_CLUSTER_CMD:-/usr/local/sbin/ddibuntu-cluster}"
 
@@ -54,6 +58,7 @@ Usage : ddibuntu-radius <commande>
   check-pki DOSSIER  valide un dossier PKI (sans rien installer)
   check-authz DOSSIER FICHIER  valide un dossier de règles d'accès (avec le fichier de clients correspondant) et affiche la configuration générée
   join            joint cette appliance au domaine (PEAP-MSCHAPv2) : demande déposée par la console (radius-join/join.json), compte utilisé une fois, jamais conservé
+  usedc           PEAP-MSCHAPv2 par le contrôleur de domaine hébergé sur CE nœud (aucun compte machine, aucun secret) ; nodc : revient au mode sans contrôleur
   leave           retire la jonction de CE nœud (PEAP-MSCHAPv2 cesse de fonctionner ici)
 USAGE
 }
@@ -421,6 +426,14 @@ if WBSTATE and os.path.isfile(os.path.join(WBSTATE, "joined.json")) and not os.p
     try: joined = json.load(open(os.path.join(WBSTATE, "joined.json")))
     except ValueError: joined = {}
     if not isinstance(joined, dict) or not NB.fullmatch(str(joined.get("netbios", ""))): joined = {}
+ntlm_conf = os.path.join(WBSTATE, "smb.conf")
+if not joined and WBSTATE:   # pas de compte machine de RADIUS : le contrôleur de domaine hébergé sur ce nœud peut répondre à ntlm_auth
+    hp = os.path.join(WBSTATE, "hosted.json")
+    if os.path.isfile(hp) and not os.path.islink(hp) and os.path.isfile(os.path.join(WBSTATE, "ntlm-hosted.conf")):
+        try: joined = json.load(open(hp))
+        except ValueError: joined = {}
+        if not isinstance(joined, dict) or not NB.fullmatch(str(joined.get("netbios", ""))): joined = {}
+        if joined: ntlm_conf = os.path.join(WBSTATE, "ntlm-hosted.conf")
 netbios = joined.get("netbios") or auth_doc.get("netbios") or ""   # le domaine rejoint fait foi (ntlm_auth --domain) : un autre nom saisi dans la console ne peut que casser PEAP
 want_peap, ttls_on = bool(auth_doc.get("peap")), bool(auth_doc.get("ttls"))
 peap_on = want_peap and bool(joined)
@@ -750,9 +763,9 @@ if mfa_clients:
               "\tpool {", "\t\tstart = 0", "\t\tmin = 0", "\t\tmax = 32", "\t\tspare = 1", "\t\tuses = 0", "\t\tretry_delay = 5", "\t\tlifetime = 0", "\t\tidle_timeout = 60", "\t}", "}"]
 M = []
 if peap_on:
-    M = ["# Généré par ddibuntu-radius : vérification MSCHAPv2 par ntlm_auth (winbind, jonction au domaine). Ne pas modifier à la main.", "mschap {",
+    M = ["# Généré par ddibuntu-radius : vérification MSCHAPv2 par ntlm_auth (%s). Ne pas modifier à la main." % ("winbindd du contrôleur de domaine de ce nœud" if ntlm_conf.endswith("ntlm-hosted.conf") else "winbind, jonction au domaine"), "mschap {",
          "\tuse_mppe = yes", "\trequire_encryption = yes", "\trequire_strong = yes", "\twith_ntdomain_hack = yes",
-         "\tntlm_auth = \"%s --configfile=%s --allow-mschapv2 --request-nt-key --username=%%{control:Tmp-String-9} --domain=%s --challenge=%%{%%{mschap:Challenge}:-00} --nt-response=%%{%%{mschap:NT-Response}:-00}\"" % (NTLM_AUTH, os.path.join(WBSTATE, "smb.conf"), netbios),
+         "\tntlm_auth = \"%s --configfile=%s --allow-mschapv2 --request-nt-key --username=%%{control:Tmp-String-9} --domain=%s --challenge=%%{%%{mschap:Challenge}:-00} --nt-response=%%{%%{mschap:NT-Response}:-00}\"" % (NTLM_AUTH, ntlm_conf, netbios),
          "\tntlm_auth_timeout = 10", "}"]
 for g in ["ldap.mod", "site.conf", "ldap-ca.pem", "inner.conf", "mschap.mod", "methods", "mfa.conf", "mfa.mod", "mfa-ca.pem"]:
     p = os.path.join(snap, g)
@@ -886,11 +899,63 @@ $kdcs	}
 EOF
   chmod 0644 "$W/smb.conf" "$W/krb5.conf"
 }
+# ---- PEAP-MSCHAPv2 par le contrôleur de domaine hébergé sur ce nœud ----
+hosted_mode() { [[ -f "$HOSTED" && ! -L "$HOSTED" ]]; }
+hosted_pipe_dir() { printf '%s/state/winbindd_privileged' "$SAMBA_SDIR"; }
+hosted_dc() {   # domaine du contrôleur hébergé (ipnoria-samba.json, écrit par ddibuntu-samba) ; sortie : realm=…, netbios=… ; retour 1 s'il n'y en a pas
+  local m="$SAMBA_SDIR/etc/ipnoria-samba.json"
+  [[ -f "$m" && ! -L "$m" && -f "$SAMBA_SDIR/etc/smb.conf" ]] || return 1
+  python3 - "$m" <<'HOSTEDPY'
+import json, re, sys
+try: d = json.load(open(sys.argv[1]))
+except (OSError, ValueError): sys.exit(1)
+r, n = str(d.get("realm", "")), str(d.get("netbios", ""))
+if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", r) or "." not in r or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,14}", n): sys.exit(1)
+print("realm=" + r.lower()); print("netbios=" + n.upper())
+HOSTEDPY
+}
+hosted_grant() {   # canal privilégié du winbindd du contrôleur ouvert au groupe de FreeRADIUS (winbindd n'exige que root propriétaire et 0750)
+  local p; p="$(hosted_pipe_dir)"
+  [[ -d "$p" && ! -L "$p" ]] || return 1
+  chgrp "$GROUP" "$p" 2>/dev/null && chmod 0750 "$p" 2>/dev/null
+  [[ -S "$p/pipe" ]]
+}
+cmd_usedc() {
+  winbind_joined && { log "ce nœud est joint au domaine pour RADIUS (compte machine) : retirer d'abord la jonction"; return 1; }
+  local info realm nb; info="$(hosted_dc)" || { log "aucun contrôleur de domaine n'est hébergé sur ce nœud"; return 1; }
+  realm="$(wb_field "$info" realm)"; nb="$(wb_field "$info" netbios)"
+  install -d -m 0755 "$WBSTATE"; install -d -m 0770 -o root -g "$GROUP" "$WBSTATE/hosted-cache"
+  # ntlm_auth (lancé par FreeRADIUS, utilisateur freerad) ne lit pas le smb.conf du contrôleur (dossier 0700) : configuration cliente minimale,
+  # qui ne sert qu'à trouver le canal privilégié de son winbindd (state directory) et le nom du domaine
+  cat > "$WBSTATE/ntlm-hosted.conf.new" <<EOF
+# Généré par ddibuntu-radius $(ddi_version) : ntlm_auth (PEAP-MSCHAPv2) par le winbindd du contrôleur de domaine hébergé sur ce nœud. Ne pas modifier à la main.
+[global]
+	workgroup = $nb
+	realm = ${realm^^}
+	security = ADS
+	state directory = $SAMBA_SDIR/state
+	cache directory = $WBSTATE/hosted-cache
+	lock directory = $WBSTATE/hosted-cache
+	log level = 0
+EOF
+  chmod 0644 "$WBSTATE/ntlm-hosted.conf.new"; mv -f "$WBSTATE/ntlm-hosted.conf.new" "$WBSTATE/ntlm-hosted.conf"
+  R="$realm" N="$nb" python3 -c 'import json,os,time; print(json.dumps({"mode": "hosted", "realm": os.environ["R"], "netbios": os.environ["N"], "at": int(time.time())}))' > "$HOSTED.new"
+  chmod 0644 "$HOSTED.new"; mv -f "$HOSTED.new" "$HOSTED"
+  local w=""; hosted_grant || w=" AVERTISSEMENT : le winbindd du contrôleur ne répond pas encore (contrôleur arrêté ?)."
+  printf "PEAP-MSCHAPv2 passera par le contrôleur de domaine de ce nœud (%s, NetBIOS %s), sans compte machine de RADIUS. Redéployez le service pour l'activer.%s" "$realm" "$nb" "$w"
+}
+cmd_nodc() {
+  hosted_mode || { printf "PEAP-MSCHAPv2 ne passait pas par le contrôleur de ce nœud : rien à changer."; return 0; }
+  rm -rf "$HOSTED" "$WBSTATE/ntlm-hosted.conf" "$WBSTATE/hosted-cache"
+  printf "PEAP-MSCHAPv2 ne passe plus par le contrôleur de ce nœud : joindre le nœud au domaine, puis redéployer, pour le rétablir."
+}
+
 winbind_stop() {   # rien à arrêter tant que ce nœud n'a jamais été joint (le répertoire n'existe pas) : aucun appel à systemctl sur un nœud qui n'utilise pas PEAP
   [[ -d "$WBSTATE" ]] || return 0
   "$SYSCTL" disable --now "$WBSERVICE" >/dev/null 2>&1 || true
 }
 winbind_start() {   # démarre (ou redémarre) winbindd, puis ouvre son canal privilégié à FreeRADIUS (utilisateur freerad) : retour 1 si winbindd ne tient pas
+  if hosted_mode && ! winbind_joined; then hosted_grant; return $?; fi   # winbindd du contrôleur hébergé : rien à démarrer ici
   winbind_joined || return 1
   "$SYSCTL" daemon-reload >/dev/null 2>&1 || true
   { "$SYSCTL" enable "$WBSERVICE" >/dev/null 2>&1 && "$SYSCTL" restart "$WBSERVICE" >/dev/null 2>&1; } || return 1
@@ -998,10 +1063,16 @@ jointrust() {   # le compte machine est-il toujours accepté par le domaine ? (u
   if KRB5_CONFIG="$WBSTATE/krb5.conf" timeout 8 "$NET_BIN" ads testjoin -s "$WBSTATE/smb.conf" >/dev/null 2>&1; then echo true; else echo false; fi
 }
 winbind_info() {   # état de la jonction (sans secret) publié pour la console
-  W="$WBSTATE" A="$(joinactive)" T="$(jointrust)" python3 - <<'PY' 2>/dev/null || echo '{"joined": false}'
+  local hp=false; [[ -S "$(hosted_pipe_dir)/pipe" ]] && hp=true
+  W="$WBSTATE" A="$(joinactive)" T="$(jointrust)" HP="$hp" python3 - <<'PY' 2>/dev/null || echo '{"joined": false}'
 import json, os
 try: d = json.load(open(os.path.join(os.environ["W"], "joined.json")))
-except (OSError, ValueError): print(json.dumps({"joined": False})); raise SystemExit(0)
+except (OSError, ValueError):
+    try: h = json.load(open(os.path.join(os.environ["W"], "hosted.json")))
+    except (OSError, ValueError): print(json.dumps({"joined": False})); raise SystemExit(0)
+    print(json.dumps({"joined": False, "hosted": True, "realm": str(h.get("realm", ""))[:253], "netbios": str(h.get("netbios", ""))[:15], "at": h.get("at"),
+                      "active": os.environ["HP"] == "true"}))
+    raise SystemExit(0)
 t = os.environ["T"]
 print(json.dumps({"joined": True, "realm": str(d.get("realm", ""))[:253], "netbios": str(d.get("netbios", ""))[:15], "computer": str(d.get("computer", ""))[:15],
                   "at": d.get("at"), "active": os.environ["A"] == "true", "trust": None if t == "unknown" else t == "true"}))
@@ -1328,7 +1399,11 @@ cmd_apply() {   # $1 = clients.conf ; $2 = dossier PKI déposé (optionnel : san
   # PEAP-MSCHAPv2 : winbindd doit tourner AVANT FreeRADIUS (ntlm_auth lui parle) ; sans méthode par mot de passe, winbindd est arrêté
   local wbwarn=""
   if [[ -n "$authzsnap" && -f "$authzsnap/mschap.mod" ]]; then
-    winbind_start || wbwarn=" AVERTISSEMENT : winbindd ne démarre pas, PEAP-MSCHAPv2 est indisponible (journal : journalctl -u ${WBSERVICE})."
+    if hosted_mode && ! winbind_joined; then
+      winbind_start || wbwarn=" AVERTISSEMENT : le winbindd du contrôleur de domaine de ce nœud ne répond pas, PEAP-MSCHAPv2 est indisponible (contrôleur arrêté ?)."
+    else
+      winbind_start || wbwarn=" AVERTISSEMENT : winbindd ne démarre pas, PEAP-MSCHAPv2 est indisponible (journal : journalctl -u ${WBSERVICE})."
+    fi
   else winbind_stop; fi
   "$SYSCTL" daemon-reload >/dev/null 2>&1 || true
   if ! { "$SYSCTL" enable "$SERVICE" >/dev/null 2>&1 && "$SYSCTL" restart "$SERVICE" >/dev/null 2>&1; }; then rc=1; fi
@@ -1435,19 +1510,21 @@ cmd_request() {
 import json, os
 try: d = json.loads(os.environ["RAW"])
 except Exception: raise SystemExit(0)
-if isinstance(d, dict) and d.get("action") in ("apply", "stop", "status", "crl", "join", "leave"): print(d["action"], "pki" if d.get("pki") is True else "-", "authz" if d.get("authz") is True else "-")
+if isinstance(d, dict) and d.get("action") in ("apply", "stop", "status", "crl", "join", "leave", "usedc", "nodc"): print(d["action"], "pki" if d.get("pki") is True else "-", "authz" if d.get("authz") is True else "-")
 PY
 ) || true
   local why=""
   case "$action" in apply|stop|crl) why="$(leader_refusal)" || { out="$why"; rc=1; } ;; esac
   # la jonction se fait sur CHAQUE nœud de données (compte machine propre à chacun), y compris le secondaire : seul l'arbitre n'a rien à joindre
-  case "$action" in join|leave) [[ "$(cluster_state)" != witness ]] || { out="ce nœud est l'arbitre du cluster : il n'héberge pas RADIUS"; rc=1; } ;; esac
+  case "$action" in join|leave|usedc|nodc) [[ "$(cluster_state)" != witness ]] || { out="ce nœud est l'arbitre du cluster : il n'héberge pas RADIUS"; rc=1; } ;; esac
   [[ "$rc" -ne 0 ]] || case "$action" in
     apply)
       if [[ -f "$cf" && ! -L "$cf" ]]; then out="$( ( cmd_apply "$cf" "$([[ "$usepki" = pki ]] && echo "$pkid")" "$([[ "$useauthz" = authz ]] && echo "$azd")" ) 2>&1)" || rc=$?; else out="fichier de clients non déposé"; rc=1; fi ;;
     crl) out="$( ( cmd_crl "$pkid" ) 2>&1)" || rc=$? ;;
     join) out="$( ( cmd_join "$jd" ) 2>&1)" || rc=$? ;;
     leave) out="$( ( cmd_leave "$jd" ) 2>&1)" || rc=$? ;;
+    usedc) out="$( ( cmd_usedc ) 2>&1)" || rc=$? ;;
+    nodc) out="$( ( cmd_nodc ) 2>&1)" || rc=$? ;;
     stop) out="$( ( cmd_stop ) 2>&1)" || rc=$? ;;
     status) out="état publié" ;;
     *) out="demande invalide"; rc=1 ;;
@@ -1486,5 +1563,7 @@ case "$cmd" in
   align) cmd_align "${1:-}" ;;
   join) cmd_join "${1:-$GEN/radius-join}"; echo; cmd_status ;;
   leave) cmd_leave "${1:-}"; echo; cmd_status ;;
+  usedc) cmd_usedc; echo; cmd_status ;;
+  nodc) cmd_nodc; echo; cmd_status ;;
   *) usage >&2; exit 2 ;;
 esac
