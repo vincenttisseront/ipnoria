@@ -16,14 +16,15 @@ Do you still keep your addresses in a spreadsheet, run DNS and DHCP on Windows s
 - **Corporate Wi-Fi and VPN without AD CS or NPS.** RADIUS (FreeRADIUS) driven from the console, access rules by Active Directory group (nested groups included), EAP-TLS, PEAP, EAP-TTLS and a second factor, with a simulation before deployment.
 - **A built-in PKI.** Authorities, certificates, revocation (CRL), SCEP for network devices, publication in Active Directory, and **workstation certificates issued automatically**: the key stays on the workstation, which authenticates with its computer account.
 - **End-to-end high availability.** Two data nodes and a witness: PostgreSQL (Patroni + etcd), Kea load-balancing, BIND primary/secondary, a virtual address (Keepalived) that follows the leader, RADIUS and PKI that follow the cluster, and a **guided, measured switchover** from the console.
+- **Leave Active Directory on the server side, keep your workstations.** One Samba AD domain controller per data node: it **joins your existing domain**, replicates accounts, passwords and computers, takes over the roles, then the Windows controllers are retired (AD CS and NPS included). Windows workstations are untouched. **Experimental** module: verified against real Samba controllers, not yet against Windows Server. See the [migration runbook](docs/MIGRATION-RUNBOOK.md) (French).
 - **Leave your current tools without starting over.** Import Windows Server DHCP/DNS exports, read Active Directory directly, import from NetBox, import an existing NPS, discover the network.
 - **Secure by construction.** Verified supply chain (signatures and checksums), unprivileged console, separate and controlled privileged application, nftables firewall, encrypted secrets, full audit log, export to a SIEM, OpenID Connect SSO and API tokens.
 
-> Status: development version **0.18.0**.
+> Status: development version **0.27.2**. The Samba AD domain controller is experimental (see above).
 
 ## The console in pictures
 
-Screenshots of the real console (version 0.18.0) with fictitious demonstration data.
+Screenshots of the real console (version 0.18.0; the interface has evolved since) with fictitious demonstration data.
 
 ### All your addresses, with names, MACs and DNS aliases
 
@@ -55,9 +56,10 @@ HTTPS web console in French and English, light and dark themes, addressable tabs
 | **DNS filtering** | Pi-hole-style cockpit (query log, top lists, one-click allow/block, pause), hosts / domains / adblock lists, DNS tunnel detection |
 | **Network access** (RADIUS) | Wi-Fi, VPN and switch clients, Active Directory directory, EAP-TLS, password (PEAP, EAP-TTLS), second factor, access rules with simulation, authentication log |
 | **PKI** (EJBCA) | Authorities and CRLs, certificates, SCEP, publication in AD, workstation certificates, backup, updates |
+| **Domain controller** (Samba AD, experimental) | Join an existing domain or create a new one, one controller per node, replication, roles that follow the cluster master, SYSVOL copied from the PDC emulator with conflicts resolved policy by policy, signed time, domain DHCP options, source AD compatibility report, removal of a vanished controller |
 | **Import / AD** | Windows DHCP/DNS exports, zone transfer, LDAP, NetBox, NPS |
 | **Cluster** | State, hot settings (virtual address, dedicated network, certificates renewed without interruption), guided switchover test |
-| **System** | Alerts (36 rules, silencing, signed webhook, e-mail), scheduled backups and point-in-time restore, online updates with automatic rollback, firewall |
+| **System** | Alerts (43 rules, silencing, signed webhook, e-mail), scheduled backups and point-in-time restore, online updates with automatic rollback, firewall |
 
 ## Quick start
 

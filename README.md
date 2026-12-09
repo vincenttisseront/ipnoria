@@ -17,14 +17,15 @@ Vous gérez aujourd'hui vos adresses dans un tableur, votre DNS et votre DHCP su
 - **Le Wi-Fi et le VPN d'entreprise, sans AD CS ni NPS.** RADIUS (FreeRADIUS) piloté depuis la console, règles d'accès par groupe Active Directory (groupes imbriqués compris), EAP-TLS, PEAP, EAP-TTLS et second facteur, avec une simulation avant déploiement.
 - **Une PKI intégrée.** Autorités, certificats, révocation (CRL), SCEP pour les équipements réseau, publication dans l'Active Directory, et **certificats de postes émis automatiquement** : la clé reste sur le poste, le poste s'authentifie avec son compte d'ordinateur.
 - **Haute disponibilité de bout en bout.** Deux nœuds de données et un arbitre : PostgreSQL (Patroni + etcd), Kea en répartition de charge, BIND primaire/secondaire, adresse virtuelle (Keepalived) qui suit le leader, RADIUS et PKI qui suivent le cluster, **bascule guidée et mesurée** depuis la console.
+- **Sortir d'Active Directory, côté serveurs, en gardant vos postes.** Un contrôleur de domaine Samba AD par nœud de données : il **rejoint votre domaine existant**, réplique comptes, mots de passe et postes, prend les rôles, puis les contrôleurs Windows sont retirés (AD CS et NPS compris). Les postes Windows ne sont pas touchés. Module **expérimental** : vérifié contre de vrais contrôleurs Samba, pas encore contre Windows Server. Voir la [procédure de migration](docs/MIGRATION-RUNBOOK.md).
 - **Vous quittez vos outils actuels sans repartir de zéro.** Import des exports DHCP/DNS de Windows Server, lecture directe de l'Active Directory, import NetBox, import d'un NPS existant, découverte réseau.
 - **Sûr par construction.** Chaîne d'approvisionnement vérifiée (signatures et empreintes), console sans privilège, application privilégiée séparée et contrôlée, pare-feu nftables, secrets chiffrés, journal d'audit complet, export vers un SIEM, SSO OpenID Connect et jetons d'API.
 
-> État : version de développement **0.18.0**.
+> État : version de développement **0.27.2**. Le contrôleur de domaine Samba AD est expérimental (voir ci-dessous).
 
 ## La console en images
 
-Captures prises sur la console réelle (version 0.18.0) avec des données de démonstration fictives.
+Captures prises sur la console réelle (version 0.18.0 ; l'interface a évolué depuis) avec des données de démonstration fictives.
 
 ### Toutes vos adresses, avec leurs noms, leurs MAC et leurs alias DNS
 
@@ -54,9 +55,10 @@ Console web HTTPS en français et en anglais, thèmes clair et sombre, onglets a
 | **Filtrage DNS** | Cockpit façon Pi-hole (journal des requêtes, tops, liste blanche/noire en un clic, pause), listes hosts / domaines / adblock, détection de tunnels DNS |
 | **Accès réseau** (RADIUS) | Clients Wi-Fi, VPN et commutateurs, annuaire Active Directory, EAP-TLS, mot de passe (PEAP, EAP-TTLS), second facteur, règles d'accès avec simulation, journal des authentifications |
 | **PKI** (EJBCA) | Autorités et CRL, certificats, SCEP, publication dans l'AD, certificats de postes, sauvegarde, mises à jour |
+| **Contrôleur de domaine** (Samba AD, expérimental) | Rejoindre un domaine existant ou créer un domaine neuf, contrôleurs par nœud, réplication, rôles qui suivent le maître du cluster, SYSVOL copié depuis l'émulateur PDC avec conflits résolus stratégie par stratégie, heure signée, options DHCP du domaine, rapport de compatibilité de l'AD source, retrait d'un contrôleur disparu |
 | **Import / AD** | Exports Windows DHCP/DNS, transfert de zone, LDAP, NetBox, NPS |
 | **Cluster** | État, réglages à chaud (adresse virtuelle, réseau dédié, certificats renouvelés sans interruption), test de bascule guidé |
-| **Système** | Alertes (36 règles, mise en silence, webhook signé, e-mail), sauvegardes planifiées et restauration à un instant donné, mises à jour en ligne avec retour arrière automatique, pare-feu |
+| **Système** | Alertes (43 règles, mise en silence, webhook signé, e-mail), sauvegardes planifiées et restauration à un instant donné, mises à jour en ligne avec retour arrière automatique, pare-feu |
 
 ## Démarrage rapide
 
@@ -79,7 +81,7 @@ src/VERSION              numéro de version unique
 webui/                   console web (Nuxt 4 + Nuxt UI 4, serveur Nitro, PostgreSQL)
 tools/                   construction de la console, fichier unique, bases de test, traductions
 tests/                   batteries shell b01..b22 (système, ISO, QEMU, cluster, sauvegardes) ; webui/tests : vitest
-docs/                    architecture, installation, tests, publication
+docs/                    architecture, installation, tests, publication, contrôleur de domaine (SAMBA-AD.md), migration (MIGRATION-RUNBOOK.md)
 ```
 
 ## Développement
