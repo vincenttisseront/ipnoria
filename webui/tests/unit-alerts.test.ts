@@ -202,7 +202,7 @@ describe('règles : secrets de la PKI dans les sauvegardes (0.14.5)', () => {
 describe('règles : contrôleurs de domaine hébergés (module Samba AD)', () => {
   const sb = (over: Record<string, unknown> = {}) => ({ dc: 'DC2', realm: 'corp.example.test', active: true, statusAt: NOW - 60, peers: 2,
     replication: { ok: true, failing: 0, partitions: 5 }, ntp: { chrony: true, configured: true, signd: true, listening: true },
-    cveFixed: true, version: '2:4.19.5+dfsg-4ubuntu9.9', cveMin: '2:4.19.5+dfsg-4ubuntu9.7', sysvol: { state: 'uptodate', at: NOW - 60, count: 0, message: '' }, ...over })
+    cveFixed: true, version: '2:4.19.5+dfsg-4ubuntu9.9', cveMin: '2:4.19.5+dfsg-4ubuntu9.7', sysvol: { state: 'uptodate', at: NOW - 60, count: 0, names: [], message: '' }, ...over })
   const withDc = (over: Record<string, unknown>, hOver: Record<string, unknown> = {}) => snap({ cluster: clusterRaw({ health: { n1: health('n1'), n2: health('n2', { samba: sb(over), ...hOver }), n3: health('n3', { role: 'witness', services: [{ name: 'etcd', state: 'active', expected: true }], postgres: null }) } }) })
   const keys = (over: Record<string, unknown>, hOver: Record<string, unknown> = {}) => run(withDc(over, hOver)).findings.filter((x) => x.rule.startsWith('samba.')).map((x) => x.key)
   it('contrôleur sain : aucun constat', () => { expect(keys({})).toEqual([]) })
@@ -216,9 +216,9 @@ describe('règles : contrôleurs de domaine hébergés (module Samba AD)', () =>
     expect(keys({ ntp: { chrony: false, configured: false, signd: false, listening: false } })).toEqual(['samba.time_unsigned|n2|DC2'])
   })
   it('SYSVOL : conflit, échec récent ; un échec ancien ne relance rien', () => {
-    expect(keys({ sysvol: { state: 'conflict', at: NOW - 30, count: 3, message: '' } })).toEqual(['samba.sysvol_conflict|n2|DC2'])
-    expect(keys({ sysvol: { state: 'error', at: NOW - 30, count: 0, message: 'connexion SMB impossible' } })).toEqual(['samba.sysvol_failing|n2|DC2'])
-    expect(keys({ sysvol: { state: 'error', at: NOW - 7200, count: 0, message: 'x' } })).toEqual([])
+    expect(keys({ sysvol: { state: 'conflict', at: NOW - 30, count: 3, names: ['GPO-A'], message: '' } })).toEqual(['samba.sysvol_conflict|n2|DC2'])
+    expect(keys({ sysvol: { state: 'error', at: NOW - 30, count: 0, names: [], message: 'connexion SMB impossible' } })).toEqual(['samba.sysvol_failing|n2|DC2'])
+    expect(keys({ sysvol: { state: 'error', at: NOW - 7200, count: 0, names: [], message: 'x' } })).toEqual([])
   })
   it('rôles qui suivent le maître : blocage, détenteur muet, erreur ; suivi arrêté ou réussi : rien ; état ancien : rien', () => {
     const ro = (state: string, over: Record<string, unknown> = {}) => ({ state, at: NOW - 30, waiting: 0, message: '', ...over })

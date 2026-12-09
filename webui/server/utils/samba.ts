@@ -238,7 +238,8 @@ export type SambaRequest =
   // B5.1 : comptes repris ; « accounts » (texte JSON, 0600) porte les mots de passe temporaires (activate) ou les identifiants (deactivate)
   | { action: 'import'; mode: 'accounts' | 'computers' } | { action: 'import'; mode: 'activate' | 'deactivate' | 'stage'; accounts: string }
   // B3 : SYSVOL copié à sens unique depuis un autre contrôleur du domaine (Windows : DFS-R absent de Samba) ; mot de passe en 0600, effacé par root
-  | { action: 'sysvol'; mode: 'pull'; server: string; force: boolean; password: string } | { action: 'sysvol'; mode: 'restore' | 'check' | 'auto' | 'auto-force' | 'auto-on' | 'auto-off' | 'roles-on' | 'roles-off' | 'roles-now' }
+  | { action: 'sysvol'; mode: 'pull'; server: string; force: boolean; password: string } | { action: 'sysvol'; mode: 'resolve'; both: string[]; password?: string | null } | { action: 'sysvol'; mode: 'gpo-restore'; id: string; guid: string; password: string }
+  | { action: 'sysvol'; mode: 'restore' | 'check' | 'auto' | 'auto-force' | 'auto-on' | 'auto-off' | 'roles-on' | 'roles-off' | 'roles-now' }
   // B2.2 : contrôleur disparu (dernier contrôleur Windows) retiré de l'annuaire local par root, sans compte ni mot de passe
   | { action: 'removedc'; name: string }
 export async function depositSambaRequest(req: SambaRequest): Promise<{ requestedAt: number }> {
@@ -261,8 +262,10 @@ export async function depositSambaRequest(req: SambaRequest): Promise<{ requeste
     if (req.action === 'fsmo') await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
     if (req.action === 'removedc') await fs.writeFile(join(ind, 'removedc.json'), JSON.stringify({ name: req.name }) + '\n', { mode: 0o640 })
     if (req.action === 'sysvol') {
-      await fs.writeFile(join(ind, 'sysvol.json'), JSON.stringify(req.mode === 'pull' ? { mode: 'pull', server: req.server, force: req.force } : { mode: req.mode }) + '\n', { mode: 0o640 })
-      if (req.mode === 'pull') await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
+      const body = req.mode === 'pull' ? { mode: 'pull', server: req.server, force: req.force } : req.mode === 'resolve' ? { mode: 'resolve', both: req.both }
+        : req.mode === 'gpo-restore' ? { mode: 'gpo-restore', id: req.id, guid: req.guid } : { mode: req.mode }
+      await fs.writeFile(join(ind, 'sysvol.json'), JSON.stringify(body) + '\n', { mode: 0o640 })
+      if ((req.mode === 'pull' || req.mode === 'gpo-restore' || (req.mode === 'resolve' && req.both.length)) && req.password) await fs.writeFile(join(ind, 'admin.pw'), req.password, { mode: 0o600 })
     }
     if (req.action === 'provision') {
       await fs.writeFile(join(ind, 'provision.json'), JSON.stringify(req.provision) + '\n', { mode: 0o640 })
@@ -313,10 +316,17 @@ export function parseSambaImport(text: string): SambaImportResult | null {
 // ---- B3 : résultat de la copie de SYSVOL publié par root (/run/ddibuntu/samba-sysvol.json), relu comme hostile ----
 export interface SambaSysvolCheck { directory: number; folders: number; missingFolders: string[]; orphanFolders: string[]; acl: { ok: boolean; message: string } }
 export interface SambaSysvolResult {
-  at: number; mode: 'pull' | 'restore' | 'check'; ok: boolean; message?: string; reason?: 'local_changes'; localChanges?: string[]; localChangesCount?: number; firstPull?: boolean
+  at: number; mode: 'pull' | 'restore' | 'check' | 'resolve' | 'gpo-restore'; ok: boolean; message?: string; reason?: 'local_changes'; localChanges?: string[]; localChangesCount?: number; firstPull?: boolean
+  policies?: SambaConflictPolicy[]; other?: number
   server?: string; source?: string; account?: string; forced?: boolean; seconds?: number; removed?: string[]
   counts?: { files: number; dirs: number; bytes: number; added: number; changed: number; removed: number; overwrittenLocal: number }
   reset?: { ok: boolean; message: string }; check?: SambaSysvolCheck; lastPull?: { at: number; server: string } | null
+}
+export interface SambaConflictPolicy { guid: string; name: string; files: number }
+export function parseConflictPolicies(v: unknown): SambaConflictPolicy[] {
+  if (!Array.isArray(v)) return []
+  return v.filter((x: any) => x && typeof x === 'object' && typeof x.guid === 'string' && GUID_DIR.test(x.guid.toUpperCase())).slice(0, 100)
+    .map((x: any) => ({ guid: x.guid.toUpperCase(), name: str(x.name, 100), files: num(x.files) }))
 }
 const GUID_DIR = /^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$/
 const strList = (v: unknown, n: number, max: number, re?: RegExp): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && (!re || re.test(x))).slice(0, n).map((x) => x.slice(0, max)) : [])
@@ -324,10 +334,10 @@ const addr = (v: unknown): string | undefined => (typeof v === 'string' ? normAd
 export function parseSambaSysvol(text: string): SambaSysvolResult | null {
   let j: any
   try { j = JSON.parse(text) } catch { return null }
-  if (!j || typeof j !== 'object' || !['pull', 'restore', 'check'].includes(j.mode)) return null
+  if (!j || typeof j !== 'object' || !['pull', 'restore', 'check', 'resolve', 'gpo-restore'].includes(j.mode)) return null
   const out: SambaSysvolResult = { at: num(j.at), mode: j.mode, ok: j.ok === true }
   if (j.reason === 'local_changes') {
-    return { ...out, ok: false, reason: 'local_changes', localChanges: strList(j.localChanges, 100, 400), localChangesCount: num(j.localChangesCount), firstPull: j.firstPull === true, server: addr(j.server) }
+    return { ...out, ok: false, reason: 'local_changes', localChanges: strList(j.localChanges, 100, 400), localChangesCount: num(j.localChangesCount), firstPull: j.firstPull === true, server: addr(j.server), policies: parseConflictPolicies(j.policies), other: num(j.other) }
   }
   if (!out.ok) { out.message = str(j.message, 400); return out }
   const ck = j.check
@@ -348,7 +358,7 @@ export function parseSambaSysvol(text: string): SambaSysvolResult | null {
 export type SambaSysvolAutoState = 'source' | 'uptodate' | 'copied' | 'conflict' | 'disabled' | 'error'
 export interface SambaSysvolAuto {
   at: number; state: SambaSysvolAutoState; source: string | null; server: string | null; message: string | null; lastCopy: number | null
-  localChanges: string[]; localChangesCount: number; counts: { files: number; added: number; changed: number; removed: number } | null; check: SambaSysvolCheck | null
+  localChanges: string[]; localChangesCount: number; policies: SambaConflictPolicy[]; other: number; counts: { files: number; added: number; changed: number; removed: number } | null; check: SambaSysvolCheck | null
 }
 const AUTO_STATES: SambaSysvolAutoState[] = ['source', 'uptodate', 'copied', 'conflict', 'disabled', 'error']
 export function parseSambaSysvolAuto(text: string): SambaSysvolAuto | null {
@@ -359,7 +369,7 @@ export function parseSambaSysvolAuto(text: string): SambaSysvolAuto | null {
   const c = j.counts && typeof j.counts === 'object' ? j.counts : null
   return { at: num(j.at), state: j.state, source: typeof j.source === 'string' && /^[A-Za-z0-9-]{1,15}$/.test(j.source) ? j.source.toUpperCase() : null,
     server: addr(j.server) ?? null, message: j.state === 'error' ? str(j.message, 400) : null, lastCopy: typeof j.lastCopy === 'number' ? j.lastCopy : null,
-    localChanges: strList(j.localChanges, 100, 400), localChangesCount: num(j.localChangesCount),
+    localChanges: strList(j.localChanges, 100, 400), localChangesCount: num(j.localChangesCount), policies: parseConflictPolicies(j.policies), other: num(j.other),
     counts: c ? { files: num(c.files), added: num(c.added), changed: num(c.changed), removed: num(c.removed) } : null, check: full?.check ?? null }
 }
 export async function readSambaSysvolAuto(): Promise<SambaSysvolAuto | null> {
@@ -368,6 +378,25 @@ export async function readSambaSysvolAuto(): Promise<SambaSysvolAuto | null> {
     if (!st.isFile() || st.size > 1024 * 1024) return null
     return parseSambaSysvolAuto(await fs.readFile(cfg().sambaSysvolAutoFile, 'utf8'))
   } catch { return null }
+}
+// ---- B3d : versions locales mises de côté lors d'une résolution de conflit (samba-sysvol-quarantine.json) ----
+export interface SambaQuarantineGpo { guid: string; name: string; restored: boolean; newName: string | null }
+export interface SambaQuarantineEntry { id: string; at: number; files: number; policies: SambaConflictPolicy[]; gpos: SambaQuarantineGpo[] }
+export function parseSambaQuarantine(text: string): SambaQuarantineEntry[] {
+  let j: any
+  try { j = JSON.parse(text) } catch { return [] }
+  if (!j || typeof j !== 'object' || !Array.isArray(j.entries)) return []
+  return j.entries.filter((e: any) => e && typeof e.id === 'string' && /^\d{8}T\d{6}Z$/.test(e.id)).slice(0, 10).map((e: any) => ({
+    id: e.id, at: num(e.at), files: num(e.files), policies: parseConflictPolicies(e.policies),
+    gpos: (Array.isArray(e.gpos) ? e.gpos : []).filter((g: any) => g && typeof g.guid === 'string' && GUID_DIR.test(g.guid.toUpperCase())).slice(0, 20)
+      .map((g: any) => ({ guid: g.guid.toUpperCase(), name: str(g.name, 100), restored: g.restored === true, newName: typeof g.newName === 'string' ? str(g.newName, 120) : null })) }))
+}
+export async function readSambaQuarantine(): Promise<SambaQuarantineEntry[]> {
+  try {
+    const st = await fs.stat(cfg().sambaSysvolQuarantineFile)
+    if (!st.isFile() || st.size > 1024 * 1024) return []
+    return parseSambaQuarantine(await fs.readFile(cfg().sambaSysvolQuarantineFile, 'utf8'))
+  } catch { return [] }
 }
 // ---- B3c : rôles de l'annuaire qui suivent le maître du cluster (samba-roles.json, publié à chaque entretien) ----
 export type SambaRolesState = 'disabled' | 'held' | 'ok' | 'replica' | 'settling' | 'stopped' | 'blocked' | 'holder_down' | 'error'

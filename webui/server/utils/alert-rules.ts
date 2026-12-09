@@ -228,7 +228,7 @@ export function evaluate(s: Snapshot, th: Thresholds, memory: Memory): { finding
     const n = sb.ntp
     if (n && !(n.chrony && n.configured && n.signd && n.listening)) out.push(f('samba.time_unsigned', 'warning', node, dc, { reason: !n.chrony ? 'chrony' : !n.configured ? 'config' : !n.signd ? 'signd' : 'listen' }))
     const v = sb.sysvol
-    if (v?.state === 'conflict') out.push(f('samba.sysvol_conflict', 'warning', node, dc, { count: v.count }))
+    if (v?.state === 'conflict') out.push(f('samba.sysvol_conflict', 'warning', node, dc, { count: v.count, names: (v.names ?? []).join(', ') }))
     else if (v?.state === 'error' && s.now - v.at < 3600) out.push(f('samba.sysvol_failing', 'warning', node, dc, { message: v.message.slice(0, 120) }))
     // B3c : le suivi des rôles est en marche mais ne peut pas finir (SYSVOL non à jour chez le détenteur, détenteur muet, transfert refusé)
     const ro = sb.roles

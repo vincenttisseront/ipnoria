@@ -204,6 +204,15 @@ expect_eq "sept rôles de nouveau sur DC1" 7 "$(nroles n1 DC1)"
 check "…l'édition faite sur l'ancien détenteur est arrivée avant le transfert" cmp -s "$SV2/scripts/derniere2.cmd" "$SV1/scripts/derniere2.cmd"
 RQ n2 roles-on; expect_eq "ancien maître (réplica) : suivi en marche, rien à faire" replica "$(rs n2 state)"
 
+echo "== deux stratégies de plus pour le scénario du conflit (créées sur le détenteur actuel)"
+mkgpo() { SAM gpo create "$1" -H "ldap://$A1" -s "$T/n1/state/samba/etc/smb.conf" -U Administrator --password="$PW" 2>&1 | grep -o '{[0-9A-F-]*}' | head -n 1; }
+GA="$(mkgpo GPO-A)"; GB="$(mkgpo GPO-B)"
+for _ in $(seq 1 60); do [[ "$(ldbsearch -H "$T/n2/state/samba/private/sam.ldb" '(|(displayName=GPO-A)(displayName=GPO-B))' dn 2>/dev/null | grep -c '^dn:')" = 2 ]] && break; sleep 1; done
+mkdir -p "$SV1/Policies/$GA/Machine" "$SV1/Policies/$GB/Machine"
+printf 'A origine\r\n' > "$SV1/Policies/$GA/Machine/extra.txt"; printf 'B origine\r\n' > "$SV1/Policies/$GB/Machine/extra.txt"
+on n2 "$SMB_CMD" maintain >/dev/null 2>&1
+check "les deux stratégies sont copiées sur le nœud 2" cmp -s "$SV1/Policies/$GB/Machine/extra.txt" "$SV2/Policies/$GB/Machine/extra.txt"
+
 echo "== détenteur muet : seul l'émulateur PDC est saisi, après le délai de grâce"
 role n2 leader; role n1 replica
 RQ n2 roles-off; rm -f "$T/n2/state/samba/state/roles.json"
@@ -222,6 +231,57 @@ expect_eq "…état holder_down avec six rôles en attente" 6 "$(python3 -c 'imp
 expect_eq "…l'émulateur PDC saisi est noté" '["pdc"]' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["seized"]))' "$T/n2/run/samba-roles.json")"
 on n2 "$SMB_CMD" maintain >/dev/null 2>&1
 expect_eq "…le nœud 2 est maintenant la source de SYSVOL" source "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state"))' "$T/n2/run/samba-sysvol-auto.json")"
+
+echo "== retour de l'ancien détenteur avec des éditions non copiées : conflit nommé par stratégie"
+RS() { rm -rf "$T/$1/gen/samba-in"; mkdir -p "$T/$1/gen/samba-in"; printf '%s' "$2" > "$T/$1/gen/samba-in/sysvol.json"; [[ -n "${3:-}" ]] && printf '%s' "$3" > "$T/$1/gen/samba-in/admin.pw"; request "$1" sysvol; }
+jq_() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"; }
+printf 'A édité sur le nouveau détenteur\r\n' > "$SV2/Policies/$GA/Machine/extra.txt"
+printf 'A version locale\r\n' > "$SV1/Policies/$GA/Machine/extra.txt"; printf 'B version locale\r\n' > "$SV1/Policies/$GB/Machine/extra.txt"
+printf 'echo local\r\n' > "$SV1/scripts/local.cmd"
+on n1 "$SMB_CMD" start >/dev/null 2>&1
+for _ in $(seq 1 60); do on n1 "$SMB_CMD" maintain >/dev/null 2>&1; [[ "$(FS n1 pdc)" = DC2 ]] && break; sleep 2; done
+expect_eq "l'ancien détenteur voit que l'émulateur PDC est à DC2" DC2 "$(FS n1 pdc)"
+AUTO="$T/n1/run/samba-sysvol-auto.json"
+expect_eq "synchronisation suspendue : conflit" conflict "$(jq_ "$AUTO" 'd["state"]')"
+expect_eq "…les deux stratégies sont nommées" "GPO-A,GPO-B" "$(jq_ "$AUTO" '",".join(x["name"] for x in d["policies"])')"
+expect_eq "…un fichier hors stratégie est compté à part" 1 "$(jq_ "$AUTO" 'd["other"]')"
+expect_grep "…le message nomme les stratégies" 'GPO-A, GPO-B' <(jq_ "$AUTO" 'd["message"]')
+check "…rien n'a été écrasé" grep -q 'A version locale' "$SV1/Policies/$GA/Machine/extra.txt"
+
+echo "== demandes de résolution piégées"
+RS n1 '{"mode":"resolve","both":["pas-un-identifiant"]}' "$PW"; expect_grep "identifiant invalide refusé" '^ko sysvol' <(res n1)
+RS n1 '{"mode":"resolve","both":["{31B2F340-016D-11D2-945F-00C04FB984F9}"]}' "$PW"; expect_grep "stratégie qui n'est pas en conflit refusée" "^ko sysvol.*pas en conflit" <(res n1)
+RS n1 '{"mode":"resolve","both":[],"extra":1}' ""; expect_grep "champ inattendu refusé" '^ko sysvol' <(res n1)
+RS n1 "{\"mode\":\"resolve\",\"both\":[\"$GA\"]}" ""; expect_grep "« garder les deux » sans mot de passe refusé" '^ko sysvol.*mot de passe' <(res n1)
+check "…toujours rien d'écrasé" grep -q 'A version locale' "$SV1/Policies/$GA/Machine/extra.txt"
+
+echo "== résolution : la source s'applique, la version d'ici est gardée ; mauvais mot de passe pour « garder les deux »"
+RS n1 "{\"mode\":\"resolve\",\"both\":[\"$GA\"]}" "mauvais-$PW"
+expect_grep "restauration refusée, dite clairement" '^ko sysvol.*Échec de la restauration de : GPO-A' <(res n1)
+check "la version de la source s'applique (A)" cmp -s "$SV2/Policies/$GA/Machine/extra.txt" "$SV1/Policies/$GA/Machine/extra.txt"
+check "…et B revient à la source" cmp -s "$SV2/Policies/$GB/Machine/extra.txt" "$SV1/Policies/$GB/Machine/extra.txt"
+check_fail "…le script posé ici n'existe plus" test -e "$SV1/scripts/local.cmd"
+QD="$T/n1/state/samba/state/sysvol-pull/sysvol-quarantine"; QID="$(ls "$QD" | head -n 1)"
+check "quarantaine : version locale de A gardée" grep -q 'A version locale' "$QD/$QID/files/Policies/$GA/Machine/extra.txt"
+check "quarantaine : version locale de B gardée" grep -q 'B version locale' "$QD/$QID/files/Policies/$GB/Machine/extra.txt"
+check "quarantaine : script gardé" grep -q 'echo local' "$QD/$QID/files/scripts/local.cmd"
+expect_eq "quarantaine publiée, restauration pas encore faite" False "$(jq_ "$T/n1/run/samba-sysvol-quarantine.json" 'd["entries"][0]["gpos"][0]["restored"]')"
+expect_eq "…la synchronisation reprend" 0 "$(on n1 "$SMB_CMD" maintain >/dev/null 2>&1; [[ "$(jq_ "$AUTO" 'd["state"]')" = conflict ]] && echo 1 || echo 0)"
+RS n1 "{\"mode\":\"resolve\",\"both\":[]}" ""; expect_grep "plus rien à résoudre" '^ko sysvol.*rien à résoudre' <(res n1)
+
+echo "== restauration depuis la quarantaine comme nouvelle stratégie (compte demandé au moment, puis oublié)"
+RS n1 "{\"mode\":\"gpo-restore\",\"id\":\"$QID\",\"guid\":\"$GA\"}" "mauvais-$PW"; expect_grep "mauvais mot de passe refusé" '^ko sysvol' <(res n1)
+RS n1 "{\"mode\":\"gpo-restore\",\"id\":\"../x\",\"guid\":\"$GA\"}" "$PW"; expect_grep "identifiant de quarantaine piégé refusé" '^ko sysvol' <(res n1)
+RS n1 "{\"mode\":\"gpo-restore\",\"id\":\"$QID\",\"guid\":\"{31B2F340-016D-11D2-945F-00C04FB984F9}\"}" "$PW"; expect_grep "stratégie absente de la quarantaine refusée" '^ko sysvol' <(res n1)
+RS n1 "{\"mode\":\"gpo-restore\",\"id\":\"$QID\",\"guid\":\"$GA\"}" "$PW"; expect_grep "restaurée" '^ok sysvol Stratégie restaurée comme nouvelle stratégie' <(res n1)
+NEWG="$(SAM gpo listall -H "ldap://$A2" -s "$T/n2/state/samba/etc/smb.conf" -U Administrator --password="$PW" 2>&1 | awk '/^GPO +:/ {g=$3} /display name +: GPO-A \(récupérée/ {print g}')"
+check "…la nouvelle stratégie existe sur le détenteur de l'émulateur PDC" test -n "$NEWG"
+check "…elle porte la version locale de A" grep -q 'A version locale' "$SV2/Policies/$NEWG/Machine/extra.txt"
+check "…et l'originale garde la version du nouveau détenteur" grep -q 'A édité sur le nouveau détenteur' "$SV2/Policies/$GA/Machine/extra.txt"
+on n1 "$SMB_CMD" maintain >/dev/null 2>&1
+check "…la nouvelle stratégie arrive sur l'ancien détenteur" grep -q 'A version locale' "$SV1/Policies/$NEWG/Machine/extra.txt"
+expect_eq "…synchronisation à jour (plus de conflit)" copied,uptodate "$(jq_ "$AUTO" 'd["state"]' | sed 's/^uptodate$/copied,uptodate/; s/^copied$/copied,uptodate/')"
+expect_eq "quarantaine : restauration notée" True "$(jq_ "$T/n1/run/samba-sysvol-quarantine.json" 'd["entries"][0]["gpos"][0]["restored"]')"
 
 echo "== aucun secret"
 if grep -rqF -e "$PW" -e "$MIGPW" "$T"/n1/run "$T"/n2/run "$T"/n1/gen "$T"/n2/gen "$T"/n1/log "$T"/n2/log "$T"/n1/state/samba/state "$T"/n2/state/samba/state 2>/dev/null; then ko "aucun mot de passe dans l'état, les dépôts ni les journaux"; else ok "aucun mot de passe dans l'état, les dépôts ni les journaux"; fi

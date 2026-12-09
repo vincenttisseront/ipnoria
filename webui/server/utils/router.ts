@@ -15,7 +15,7 @@ export const COOKIE = 'ddi_session'
 // Seules requêtes d'écriture admises sur un secondaire : ouvrir/fermer une session (jeton signé, rien n'est écrit en base ; voir utils/auth.ts)
 // B2.1 : actions du contrôleur de domaine de CE nœud qui n'écrivent RIEN en base (dépôt d'une demande pour root, audit relayé au journal) :
 // la jonction du second contrôleur se lance depuis la console de son nœud, qui est le secondaire du cluster.
-const REPLICA_WRITABLE = new Set(['/auth/login', '/auth/login/mfa', '/auth/logout', '/samba/join', '/samba/fsmo', '/samba/sysvol', '/samba/sysvol/restore', '/samba/sysvol/check', '/samba/sysvol/auto', '/samba/roles', '/samba/removedc', '/radius/usedc', '/radius/nodc', '/samba/start', '/samba/stop', '/samba/refresh', '/samba/uninstall', '/samba/migration/import/preview', '/samba/migration/import/apply',
+const REPLICA_WRITABLE = new Set(['/auth/login', '/auth/login/mfa', '/auth/logout', '/samba/join', '/samba/fsmo', '/samba/sysvol', '/samba/sysvol/restore', '/samba/sysvol/check', '/samba/sysvol/auto', '/samba/sysvol/resolve', '/samba/sysvol/gpo-restore', '/samba/roles', '/samba/removedc', '/radius/usedc', '/radius/nodc', '/samba/start', '/samba/stop', '/samba/refresh', '/samba/uninstall', '/samba/migration/import/preview', '/samba/migration/import/apply',
   // B5.1 : état des vagues gardé sur le nœud du contrôleur et demandes déposées pour root, aucune écriture en base
   '/samba/migration/accounts/refresh', '/samba/migration/waves', '/samba/migration/computers/refresh',
   // B5.2 : point de bascule des postes (prépare le compte par root ; l'audit d'un secondaire va au journal du service)

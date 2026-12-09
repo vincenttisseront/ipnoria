@@ -10,7 +10,7 @@ import { audit, fail, route } from '../utils/router'
 import { getSetting, query, setSetting } from '../utils/db'
 import { configStateFast } from '../utils/apply'
 import { readClusterState } from '../utils/cluster'
-import { depositSambaRequest, existingPassword, loadComputers, loadPlan, loadPlanMeta, readSambaImport, storeComputers, storePlan, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, readSambaSysvol, readSambaRoles, readSambaSysvolAuto, hostedForwarders, normAddress, reservedAddresses, sambaRequestPending } from '../utils/samba'
+import { depositSambaRequest, existingPassword, loadComputers, loadPlan, loadPlanMeta, readSambaImport, storeComputers, storePlan, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, readSambaSysvol, readSambaRoles, readSambaQuarantine, readSambaSysvolAuto, hostedForwarders, normAddress, reservedAddresses, sambaRequestPending } from '../utils/samba'
 import type { SambaMember, SambaSettings } from '../utils/samba'
 import { z } from 'zod'
 import { assessReport, collectReport } from '../utils/ad-report'
@@ -52,14 +52,14 @@ async function guardPending() { if (await sambaRequestPending()) fail(409, 'samb
 async function deployedFor(generation: number) { const c = await configStateFast(); return c.deployed >= generation && !c.pending }
 
 route('GET', '/samba', 'admin', async () => {
-  const [settings, status, result, pending, cfgState, cl, sysvol, sysvolAuto, roles] = await Promise.all([loadSambaSettings(), readSambaStatus(), readSambaResult(), sambaRequestPending(), configStateFast(), readClusterState(), readSambaSysvol(), readSambaSysvolAuto(), readSambaRoles()])
+  const [settings, status, result, pending, cfgState, cl, sysvol, sysvolAuto, roles, quarantine] = await Promise.all([loadSambaSettings(), readSambaStatus(), readSambaResult(), sambaRequestPending(), configStateFast(), readClusterState(), readSambaSysvol(), readSambaSysvolAuto(), readSambaRoles(), readSambaQuarantine()])
   const node = localNodeName(cl?.node)
   const me = mine(settings, node)
   const reservationDeployed = !!me && cfgState.deployed >= me.generation && !cfgState.pending
   // nœuds de données du cluster qui peuvent recevoir un contrôleur (ni l'arbitre, ni un nœud déjà réservé)
   const taken = new Set([settings?.node, ...(settings?.members ?? []).map((m) => m.node)])
   const candidates = cl ? cl.nodes.filter((n) => n.role === 'data' && !taken.has(n.name)).map((n) => n.name) : []
-  return { settings, status, result, sysvol, sysvolAuto, roles, requestPending: pending, node, mine: me, otherNode: !!settings && !me, witness: cl?.nodeRole === 'witness',
+  return { settings, status, result, sysvol, sysvolAuto, roles, quarantine, requestPending: pending, node, mine: me, otherNode: !!settings && !me, witness: cl?.nodeRole === 'witness',
     clustered: !!cl, role: cl?.localRole ?? null, candidates,
     // B4 : renvoi de la zone du domaine par le BIND d'Ipnoria vers les contrôleurs réservés (absent si une zone homonyme est gérée ici)
     dns: { pending: cfgState.pending, reservationDeployed,
@@ -227,6 +227,27 @@ route('POST', '/samba/roles', 'admin', async (c) => {
   const { s } = await sysvolGuard()
   await depositSambaRequest({ action: 'sysvol', mode: ({ on: 'roles-on', off: 'roles-off', now: 'roles-now' } as const)[b.action] })
   await audit(c, 'samba_roles', 'samba', s.realm, { action: b.action })
+  return { ok: true }
+})
+// B3d : conflit de SYSVOL résolu stratégie par stratégie. La version de la source s'applique ; la version d'ici est mise en quarantaine ; pour les
+// stratégies de « both », elle est de plus restaurée comme NOUVELLE stratégie sur l'émulateur PDC (compte d'administration, mot de passe transmis une fois).
+const guidRe = /^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$/
+const resolveBody = z.object({ both: z.array(z.string().regex(guidRe)).max(50).default([]), password: existingPassword.nullish() }).strict()
+route('POST', '/samba/sysvol/resolve', 'admin', async (c) => {
+  const b = await c.body(resolveBody)
+  const { s, ours, pdc } = await sysvolGuard()
+  if (pdc && ours.has(pdc)) fail(409, 'samba_sysvol_pdc_here', undefined, { pdc })
+  if (b.both.length && !b.password) fail(400, 'validation')
+  await depositSambaRequest({ action: 'sysvol', mode: 'resolve', both: b.both.map((x) => x.toUpperCase()), password: b.both.length ? b.password : null })
+  await audit(c, 'samba_sysvol_resolve', 'samba', s.realm, { both: b.both.length })
+  return { ok: true }
+})
+const gpoRestoreBody = z.object({ id: z.string().regex(/^\d{8}T\d{6}Z$/), guid: z.string().regex(guidRe), password: existingPassword }).strict()
+route('POST', '/samba/sysvol/gpo-restore', 'admin', async (c) => {
+  const b = await c.body(gpoRestoreBody)
+  const { s } = await sysvolGuard()
+  await depositSambaRequest({ action: 'sysvol', mode: 'gpo-restore', id: b.id, guid: b.guid.toUpperCase(), password: b.password })
+  await audit(c, 'samba_sysvol_gpo_restore', 'samba', s.realm, { id: b.id })
   return { ok: true }
 })
 route('POST', '/samba/sysvol/check', 'admin', async () => {

@@ -51,6 +51,7 @@ export function cfg() {
     sambaImportFile: e.DDI_SAMBA_IMPORT_RESULT ?? '/run/ddibuntu/samba-import.json',
     sambaSysvolFile: e.DDI_SAMBA_SYSVOL_RESULT ?? '/run/ddibuntu/samba-sysvol.json',
     sambaSysvolAutoFile: e.DDI_SAMBA_SYSVOL_AUTO ?? '/run/ddibuntu/samba-sysvol-auto.json',
+    sambaSysvolQuarantineFile: e.DDI_SAMBA_SYSVOL_QUARANTINE ?? '/run/ddibuntu/samba-sysvol-quarantine.json',
     sambaRolesFile: e.DDI_SAMBA_ROLES ?? '/run/ddibuntu/samba-roles.json',
     // B5.1 : comptes repris et résultat de la dernière activation / désactivation (publié par root, sans mot de passe)
     sambaAccountsFile: e.DDI_SAMBA_ACCOUNTS ?? '/run/ddibuntu/samba-accounts.json',

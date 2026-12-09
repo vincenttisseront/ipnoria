@@ -117,6 +117,24 @@ async function sysvolAutoDo(action: 'now' | 'force' | 'on' | 'off') {
   if (action === 'off' && !(await ask(t('samba.sva_off_title'), t('samba.sva_off_body'), true))) return
   await run('sysvol_auto', () => api.call('POST', '/samba/sysvol/auto', { action }))
 }
+// B3d : conflit de SYSVOL résolu stratégie par stratégie (la source s'applique ; « garder les deux » restaure la version d'ici comme nouvelle stratégie)
+const quarantine = computed<any[]>(() => data.value?.quarantine ?? [])
+const rs = reactive<{ open: boolean; both: Record<string, boolean>; password: string; restore: { id: string; guid: string } | null }>({ open: false, both: {}, password: '', restore: null })
+const rsBothCount = computed(() => Object.values(rs.both).filter(Boolean).length)
+function resolveOpen() { rs.both = {}; rs.password = ''; rs.restore = null; rs.open = true }
+function restoreOpen(id: string, guid: string) { rs.both = {}; rs.password = ''; rs.restore = { id, guid }; rs.open = true }
+async function resolveRun() {
+  const both = Object.keys(rs.both).filter((g) => rs.both[g])
+  const r = rs.restore
+  const pw = rs.password
+  rs.open = false; rs.password = ''
+  await run('sysvol_resolve', async () => {
+    try {
+      if (r) await api.call('POST', '/samba/sysvol/gpo-restore', { id: r.id, guid: r.guid, password: pw })
+      else await api.call('POST', '/samba/sysvol/resolve', { both, password: both.length ? pw : null })
+    } finally { rs.both = {} }
+  })
+}
 // B3c : rôles de l'annuaire qui suivent le maître du cluster
 const roles = computed(() => data.value?.roles ?? null)
 const rolesOn = computed(() => !!roles.value?.enabled)
@@ -263,11 +281,29 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
         <p v-if="sysvolAuto?.state === 'error'" class="text-sm text-error mt-1">{{ sysvolAuto.message }}</p>
         <template v-if="sysvolAuto?.state === 'conflict'">
           <p class="text-sm text-warning mt-1">{{ t('samba.sva_conflict_detail', { n: sysvolAuto.localChangesCount }) }}</p>
-          <ul class="font-mono text-xs mt-1 max-h-32 overflow-auto" data-test="samba-sva-conflicts"><li v-for="p in sysvolAuto.localChanges" :key="p">{{ p }}</li></ul>
+          <ul v-if="sysvolAuto.policies.length" class="text-sm mt-1" data-test="samba-sva-policies"><li v-for="p in sysvolAuto.policies" :key="p.guid"><span class="font-medium">{{ p.name || p.guid }}</span> <span class="text-xs text-dimmed">{{ t('samba.rs_files', { n: p.files }) }}</span></li></ul>
+          <p v-if="sysvolAuto.other" class="text-xs text-dimmed mt-1">{{ t('samba.rs_other', { n: sysvolAuto.other }) }}</p>
+          <details class="mt-1"><summary class="text-xs text-dimmed cursor-pointer">{{ t('samba.rs_files_all') }}</summary>
+            <ul class="font-mono text-xs mt-1 max-h-32 overflow-auto" data-test="samba-sva-conflicts"><li v-for="p in sysvolAuto.localChanges" :key="p">{{ p }}</li></ul></details>
+        </template>
+        <template v-if="quarantine.length">
+          <p class="text-sm font-medium mt-3">{{ t('samba.rs_quarantine') }}</p>
+          <p class="text-xs text-dimmed">{{ t('samba.rs_quarantine_hint') }}</p>
+          <ul class="text-sm mt-1" data-test="samba-quarantine">
+            <li v-for="q in quarantine" :key="q.id" class="mt-1">
+              <span class="text-xs text-dimmed">{{ fmt.dateTime(q.at * 1000) }}</span> · {{ t('samba.rs_q_files', { n: q.files }) }}
+              <ul class="ml-4"><li v-for="g in q.gpos" :key="g.guid" class="flex flex-wrap items-center gap-2">
+                <span>{{ g.name || g.guid }}</span>
+                <UBadge v-if="g.restored" color="success" variant="subtle" :label="t('samba.rs_restored', { name: g.newName ?? '' })" />
+                <UButton v-else size="xs" color="neutral" variant="outline" icon="i-lucide-archive-restore" :label="t('samba.rs_restore')" :disabled="waiting || !status?.active" data-test="samba-q-restore" @click="restoreOpen(q.id, g.guid)" />
+              </li></ul>
+            </li>
+          </ul>
         </template>
         <p v-if="sysvolAuto?.check?.missingFolders.length" class="text-sm text-warning mt-1">{{ t('samba.sv_missing', { list: sysvolAuto.check.missingFolders.join(', ') }) }}</p>
         <div class="flex flex-wrap gap-2 mt-2">
           <UButton size="sm" icon="i-lucide-refresh-cw" color="neutral" variant="outline" :label="t('samba.sva_now')" :loading="busy === 'sysvol_auto'" :disabled="waiting || !status?.active || sysvolAuto?.state === 'disabled'" data-test="samba-sva-now" @click="sysvolAutoDo('now')" />
+          <UButton v-if="sysvolAuto?.state === 'conflict'" size="sm" icon="i-lucide-git-compare" color="warning" :label="t('samba.rs_resolve')" :loading="busy === 'sysvol_resolve'" :disabled="waiting || !status?.active" data-test="samba-rs-open" @click="resolveOpen" />
           <UButton v-if="sysvolAuto?.state === 'conflict'" size="sm" icon="i-lucide-triangle-alert" color="warning" variant="outline" :label="t('samba.sva_force')" :disabled="waiting" data-test="samba-sva-force" @click="sysvolAutoDo('force')" />
           <UButton v-if="sysvolAuto?.state === 'disabled'" size="sm" icon="i-lucide-play" :label="t('samba.sva_on')" :disabled="waiting" data-test="samba-sva-on" @click="sysvolAutoDo('on')" />
           <UButton v-else size="sm" icon="i-lucide-pause" color="neutral" variant="ghost" :label="t('samba.sva_off')" :disabled="waiting" data-test="samba-sva-off" @click="sysvolAutoDo('off')" />
@@ -473,6 +509,31 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
           <div class="flex justify-end gap-2">
             <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="fs.open = false; fs.text = ''" />
             <UButton icon="i-lucide-crown" :label="t('samba.fsmo_take')" :disabled="!fs.text" data-test="samba-fsmo-confirm" @click="fsmo" />
+          </div>
+        </div>
+      </template>
+    </UModal>
+
+    <UModal v-model:open="rs.open" :title="t(rs.restore ? 'samba.rs_restore_title' : 'samba.rs_title')" :description="t(rs.restore ? 'samba.rs_restore_desc' : 'samba.rs_desc')" :dismissible="false">
+      <template #body>
+        <div class="flex flex-col gap-3">
+          <template v-if="!rs.restore">
+            <p class="text-sm">{{ t('samba.rs_source_rule', { pdc: pdcHolder ?? '' }) }}</p>
+            <ul class="flex flex-col gap-2" data-test="samba-rs-list">
+              <li v-for="p in sysvolAuto?.policies ?? []" :key="p.guid" class="flex items-center justify-between gap-3 rounded-md border border-default p-2">
+                <span><span class="font-medium">{{ p.name || p.guid }}</span> <span class="text-xs text-dimmed">{{ t('samba.rs_files', { n: p.files }) }}</span></span>
+                <UCheckbox v-model="rs.both[p.guid]" :label="t('samba.rs_both')" data-test="samba-rs-both" />
+              </li>
+            </ul>
+            <p v-if="sysvolAuto?.other" class="text-xs text-dimmed">{{ t('samba.rs_other_rule', { n: sysvolAuto.other }) }}</p>
+          </template>
+          <template v-if="rs.restore || rsBothCount">
+            <p class="text-sm">{{ t('samba.rs_both_hint', { account: svAccount }) }}</p>
+            <UFormField :label="t('samba.rs_password', { account: svAccount })"><UInput v-model="rs.password" type="password" class="w-full font-mono" autocomplete="off" data-test="samba-rs-password" /></UFormField>
+          </template>
+          <div class="flex justify-end gap-2">
+            <UButton color="neutral" variant="outline" :label="t('common.cancel')" @click="rs.open = false; rs.password = ''" />
+            <UButton color="warning" icon="i-lucide-check" :label="t(rs.restore ? 'samba.rs_restore_run' : 'samba.rs_run')" :disabled="(rs.restore || rsBothCount > 0) && !rs.password" data-test="samba-rs-run" @click="resolveRun" />
           </div>
         </div>
       </template>

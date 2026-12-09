@@ -275,3 +275,30 @@ describe('B3c — parseSambaRoles', () => {
     expect(s.parseSambaRoles(JSON.stringify({ state: 'blocked', message: 'x'.repeat(900) }))!.message!.length).toBe(400)
   })
 })
+
+describe('B3d — conflits de SYSVOL par stratégie et quarantaine', () => {
+  const G = '{6AC1786C-016F-11D2-945F-00C04FB984F9}'
+  it('lit les stratégies en conflit, rejette les identifiants piégés', () => {
+    const c = s.parseSambaSysvolAuto(JSON.stringify({ mode: 'auto', state: 'conflict', at: 3, other: 2,
+      policies: [{ guid: G.toLowerCase(), name: 'Postes', files: 3 }, { guid: '../x', name: 'pwn', files: 1 }, 'rm', { guid: G, name: 'N'.repeat(300), files: -4 }] }))!
+    expect(c.policies).toHaveLength(2)
+    expect(c.policies[0]).toEqual({ guid: G, name: 'Postes', files: 3 })
+    expect(c.policies[1]!.name).toHaveLength(100)
+    expect(c.other).toBe(2)
+    expect(s.parseSambaSysvolAuto(JSON.stringify({ mode: 'auto', state: 'copied', at: 3 }))!.policies).toEqual([])
+  })
+  it('lit la quarantaine publiée comme hostile', () => {
+    const t = JSON.stringify({ entries: [{ id: '20261209T140700Z', at: 5, files: 4, policies: [{ guid: G, name: 'A', files: 2 }],
+      gpos: [{ guid: G, name: 'A', restored: true, newName: 'A (récupérée 2026-12-09)' }, { guid: 'x', name: 'pwn' }] }, { id: '../etc', at: 1 }, null] })
+    const q = s.parseSambaQuarantine(t)
+    expect(q).toHaveLength(1)
+    expect(q[0]).toMatchObject({ id: '20261209T140700Z', files: 4 })
+    expect(q[0]!.gpos).toEqual([{ guid: G, name: 'A', restored: true, newName: 'A (récupérée 2026-12-09)' }])
+    for (const bad of ['{x', '[]', JSON.stringify({ entries: 'x' })]) expect(s.parseSambaQuarantine(bad)).toEqual([])
+    expect(s.parseSambaQuarantine(JSON.stringify({ entries: Array.from({ length: 30 }, () => ({ id: '20261209T140700Z' })) }))).toHaveLength(10)
+  })
+  it('accepte les modes de résolution dans le résultat publié', () => {
+    expect(s.parseSambaSysvol(JSON.stringify({ mode: 'resolve', ok: false, at: 1, message: 'refus' }))).toMatchObject({ mode: 'resolve', ok: false, message: 'refus' })
+    expect(s.parseSambaSysvol(JSON.stringify({ mode: 'pwn', ok: true }))).toBeNull()
+  })
+})

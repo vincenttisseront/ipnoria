@@ -568,6 +568,11 @@ print(json.dumps({"state": os.environ["ST"], "moved": l("M"), "seized": l("S"), 
 
 # B3b : SYSVOL reproduit depuis l'émulateur PDC (compte machine, aucun secret). Résultat publié à part (samba-sysvol-auto.json) pour ne pas masquer
 # celui d'une copie manuelle ; le journal ne note que les copies, conflits et erreurs.
+quarantine_publish() {   # versions locales mises de côté par une résolution (lecture seule, sans secret)
+  local out
+  out="$(timeout 60 "$PY" -I "$SYSVOLPY" quarantine "$CONF" "$SDIR/state/sysvol-pull" 2>/dev/null | tail -n 1)" || return 0
+  publish samba-sysvol-quarantine.json "$(printf '%s' "$out" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); d["at"]=int(time.time()); print(json.dumps(d, ensure_ascii=False))' 2>/dev/null)" || true
+}
 sysvol_auto() {   # $1 = « force » (facultatif)
   local out rc=0 prev st
   install -d -m 0700 "$SDIR/state/sysvol-pull"
@@ -582,6 +587,7 @@ sysvol_auto() {   # $1 = « force » (facultatif)
     copied) log "SYSVOL synchronisé depuis l'émulateur PDC : $(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); c=d["counts"]; print("%s, %d ajouté(s), %d modifié(s), %d retiré(s)" % (d["source"], c["added"], c["changed"], c["removed"]))' 2>/dev/null)" ;;
     conflict|error) [[ "$prev" = "$st" ]] || log "SYSVOL : synchronisation suspendue ($st)" ;;
   esac
+  quarantine_publish
   return 0
 }
 
@@ -691,7 +697,7 @@ cmd_sysvol() {   # $1 = dossier : sysvol.json {"mode":"pull","server":"…","for
 import json, sys
 try: d = json.load(sys.stdin)
 except Exception: raise SystemExit(0)
-if isinstance(d, dict) and d.get("mode") in ("pull", "restore", "check", "auto", "auto-force", "auto-on", "auto-off", "roles-on", "roles-off", "roles-now"): print(d["mode"])' || true)"
+if isinstance(d, dict) and d.get("mode") in ("pull", "restore", "check", "auto", "auto-force", "auto-on", "auto-off", "roles-on", "roles-off", "roles-now", "resolve", "gpo-restore"): print(d["mode"])' || true)"
   [[ -n "$mode" ]] || ddi_die "demande SYSVOL invalide"
   install -d -m 0700 "$SDIR/state/sysvol-pull"
   case "$mode" in   # synchronisation automatique : marche / arrêt (marque root) et « maintenant », sans secret
@@ -721,6 +727,12 @@ if s == "error" or msg is None: print("SYSVOL : " + str(d.get("message", "erreur
 print(msg)' "$RUN/samba-sysvol-auto.json"; return $? ;;
   esac
   case "$mode" in
+    resolve|gpo-restore)
+          [[ "$(svc_state is-active)" = true ]] || ddi_die "le contrôleur doit être en service"
+          if [[ "$mode" = gpo-restore ]] || grep -q '"both": *\[ *"' "$d/sysvol.json"; then
+            [[ -f "$d/admin.pw" && ! -L "$d/admin.pw" ]] || ddi_die "mot de passe du compte d'administration du domaine non déposé"
+          fi
+          out="$(KRB5_CONFIG="$KRB5" timeout 1500 "$PY" -I "$SYSVOLPY" "$mode" "$CONF" "$SDIR/state/sysvol-pull" "$d/sysvol.json" "$d/admin.pw" 2>&1)" || rc=$? ;;
     pull) [[ -f "$d/admin.pw" && ! -L "$d/admin.pw" ]] || ddi_die "mot de passe du compte d'administration du domaine non déposé"
           out="$(KRB5_CONFIG="$KRB5" timeout 1500 "$PY" -I "$SYSVOLPY" pull "$CONF" "$SDIR/state/sysvol-pull" "$d/sysvol.json" "$d/admin.pw" 2>&1)" || rc=$? ;;
     *) out="$(timeout 300 "$PY" -I "$SYSVOLPY" "$mode" "$CONF" "$SDIR/state/sysvol-pull" 2>&1)" || rc=$? ;;
@@ -737,9 +749,18 @@ print(msg)' "$RUN/samba-sysvol-auto.json"; return $? ;;
   fi
   out="$(printf '%s\n' "$out" | tail -n 1)"
   publish samba-sysvol.json "$(printf '%s' "$out" | python3 -c 'import json,sys,time; d=json.load(sys.stdin); d["at"]=int(time.time()); print(json.dumps(d, ensure_ascii=False))')" || ddi_die "résultat SYSVOL illisible"
+  quarantine_publish
   printf '%s' "$out" | python3 -c '
 import json, sys
-d = json.load(sys.stdin); k = d["check"]; acl = "droits NT conformes" if k["acl"]["ok"] else "droits NT à vérifier"
+d = json.load(sys.stdin)
+if d["mode"] == "gpo-restore": print("Stratégie restaurée comme nouvelle stratégie « %s » sur %s." % (d["name"], d["on"])); sys.exit(0)
+k = d["check"]; acl = "droits NT conformes" if k["acl"]["ok"] else "droits NT à vérifier"
+if d["mode"] == "resolve":
+    bad = [r for r in d["restored"] if not r["newGuid"]]
+    msg = "Conflit résolu : la version de la source s\u2019applique, la version d\u2019ici est en quarantaine (%s)." % d["quarantine"]
+    if d["restored"]: msg += " %d stratégie(s) restaurée(s) comme nouvelle(s) stratégie(s)." % (len(d["restored"]) - len(bad))
+    if bad: print(msg + " Échec de la restauration de : " + ", ".join(r["name"] or r["guid"] for r in bad) + " (" + bad[0]["error"] + ") ; réessayez depuis la quarantaine."); sys.exit(1)
+    print(msg); sys.exit(0)
 if d["mode"] == "pull":
     c = d["counts"]
     print("SYSVOL copié depuis %s : %d fichier(s), %d ajouté(s), %d modifié(s), %d retiré(s) ; %d stratégie(s) sans dossier ; %s." % (d["source"], c["files"], c["added"], c["changed"], c["removed"], len(k["missingFolders"]), acl))

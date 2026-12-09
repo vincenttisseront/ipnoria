@@ -235,6 +235,23 @@ Règles (root) :
 
 Côté source, une liste découpée en tranches (`member;range=…`, AD Microsoft au-delà de 1 500 membres) est lue en entier ; le groupe principal autre que « Domain Users » est repris comme appartenance. **Jamais essayé avec un AD Microsoft comme source.**
 
+## Conflit de SYSVOL après saisie : choix par stratégie (B3d)
+
+Quand l'émulateur PDC a changé de détenteur (arrêt, saisie) et que l'ancien détenteur revient avec des éditions non copiées, la synchronisation
+de SYSVOL est suspendue et **rien n'est écrasé**. La carte SYSVOL nomme maintenant les **stratégies** en conflit (nom lu dans l'annuaire, nombre
+de fichiers), les fichiers hors stratégie (scripts, modèles) étant comptés à part. « Choisir quelle version garder » :
+
+- la version de la **source** (détenteur actuel de l'émulateur PDC) s'applique toujours ici : un contrôleur de domaine n'a pas le droit d'écrire
+  dans SYSVOL de la source, la version d'ici ne peut donc pas devenir « la » version ;
+- la version d'ici est **toujours mise en quarantaine** avant d'être remplacée (`state/sysvol-pull/sysvol-quarantine/<date>/`, 10 entrées
+  gardées, fichiers de plus de 256 Mio ignorés) ; le « forcer » historique en fait autant ;
+- pour chaque stratégie cochée « garder aussi la mienne », la version d'ici est sauvegardée (`samba-tool gpo backup`, compte machine, sans mot
+  de passe) **avant toute modification**, puis restaurée comme **nouvelle stratégie** « <nom> (récupérée AAAA-MM-JJ) » sur l'émulateur PDC, d'où
+  elle se réplique partout. Seule cette restauration demande le compte d'administration du domaine, saisi dans une fenêtre propre puis oublié ;
+- si la restauration échoue (mauvais mot de passe, PDC injoignable), la source s'applique quand même et la stratégie reste restaurable depuis la
+  liste « Versions mises de côté » (bouton « Restaurer comme nouvelle stratégie »), sans rien perdre ;
+- l'alerte « SYSVOL : synchronisation suspendue » nomme les stratégies concernées.
+
 ## Limites de B2.0
 
 - Un contrôleur par nœud de données ; aucune jonction à un domaine existant hors d'Ipnoria (Samba ou Windows).

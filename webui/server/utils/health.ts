@@ -19,7 +19,7 @@ export interface SambaHealth {
   replication: { ok: boolean; failing: number; partitions: number } | null
   ntp: { chrony: boolean; configured: boolean; signd: boolean; listening: boolean } | null
   cveFixed: boolean | null; version: string; cveMin: string
-  sysvol: { state: string; at: number; count: number; message: string } | null
+  sysvol: { state: string; at: number; count: number; names: string[]; message: string } | null
   /** B3c : rôles qui suivent le maître du cluster (null = suivi arrêté) */
   roles: { state: string; at: number; waiting: number; message: string } | null
 }
@@ -35,7 +35,7 @@ function parseSambaHealth(s: any): SambaHealth | null {
     replication: r ? { ok: b(r.ok), failing: Math.max(0, Math.min(64, nint(r.failing))), partitions: Math.max(0, Math.min(64, nint(r.partitions))) } : null,
     ntp: n ? { chrony: b(n.chrony), configured: b(n.configured), signd: b(n.signd), listening: b(n.listening) } : null,
     cveFixed: tri(s.cveFixed), version: str(s.version, 64), cveMin: str(s.cveMin, 64),
-    sysvol: v ? { state: v.state, at: Math.max(0, nint(v.at)), count: Math.max(0, nint(v.count)), message: str(v.message, 160) } : null,
+    sysvol: v ? { state: v.state, at: Math.max(0, nint(v.at)), count: Math.max(0, nint(v.count)), names: (Array.isArray(v.names) ? v.names : []).filter((x: unknown) => typeof x === 'string').slice(0, 3).map((x: string) => str(x, 60)), message: str(v.message, 160) } : null,
     roles: ro ? { state: ro.state, at: Math.max(0, nint(ro.at)), waiting: Math.max(0, Math.min(7, nint(ro.waiting))), message: str(ro.message, 160) } : null }
 }
 
