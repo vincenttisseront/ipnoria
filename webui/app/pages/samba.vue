@@ -40,8 +40,6 @@ const ipamNets = computed<{ cidr: string; name: string }[]>(() => {
 })
 const ip4 = (a: string) => { const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(a.trim()); return m && m.slice(1).every((x) => +x < 256) ? ((+m[1]! << 24) | (+m[2]! << 16) | (+m[3]! << 8) | +m[4]!) >>> 0 : null }
 const inCidr = (addr: string, cidr: string) => { const [n, l] = cidr.split('/'); const a = ip4(addr), b = ip4(n ?? ''), len = Number(l); return a !== null && b !== null && len >= 0 && len <= 32 && (len === 0 || (a >>> (32 - len)) === (b >>> (32 - len))) }
-const netHas = (text: string, cidr: string) => split(text).includes(cidr)
-const netToggle = (text: string, cidr: string) => (netHas(text, cidr) ? split(text).filter((x) => x !== cidr) : [...split(text), cidr]).join(', ')
 // le réseau de l'adresse du contrôleur est coché d'office (le plus précis qui la contient), tant que rien n'a été choisi
 watch([() => form.address, ipamNets], () => {
   if (settings.value || form.nets.trim()) return
@@ -422,7 +420,7 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
       <template #header><span class="font-medium">{{ t('samba.nets') }}</span></template>
       <p class="text-sm text-muted mb-3">{{ t('samba.nets_help') }}</p>
       <div class="flex flex-wrap gap-2 items-end">
-        <UFormField :label="t('samba.nets_label')" class="flex-1 min-w-64"><UInput v-model="netsEdit" class="w-full font-mono" placeholder="10.10.0.0/16, 192.168.1.0/24" data-test="samba-nets" /><div v-if="ipamNets.length" class="mt-2 flex flex-wrap gap-x-4 gap-y-1" data-test="samba-nets-pick"><UCheckbox v-for="n in ipamNets" :key="n.cidr" :model-value="netHas(netsEdit, n.cidr)" :disabled="false" :label="n.cidr + (n.name ? ' — ' + n.name : '')" @update:model-value="netsEdit = netToggle(netsEdit, n.cidr)" /></div></UFormField>
+        <UFormField :label="t('samba.nets_label')" class="flex-1 min-w-64"><UInput v-model="netsEdit" class="w-full font-mono" placeholder="10.10.0.0/16, 192.168.1.0/24" data-test="samba-nets" /><NetsPickerButton v-model="netsEdit" data-test="samba-nets-pick" /></UFormField>
         <UButton icon="i-lucide-save" :label="t('common.save')" :loading="busy === 'nets'" :disabled="waiting" data-test="samba-nets-save" @click="saveNets" />
       </div>
     </UCard>
@@ -438,7 +436,7 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
           <UFormField :label="t('samba.netbios')" :help="t('samba.netbios_hint')" required><UInput v-model="form.netbios" class="w-full font-mono" placeholder="CORP" :disabled="!!settings" data-test="samba-netbios" /></UFormField>
           <UFormField :label="t('samba.dc')" :help="t('samba.dc_hint')" required><UInput v-model="form.dc" class="w-full font-mono" placeholder="dc1" :disabled="!!settings" data-test="samba-dc" /></UFormField>
           <UFormField :label="t('samba.address')" :help="t('samba.address_hint')" required><UInput v-model="form.address" class="w-full font-mono" placeholder="192.0.2.50" :disabled="!!settings" data-test="samba-address" /></UFormField>
-          <UFormField :label="t('samba.nets_label')" :help="t('samba.nets_hint')" required class="sm:col-span-2"><UInput v-model="form.nets" class="w-full font-mono" placeholder="192.0.2.0/24" :disabled="!!settings" data-test="samba-form-nets" /><div v-if="ipamNets.length" class="mt-2 flex flex-wrap gap-x-4 gap-y-1" data-test="samba-form-nets-pick"><UCheckbox v-for="n in ipamNets" :key="n.cidr" :model-value="netHas(form.nets, n.cidr)" :disabled="!!settings" :label="n.cidr + (n.name ? ' — ' + n.name : '')" @update:model-value="form.nets = netToggle(form.nets, n.cidr)" /></div></UFormField>
+          <UFormField :label="t('samba.nets_label')" :help="t('samba.nets_hint')" required class="sm:col-span-2"><UInput v-model="form.nets" class="w-full font-mono" placeholder="192.0.2.0/24" :disabled="!!settings" data-test="samba-form-nets" /><NetsPickerButton v-model="form.nets" :disabled="!!settings" data-test="samba-form-nets-pick" /></UFormField>
           <template v-if="form.mode === 'existing'">
             <UFormField :label="t('samba.existing_server')" :help="t('samba.existing_server_hint')" required><UInput v-model="form.server" class="w-full font-mono" placeholder="192.0.2.10" :disabled="!!settings" data-test="samba-existing-server" /></UFormField>
             <UFormField :label="t('samba.existing_account')" :help="t('samba.existing_account_hint')" required><UInput v-model="form.account" class="w-full font-mono" :disabled="!!settings" data-test="samba-existing-account" /></UFormField>
