@@ -1,0 +1,10 @@
+[Unit]
+Description=Ipnoria : entretien du contrôleur de domaine (contrôleurs du domaine, krb5.conf, /etc/hosts, état)
+ConditionPathExists=/var/lib/ddibuntu/samba/etc/smb.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ddibuntu-samba maintain
+TimeoutStartSec=180
+PrivateTmp=yes
+ProtectHome=yes

@@ -199,6 +199,52 @@ describe('règles : secrets de la PKI dans les sauvegardes (0.14.5)', () => {
   })
 })
 
+describe('règles : contrôleurs de domaine hébergés (module Samba AD)', () => {
+  const sb = (over: Record<string, unknown> = {}) => ({ dc: 'DC2', realm: 'corp.example.test', active: true, statusAt: NOW - 60, peers: 2,
+    replication: { ok: true, failing: 0, partitions: 5 }, ntp: { chrony: true, configured: true, signd: true, listening: true },
+    cveFixed: true, version: '2:4.19.5+dfsg-4ubuntu9.9', cveMin: '2:4.19.5+dfsg-4ubuntu9.7', sysvol: { state: 'uptodate', at: NOW - 60, count: 0, names: [], message: '' }, ...over })
+  const withDc = (over: Record<string, unknown>, hOver: Record<string, unknown> = {}) => snap({ cluster: clusterRaw({ health: { n1: health('n1'), n2: health('n2', { samba: sb(over), ...hOver }), n3: health('n3', { role: 'witness', services: [{ name: 'etcd', state: 'active', expected: true }], postgres: null }) } }) })
+  const keys = (over: Record<string, unknown>, hOver: Record<string, unknown> = {}) => run(withDc(over, hOver)).findings.filter((x) => x.rule.startsWith('samba.')).map((x) => x.key)
+  it('contrôleur sain : aucun constat', () => { expect(keys({})).toEqual([]) })
+  it('réplication en échec (au moins deux contrôleurs) ; seul contrôleur : rien', () => {
+    expect(keys({ replication: { ok: false, failing: 2, partitions: 5 } })).toEqual(['samba.replication_failing|n2|DC2'])
+    expect(keys({ peers: 1, replication: { ok: false, failing: 2, partitions: 5 } })).toEqual([])
+  })
+  it('heure non signée : la cause est portée par le constat', () => {
+    const f = run(withDc({ ntp: { chrony: true, configured: true, signd: false, listening: true } })).findings.find((x) => x.rule === 'samba.time_unsigned')!
+    expect(f.params.reason).toBe('signd')
+    expect(keys({ ntp: { chrony: false, configured: false, signd: false, listening: false } })).toEqual(['samba.time_unsigned|n2|DC2'])
+  })
+  it('SYSVOL : conflit, échec récent ; un échec ancien ne relance rien', () => {
+    expect(keys({ sysvol: { state: 'conflict', at: NOW - 30, count: 3, names: ['GPO-A'], message: '' } })).toEqual(['samba.sysvol_conflict|n2|DC2'])
+    expect(keys({ sysvol: { state: 'error', at: NOW - 30, count: 0, names: [], message: 'connexion SMB impossible' } })).toEqual(['samba.sysvol_failing|n2|DC2'])
+    expect(keys({ sysvol: { state: 'error', at: NOW - 7200, count: 0, names: [], message: 'x' } })).toEqual([])
+  })
+  it('rôles qui suivent le maître : blocage, détenteur muet, erreur ; suivi arrêté ou réussi : rien ; état ancien : rien', () => {
+    const ro = (state: string, over: Record<string, unknown> = {}) => ({ state, at: NOW - 30, waiting: 0, message: '', ...over })
+    expect(keys({ roles: ro('blocked', { message: 'SYSVOL non synchronisé' }) })).toEqual(['samba.roles_stuck|n2|DC2'])
+    const f = run(withDc({ roles: ro('holder_down', { waiting: 6, message: 'détenteur injoignable (DC1)' }) })).findings.find((x) => x.rule === 'samba.roles_stuck')!
+    expect(f.params).toMatchObject({ state: 'holder_down', waiting: 6 })
+    expect(keys({ roles: ro('error') })).toEqual(['samba.roles_stuck|n2|DC2'])
+    for (const st of ['ok', 'held', 'replica', 'settling']) expect(keys({ roles: ro(st) })).toEqual([])
+    expect(keys({ roles: null })).toEqual([])
+    expect(keys({ roles: ro('blocked', { at: NOW - 7200 }) })).toEqual([])
+  })
+  it('état non mis à jour (entretien arrêté) ; correctif manquant (critique, même contrôleur arrêté)', () => {
+    expect(keys({ statusAt: NOW - 1800 })).toEqual(['samba.status_stale|n2|DC2'])
+    const f = run(withDc({ cveFixed: false, active: false })).findings.filter((x) => x.rule.startsWith('samba.'))
+    expect(f.map((x) => [x.rule, x.severity])).toEqual([['samba.cve', 'critical']])
+  })
+  it('santé du nœud trop ancienne : aucun constat du contrôleur (node.health_stale suffit)', () => {
+    expect(keys({ replication: { ok: false, failing: 2, partitions: 5 } }, { at: NOW - 3600 })).toEqual([])
+  })
+  it('lecture bornée : valeurs piégées ramenées à des valeurs sûres, état de SYSVOL inconnu écarté', () => {
+    const h = parseNodeHealth({ ...health('n2'), samba: { dc: 'D'.repeat(40), active: 'oui', peers: 1e9, replication: { failing: -3, partitions: 'x' }, ntp: { chrony: 1 }, cveFixed: 'non', sysvol: { state: 'rm -rf', at: 1 }, roles: { state: 'rm -rf' } } }, NOW)!
+    expect(h.samba).toMatchObject({ dc: 'D'.repeat(15), active: false, peers: 64, replication: { ok: false, failing: 0, partitions: 0 }, ntp: { chrony: false }, cveFixed: null, sysvol: null, roles: null })
+    expect(parseNodeHealth(health('n2'), NOW)!.samba).toBeNull()
+  })
+})
+
 describe('catalogue', () => {
   it('chaque règle a un texte français ET anglais, jamais l’identifiant brut', () => {
     for (const id of Object.keys(RULES)) for (const l of ['fr', 'en'] as const) { const t = text(id, 'n1', 'sujet', { ageSeconds: 5, healthy: 1, needed: 2, voters: 3, lagMiB: 9, state: 'x', days: 3, percent: 90, freeMiB: 5, hours: 5, maxHours: 4, failed: 1, wal: 'W', message: 'm', used: 1, capacity: 2, name: 'N', from: 'a', to: 'b', address: '1.2.3.4' }, l); expect(t).not.toBe(id); expect(t.length).toBeGreaterThan(10) }

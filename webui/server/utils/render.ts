@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import { cfg } from './config'
 import { renderZone } from './dns'
 import type { RecInfo, ZoneInfo } from './dns'
-import { isValidDnsName } from './net'
+import { cidrContainsCidr, isValidDnsName, parseCidr } from './net'
 import type { ViewInfo } from './views'
 
 export const ZONES_DIR = '@ZONESDIR@'
@@ -23,6 +23,10 @@ export interface DnsSettings {
   rrlEnabled: boolean; rrlResponsesPerSecond: number; rrlWindow: number; rrlSlip: number; rrlLogOnly: boolean; rrlExempt: string[]
   /** Domaine Kerberos configuré par root (ddibuntu-ad) : jamais saisi ici, relu de son état publié. Vide = aucune mise à jour sécurisée possible. */
   kerberosRealm?: string
+  /** Adresses que le BIND ne doit pas écouter (adresse dédiée du contrôleur de domaine Samba AD, réservée dans la console) : jamais saisies ici. */
+  listenExclude?: string[]
+  /** B4 : domaine hébergé par les contrôleurs Samba AD réservés dans la console (jamais saisi ici) : zone de renvoi gérée vers eux. */
+  hostedDomain?: { realm: string; forwarders: string[] }
 }
 export const DNS_DEFAULTS: DnsSettings = {
   listenOn: [], allowRecursion: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'], allowQuery: [], forwarders: [],
@@ -45,7 +49,8 @@ export function renderNamedOptions(s: DnsSettings, anyDdns: boolean): string {
     anyDdns ? `include "${s.ddnsKeyFile}";` : '',
     'options {',
     '  directory "/var/cache/bind";',
-    `  listen-on { ${acl(s.listenOn)} };`,
+    // « !adresse; » en tête : le contrôleur de domaine hébergé garde le port 53 de son adresse (le premier élément qui correspond l'emporte)
+    `  listen-on { ${(s.listenExclude ?? []).map((x) => `!${x}; `).join('')}${acl(s.listenOn)} };`,
     `  listen-on-v6 { any; };`,
     '  recursion yes;',
     `  allow-recursion { ${acl(s.allowRecursion, 'none')} };`,
@@ -54,6 +59,9 @@ export function renderNamedOptions(s: DnsSettings, anyDdns: boolean): string {
     '  allow-transfer { none; };',
     s.forwarders.length ? `  forwarders { ${acl(s.forwarders)} };` : '',
     `  dnssec-validation ${s.dnssecValidation};`,
+    // la zone du domaine AD n'est pas signée et son nom n'existe pas (ou n'est pas délégué) dans le DNS public : sans cette exception, la
+    // validation peut rejeter les réponses renvoyées par les contrôleurs (SERVFAIL). Limité au SEUL domaine hébergé.
+    s.dnssecValidation === 'auto' && hostedFor(s) ? `  validate-except { "${hostedFor(s)!.realm}"; };` : '',
     '  check-names primary warn;',
     // sans « querylog yes », BIND n'écrit AUCUNE requête dans le canal de journalisation déclaré plus bas
     s.queryLog ? '  querylog yes;' : '  querylog no;',
@@ -82,6 +90,21 @@ export const zoneBase = (z: Pick<ZoneRow, 'name' | 'view'>): string => `db.${z.v
 /** Fichier de la zone de politique de réponse : « db.rpz » sans vue, « db.rpz-<vue> » avec vues. */
 export const rpzBase = (view?: string): string => (view ? `db.rpz-${view}` : 'db.rpz')
 
+/** Domaine hébergé à renvoyer : nom valide et au moins une adresse de contrôleur (IPv4) ; sinon rien. */
+function hostedFor(s: DnsSettings): { realm: string; forwarders: string[] } | null {
+  const h = s.hostedDomain
+  if (!h) return null
+  const realm = h.realm.replace(/\.$/, '').toLowerCase(), fw = h.forwarders.filter((a) => /^\d{1,3}(\.\d{1,3}){3}$/.test(a))
+  return isValidDnsName(realm, false) && fw.length ? { realm, forwarders: fw } : null
+}
+/** Zone de renvoi gérée vers les contrôleurs du domaine hébergé, sauf si une zone du même nom est déjà gérée dans Ipnoria (dans cette vue). */
+export function hostedZoneLine(zones: Pick<ZoneRow, 'name' | 'view' | 'disabled'>[], s: DnsSettings, view?: string): string | null {
+  const h = hostedFor(s)
+  if (!h) return null
+  if (zones.some((z) => !z.disabled && z.name.replace(/\.$/, '').toLowerCase() === h.realm && (view === undefined || z.view === view))) return null
+  return `zone "${h.realm}" { type forward; forward only; forwarders { ${acl(h.forwarders)} }; };`
+}
+
 function zoneStatement(z: ZoneRow, s: DnsSettings): string | null {
   if (z.disabled) return null
   const n = z.name.replace(/\.$/, '')
@@ -109,6 +132,7 @@ export function renderNamedZones(zones: ZoneRow[], s: DnsSettings, views: ViewIn
   const rpzFor = (view?: string) => (s.rpzEnabled ? `zone "${s.rpzZone}" { type primary; file "${ZONES_DIR}/${rpzBase(view)}"; allow-query { none; }; };` : '')
   if (!views.length) {
     for (const z of zones) { const l = zoneStatement(z, s); if (l) out.push(l) }
+    const h = hostedZoneLine(zones, s); if (h) out.push(h)
     if (s.rpzEnabled) out.push(rpzFor())
     return out.join('\n') + '\n'
   }
@@ -118,6 +142,8 @@ export function renderNamedZones(zones: ZoneRow[], s: DnsSettings, views: ViewIn
     // « recursion no » avec le « allow-recursion » global donne un avertissement de BIND : la liste est vidée pour cette vue
     out.push(v.recursion ? '  recursion yes;' : '  recursion no;', ...(v.recursion ? [] : ['  allow-recursion { none; };']))
     for (const z of zones) if (z.view === v.name) { const l = zoneStatement(z, s); if (l) out.push(l) }
+    // renvoi du domaine hébergé : seulement dans les vues récursives (sans récursion, BIND ne renvoie rien)
+    if (v.recursion) { const h = hostedZoneLine(zones, s, v.name); if (h) out.push(h) }
     // la zone de politique de réponse (filtrage) doit exister dans CHAQUE vue ; un fichier par vue (le secondaire ne peut pas écrire deux zones dans le même fichier)
     if (s.rpzEnabled) out.push(rpzFor(v.name))
     out.push('};')
@@ -144,13 +170,25 @@ export interface KeaScope {
   pools: Array<{ start: string; end: string }>
   reservations: Array<{ mac: string; ip: string; hostname: string | null }>
 }
-export interface KeaSettings { interfaces: string[]; ddns: boolean; socket: string; lease: { type: 'memfile' | 'postgresql'; name: string; user?: string; password?: string; host?: string }; globalOptions: KeaScope['options'] }
-export const KEA_DEFAULTS: KeaSettings = { interfaces: ['*'], ddns: false, socket: '/run/kea/kea4-ctrl-socket', lease: { type: 'postgresql', name: 'ddibuntu', user: 'kea', host: '127.0.0.1' }, globalOptions: {} }
+export interface KeaSettings { interfaces: string[]; ddns: boolean; socket: string; hostedDomain?: boolean; hostedNtp?: boolean; lease: { type: 'memfile' | 'postgresql'; name: string; user?: string; password?: string; host?: string }; globalOptions: KeaScope['options'] }
+export const KEA_DEFAULTS: KeaSettings = { interfaces: ['*'], ddns: false, hostedDomain: false, hostedNtp: false, socket: '/run/kea/kea4-ctrl-socket', lease: { type: 'postgresql', name: 'ddibuntu', user: 'kea', host: '127.0.0.1' }, globalOptions: {} }
 
-export function renderKea(s: KeaSettings, scopes: KeaScope[], classes: any[] = []): string {
+/** Domaine hébergé par Ipnoria : ses réseaux clients (ceux des contrôleurs) et les adresses des contrôleurs. */
+export interface HostedDhcp { realm: string; nets: string[]; controllers: string[] }
+const filled = (o: KeaScope['options']) => Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length))) as KeaScope['options']
+/** Valeurs par défaut d'une étendue incluse dans un réseau du domaine hébergé : nom de domaine et suffixe de recherche (et, au choix, l'heure des contrôleurs). Toujours sous les options globales et celles de l'étendue. */
+export function hostedDhcpDefaults(h: HostedDhcp | null | undefined, cidr: string, ntp: boolean): KeaScope['options'] {
+  if (!h) return {}
+  const c = parseCidr(cidr)
+  if (!c || !h.nets.some((n) => { const o = parseCidr(n); return !!o && o.v === c.v && cidrContainsCidr(o, c) })) return {}
+  const realm = h.realm.toLowerCase()
+  return { domainName: realm, domainSearch: [realm], ...(ntp && h.controllers.length ? { ntpServers: h.controllers.slice(0, 8) } : {}) }
+}
+
+export function renderKea(s: KeaSettings, scopes: KeaScope[], classes: any[] = [], hosted?: HostedDhcp | null): string {
   const defs: any[] = []
   const subnets = scopes.filter((x) => x.enabled).map((sc) => {
-    const o = { ...s.globalOptions, ...Object.fromEntries(Object.entries(sc.options).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length))) } as KeaScope['options']
+    const o = { ...(s.hostedDomain ? hostedDhcpDefaults(hosted, sc.cidr, !!s.hostedNtp) : {}), ...filled(s.globalOptions), ...filled(sc.options) } as KeaScope['options']
     const od: any[] = []
     const add = (name: string, data: string | undefined) => { if (data) od.push({ name, data }) }
     add('routers', o.routers?.join(', ')); add('domain-name-servers', o.dnsServers?.join(', ')); add('domain-name', o.domainName)

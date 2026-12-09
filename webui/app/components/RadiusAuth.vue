@@ -8,12 +8,14 @@ const servers = ref<string[]>([]), loaded = ref(false), saving = ref(false), err
 const status = ref<any>(null), pending = ref(false), result = ref<any>(null)
 const wb = computed(() => status.value?.winbind ?? null)
 const joined = computed(() => !!wb.value?.joined)
+const hosted = computed(() => !!wb.value?.hosted)   // PEAP par le contrôleur de domaine hébergé sur ce nœud
+const hostedDc = ref<{ realm: string; netbios: string } | null>(null)
 
 async function load() {
   try {
     const a: any = await api.call('GET', '/radius/auth', undefined, { silent: true })
     Object.assign(f, { peap: a.peap, ttls: a.ttls, netbios: a.netbios })
-    servers.value = a.servers
+    servers.value = a.servers; hostedDc.value = a.hostedDc ?? null
     const r: any = await api.call('GET', '/radius', undefined, { silent: true })
     status.value = r.status; pending.value = !!r.requestPending; result.value = r.result
   } catch (e: any) { error.value = e?.info?.message ?? t('err.internal') } finally { loaded.value = true }
@@ -32,7 +34,7 @@ const j = reactive({ realm: '', netbios: '', servers: '', user: '', password: ''
 const joining = ref(false), jerr = ref(''), outcome = ref<{ ok: boolean; message: string } | null>(null)
 const serverList = () => j.servers.split(/[\s,]+/).filter(Boolean)
 const joinReady = computed(() => !!j.realm.trim() && !!j.netbios.trim() && !!j.user && !!j.password && (serverList().length > 0 || servers.value.length > 0))
-async function settle(action: 'join' | 'leave', since: number) {   // attend la réponse de root à CETTE demande (un résultat plus ancien n'est jamais pris pour la réponse)
+async function settle(action: 'join' | 'leave' | 'usedc' | 'nodc', since: number) {   // attend la réponse de root à CETTE demande (un résultat plus ancien n'est jamais pris pour la réponse)
   for (let i = 0; i < 60; i++) {
     await new Promise((r) => setTimeout(r, 1500)); await load()
     if (!pending.value && result.value?.action === action && result.value.at >= since) { outcome.value = { ok: !!result.value.ok, message: result.value.message }; return }
@@ -49,6 +51,15 @@ async function join() {
     j.password = ''; j.user = ''   // jamais gardé dans la page
     await settle('join', sent.requestedAt)
   } catch (e: any) { jerr.value = e?.info?.message ?? t('err.internal') } finally { joining.value = false; j.password = '' }
+}
+async function useDc(on: boolean) {   // bascule vers (ou depuis) le contrôleur de domaine de ce nœud : aucun compte, aucun secret
+  if (joining.value || pending.value) return
+  if (!(await ask(t(on ? 'radius.auth.usedc_title' : 'radius.auth.nodc_title'), t(on ? 'radius.auth.usedc_body' : 'radius.auth.nodc_body', { realm: hostedDc.value?.realm ?? wb.value?.realm ?? '' }), !on))) return
+  joining.value = true; jerr.value = ''; outcome.value = null
+  try {
+    const sent: any = await api.call('POST', on ? '/radius/usedc' : '/radius/nodc', {}, { silent: true })
+    await settle(on ? 'usedc' : 'nodc', sent.requestedAt)
+  } catch (e: any) { jerr.value = e?.info?.message ?? t('err.internal') } finally { joining.value = false }
 }
 const leaveUser = ref(''), leavePw = ref('')
 async function leave() {
@@ -91,7 +102,13 @@ onMounted(async () => { await load(); if (!j.netbios) j.netbios = f.netbios; if 
       <template #header><div class="flex items-center gap-2"><UIcon name="i-lucide-link" class="size-5 text-primary" /><h2 class="font-semibold">{{ t('radius.auth.join_title') }}</h2></div><p class="text-sm text-muted mt-1">{{ t('radius.auth.join_desc') }}</p></template>
       <div class="flex flex-col gap-4">
         <div class="flex flex-wrap items-center gap-2" data-test="auth-join-state">
-          <UBadge :color="joined ? 'success' : 'neutral'" variant="subtle" :icon="joined ? 'i-lucide-circle-check' : 'i-lucide-circle-dashed'" :label="joined ? t('radius.auth.joined') : t('radius.auth.not_joined')" />
+          <template v-if="hosted">
+            <UBadge color="success" variant="subtle" icon="i-lucide-server" :label="t('radius.auth.hosted')" data-test="auth-hosted" />
+            <code>{{ wb.realm }}</code>
+            <UBadge v-if="wb.active" color="success" variant="subtle" :label="t('radius.auth.hosted_ok')" />
+            <UBadge v-else color="error" variant="subtle" :label="t('radius.auth.hosted_down')" data-test="auth-hosted-down" />
+          </template>
+          <UBadge v-else :color="joined ? 'success' : 'neutral'" variant="subtle" :icon="joined ? 'i-lucide-circle-check' : 'i-lucide-circle-dashed'" :label="joined ? t('radius.auth.joined') : t('radius.auth.not_joined')" />
           <template v-if="joined">
             <code>{{ wb.realm }}</code><span class="text-muted text-sm">{{ t('radius.auth.computer') }} <code>{{ wb.computer }}</code></span>
             <span v-if="wb.at" class="text-muted text-sm">· {{ fmt.dateTime(wb.at) }}</span>
@@ -100,8 +117,15 @@ onMounted(async () => { await load(); if (!j.netbios) j.netbios = f.netbios; if 
             <UBadge v-else color="neutral" variant="subtle" :label="t('radius.auth.winbind_stopped')" />
           </template>
         </div>
-        <UAlert v-if="f.peap && !joined" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :title="t('radius.auth.peap_needs_join')" data-test="auth-peap-needs-join" />
-        <form v-if="!joined" class="flex flex-col gap-3" autocomplete="off" @submit.prevent="join">
+        <UAlert v-if="f.peap && !joined && !hosted" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :title="t('radius.auth.peap_needs_join')" data-test="auth-peap-needs-join" />
+        <div v-if="hosted" class="flex flex-col gap-3" data-test="auth-hosted-card">
+          <p class="text-sm text-muted">{{ t('radius.auth.hosted_desc') }}</p>
+          <div class="flex justify-end"><UButton color="neutral" variant="outline" icon="i-lucide-unlink" :loading="joining" :disabled="pending" :label="t('radius.auth.nodc')" data-test="auth-nodc" @click="useDc(false)" /></div>
+        </div>
+        <UAlert v-else-if="!joined && hostedDc" color="info" variant="subtle" icon="i-lucide-server" :title="t('radius.auth.usedc_offer', { realm: hostedDc.realm })" :description="t('radius.auth.usedc_desc')" data-test="auth-usedc-offer">
+          <template #actions><UButton icon="i-lucide-link" :loading="joining" :disabled="pending" :label="t('radius.auth.usedc')" data-test="auth-usedc" @click="useDc(true)" /></template>
+        </UAlert>
+        <form v-if="!joined && !hosted" class="flex flex-col gap-3" autocomplete="off" @submit.prevent="join">
           <div class="grid gap-3 md:grid-cols-2">
             <UFormField :label="t('radius.auth.realm')" :help="t('radius.auth.realm_help')"><UInput v-model="j.realm" class="w-full font-mono" autocomplete="off" placeholder="example.local" data-test="join-realm" /></UFormField>
             <UFormField :label="t('radius.auth.netbios')"><UInput v-model="j.netbios" class="w-full font-mono" autocomplete="off" maxlength="15" placeholder="EXAMPLE" data-test="join-netbios" /></UFormField>
@@ -114,7 +138,7 @@ onMounted(async () => { await load(); if (!j.netbios) j.netbios = f.netbios; if 
           <UAlert color="neutral" variant="subtle" icon="i-lucide-lock" :description="t('radius.auth.join_secret_note')" />
           <div class="flex justify-end"><UButton type="submit" icon="i-lucide-link" :loading="joining" :disabled="!joinReady || pending" :label="t('radius.auth.join')" data-test="join-submit" /></div>
         </form>
-        <form v-else class="flex flex-col gap-3" autocomplete="off" @submit.prevent="leave">
+        <form v-else-if="joined" class="flex flex-col gap-3" autocomplete="off" @submit.prevent="leave">
           <p class="text-sm text-muted">{{ t('radius.auth.leave_desc') }}</p>
           <div class="grid gap-3 md:grid-cols-2">
             <UFormField :label="t('radius.auth.join_user')" :help="t('radius.auth.leave_user_help')"><UInput v-model="leaveUser" class="w-full font-mono" autocomplete="off" data-test="leave-user" /></UFormField>

@@ -12,7 +12,7 @@ process.env.DDI_SECRET_KEY = 'cle-secrete-de-test-0123456789abcdefghij'; process
 const PORT = 3488, BASE = `http://127.0.0.1:${PORT}`
 const DBURL = 'postgresql://ddi:ddi-test-pw@127.0.0.1:5432/ddibuntu_test'
 const SETUP_TOKEN = 'jeton-de-test-0123456789abcdef', PW = 'Correct-Horse-Battery-9'
-const TMP = mkdtempSync(join(tmpdir(), 'ddi-s60-')), GEN = join(TMP, 'gen'), CL = join(TMP, 'cluster-status.json'), ST = join(TMP, 'radius-status.json'), RES = join(TMP, 'radius-result.json'), REQ = join(GEN, '.radius-request')
+const TMP = mkdtempSync(join(tmpdir(), 'ddi-s60-')), GEN = join(TMP, 'gen'), CL = join(TMP, 'cluster-status.json'), ST = join(TMP, 'radius-status.json'), RES = join(TMP, 'radius-result.json'), REQ = join(GEN, '.radius-request'), SST = join(TMP, 'samba-status.json')
 let srv: ChildProcess, db: pg.Client, srvLog = ''
 
 class Client {
@@ -59,7 +59,7 @@ beforeAll(async () => {
   db = new pg.Client({ connectionString: DBURL }); await db.connect()
   await db.query('drop schema public cascade; create schema public')
   srv = spawn('node', ['.output/server/index.mjs'], { env: { ...process.env, NODE_ENV: 'production', PORT: String(PORT), NITRO_HOST: '127.0.0.1', DDI_TEST_MODE: '1', DDI_COOKIE_SECURE: 'false', DDI_DATABASE_URL: DBURL,
-    DDI_SECRET_KEY: 'cle-secrete-de-test-0123456789abcdefghij', DDI_SETUP_TOKEN: SETUP_TOKEN, DDI_PBKDF2_ITERATIONS: '2000', DDI_GENERATED_DIR: GEN, DDI_CLUSTER_STATUS: CL, DDI_RADIUS_STATUS: ST, DDI_RADIUS_RESULT: RES, DDI_RADIUS_FOLLOW_MS: '1000', DDI_RADIUS_CRL_MS: '3600000' } })
+    DDI_SECRET_KEY: 'cle-secrete-de-test-0123456789abcdefghij', DDI_SETUP_TOKEN: SETUP_TOKEN, DDI_PBKDF2_ITERATIONS: '2000', DDI_GENERATED_DIR: GEN, DDI_CLUSTER_STATUS: CL, DDI_RADIUS_STATUS: ST, DDI_RADIUS_RESULT: RES, DDI_SAMBA_STATUS: SST, DDI_RADIUS_FOLLOW_MS: '1000', DDI_RADIUS_CRL_MS: '3600000' } })
   srv.stdout!.on('data', (d) => { srvLog += d }); srv.stderr!.on('data', (d) => { srvLog += d })
   await until(async () => (await fetch(BASE + '/api/health')).status === 200)
   const su = await anon.post('/api/setup/admin', { token: SETUP_TOKEN, username: 'admin', password: PW })
@@ -119,7 +119,7 @@ describe('identifiant et mot de passe', () => {
     writeFileSync(ST, JSON.stringify({ at: NOW(), installed: true, version: '3.2.5', configured: true, active: false, enabled: false, clients: 1, ports: [1812, 1813], eap: { enabled: false },
       winbind: { joined: true, realm: 'LAB.TEST', netbios: 'LAB', computer: 'RAD-node-d', at: NOW(), active: true, trust: true, password: 'ne-doit-pas-passer' } }))
     const r = await radius()
-    expect(r.result).toMatchObject({ action: 'join', ok: true }); expect(r.status.winbind).toEqual({ joined: true, realm: 'LAB.TEST', netbios: 'LAB', computer: 'RAD-node-d', at: r.status.winbind.at, active: true, trust: true })
+    expect(r.result).toMatchObject({ action: 'join', ok: true }); expect(r.status.winbind).toEqual({ joined: true, realm: 'LAB.TEST', netbios: 'LAB', computer: 'RAD-node-d', at: r.status.winbind.at, active: true, trust: true, hosted: false })
     expect(JSON.stringify(r)).not.toContain('ne-doit-pas-passer')
   })
   it('jonction : champs invalides refusés (domaine, NetBIOS, serveur, caractères de contrôle, champ inconnu), lecteur refusé', async () => {
@@ -141,5 +141,39 @@ describe('identifiant et mot de passe', () => {
   })
   it('jonction sans serveur donné ni annuaire : refusée avec un message clair', async () => {
     code(await admin.post('/api/radius/join', { realm: 'lab.test', netbios: 'LAB', user: JOIN_USER, password: JOIN_PW }), 400, 'radius_join_servers')
+  })
+})
+
+describe('PEAP-MSCHAPv2 par le contrôleur de domaine hébergé sur ce nœud', () => {
+  const dcStatus = (provisioned: boolean) => writeFileSync(SST, JSON.stringify({ at: NOW(), installed: true, provisioned, domain: provisioned ? { realm: 'corp.example.test', netbios: 'CORP', dc: 'dc1', address: '10.77.5.50', nets: [], level: '2016', iface: 'ens192', at: NOW(), mode: 'join', server: '10.77.5.10' } : null }))
+  const radStatus = (winbind: Record<string, unknown>) => writeFileSync(ST, JSON.stringify({ at: NOW(), installed: true, version: '3.2.5', configured: true, active: false, enabled: false, clients: 1, ports: [1812, 1813], eap: { enabled: false }, winbind }))
+  it('proposé seulement quand ce nœud héberge un contrôleur ; refusé si le nœud est joint pour RADIUS', async () => {
+    rmSync(REQ, { force: true })
+    dcStatus(false); expect(body(await admin.get('/api/radius/auth')).hostedDc).toBeNull()
+    code(await admin.post('/api/radius/usedc', {}), 409, 'radius_no_hosted_dc')
+    dcStatus(true); expect(body(await admin.get('/api/radius/auth')).hostedDc).toEqual({ realm: 'corp.example.test', netbios: 'CORP' })
+    radStatus({ joined: true, realm: 'LAB.TEST', netbios: 'LAB', computer: 'RAD-1', at: NOW(), active: true, trust: true })
+    code(await admin.post('/api/radius/usedc', {}), 409, 'radius_joined_member')
+    expect(sent()).toBeNull()
+    expect((await viewer.post('/api/radius/usedc', {})).status).toBe(403)
+  })
+  it('demande « usedc » sans aucun secret ; NetBIOS du domaine mémorisé ; état « hébergé » relayé', async () => {
+    radStatus({ joined: false }); rmSync(join(GEN, 'radius-join'), { recursive: true, force: true })   // dépôt laissé par le test « départ » (faux root)
+    const r = await admin.post('/api/radius/usedc', {})
+    expect(r.status, r.text).toBe(200); expect(sent()).toEqual({ action: 'usedc' }); expect(existsSync(join(GEN, 'radius-join'))).toBe(false)
+    expect((await rows("select detail from audit_log where action = 'radius.usedc' order by id desc limit 1"))[0].detail).toEqual({ realm: 'corp.example.test', netbios: 'CORP' })
+    expect(body(await admin.get('/api/radius/auth')).netbios).toBe('CORP')
+    rootAnswers(true, 'PEAP-MSCHAPv2 passera par le contrôleur de domaine de ce nœud.')
+    radStatus({ joined: false, hosted: true, realm: 'corp.example.test', netbios: 'CORP', at: NOW(), active: true })
+    expect((await radius()).status.winbind).toMatchObject({ joined: false, hosted: true, realm: 'corp.example.test', active: true })
+    radStatus({ joined: true, hosted: true, realm: 'x', netbios: 'X', computer: 'RAD-1', at: NOW(), active: true, trust: true })
+    expect((await radius()).status.winbind.hosted).toBe(false)   // jamais les deux : la jonction l'emporte
+  })
+  it('« nodc » : simple demande ; routes permises sur un secondaire (dépôt seul)', async () => {
+    expect((await admin.post('/api/radius/nodc', {})).status).toBe(200); expect(sent()).toEqual({ action: 'nodc' }); rootAnswers(true, 'ok')
+    const src = readFileSync(join(__dirname, '../server/utils/router.ts'), 'utf8')
+    for (const p of ['/radius/usedc', '/radius/nodc']) expect(src).toContain(`'${p}'`)
+    const fr = (await import('../app/i18n/fr')).default as Record<string, string>, en = (await import('../app/i18n/en')).default as Record<string, string>
+    for (const c of ['radius_no_hosted_dc', 'radius_joined_member']) { expect(fr[`err.${c}`], c).toBeTruthy(); expect(en[`err.${c}`], c).toBeTruthy() }
   })
 })

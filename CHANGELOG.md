@@ -1,5 +1,18 @@
 # Journal des modifications
 
+## 0.27.0 — « Un contrôleur de domaine dans l'appliance (expérimental) »
+
+**Module expérimental, non validé contre Windows** : tout a été vérifié contre de vrais contrôleurs Samba (bancs `b47` à `b50`), rien contre un contrôleur Windows Server ni un poste Windows. Il ne démarre que sur demande de l'administrateur ; sans cela, cette version ne change rien au fonctionnement. Premier passage sur un banc ou une copie isolée, jamais d'abord en production : [procédure et retour arrière](docs/MIGRATION-RUNBOOK.md).
+
+- **Contrôleur de domaine Samba AD hébergé** (Exploitation › Contrôleur de domaine) : domaine neuf ou **jonction à un domaine existant** (chemin de migration retenu : les contrôleurs d'Ipnoria rejoignent l'AD actuel, répliquent, prennent les rôles, puis les contrôleurs Windows sont retirés), contrôleurs supplémentaires, état et santé de la réplication, sauvegarde, retrait d'un contrôleur disparu.
+- **Rapport de compatibilité** de l'AD source (lecture seule), reprise de l'annuaire et vagues d'activation des comptes (solution de repli « domaine neuf »).
+- **DNS** : zone du domaine renvoyée vers les contrôleurs ; **DHCP** : nom de domaine, suffixe de recherche et heure des contrôleurs pour les étendues concernées.
+- **Heure signée** (MS-SNTP) pour les postes Windows ; **RADIUS (PEAP)** par le contrôleur hébergé.
+- **SYSVOL** (Samba n'a pas DFS-R) : copie à sens unique depuis l'émulateur PDC, automatique, avec détection de conflit. **Les rôles de l'annuaire suivent le maître du cluster** (réglage arrêté par défaut ; saisie du seul émulateur PDC si le détenteur reste muet).
+- **Conflit de SYSVOL après saisie** : résolu **stratégie par stratégie** (nom lu dans l'annuaire). La version de la source s'applique ; la version locale est toujours mise en quarantaine ; « garder aussi la mienne » la restaure comme **nouvelle stratégie** sur l'émulateur PDC (compte d'administration demandé au moment, jamais conservé).
+- **Alertes** : réplication, heure, SYSVOL suspendu ou en échec (avec le nom des stratégies), rôles bloqués, correctifs de sécurité de Samba.
+- **Tests** : bancs à vrais contrôleurs `b47` à `b50`, `b40`, `b20`, unitaires et e2e.
+
 ## 0.26.0 — « Des listes toujours à jour »
 
 - **Listes de blocage : mise à jour automatique quotidienne.** Filtrage DNS → Listes → « Mise à jour automatique quotidienne » : une fois par jour, à l'heure choisie (3 h par défaut, heure du serveur), les listes actives qui ont une adresse source sont téléchargées ; seules celles dont l'empreinte SHA-256 a changé sont réécrites, une liste en échec garde ses entrées (erreur affichée), et le changement est « à déployer » (déployé seul si le déploiement automatique du cockpit est activé). **Désactivée par défaut** : un téléchargement sortant ne part pas sans l'accord de l'administrateur. Un passage manqué (machine éteinte) est rattrapé ; bouton « Mettre à jour maintenant » ; passage tracé dans l'audit (`planificateur`). Seul le nœud primaire télécharge.

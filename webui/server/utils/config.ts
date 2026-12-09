@@ -44,6 +44,19 @@ export function cfg() {
     radiusAuthLogMaxBytes: Math.max(10_000, num(e.DDI_RADIUS_AUTHLOG_MAX_BYTES, 4_000_000)),
     radiusResultFile: e.DDI_RADIUS_RESULT ?? '/run/ddibuntu/radius-result.json',
     radiusPort: num(e.DDI_RADIUS_PORT, 1812),
+    // contrôleur de domaine Samba AD (ddibuntu-samba, root) : état du contrôleur de CE nœud et résultat de la dernière demande
+    sambaStatusFile: e.DDI_SAMBA_STATUS ?? '/run/ddibuntu/samba-status.json',
+    sambaResultFile: e.DDI_SAMBA_RESULT ?? '/run/ddibuntu/samba-result.json',
+    // B5.0 : résultat du dernier aperçu ou de la dernière application d'une reprise d'annuaire (publié par root)
+    sambaImportFile: e.DDI_SAMBA_IMPORT_RESULT ?? '/run/ddibuntu/samba-import.json',
+    sambaSysvolFile: e.DDI_SAMBA_SYSVOL_RESULT ?? '/run/ddibuntu/samba-sysvol.json',
+    sambaSysvolAutoFile: e.DDI_SAMBA_SYSVOL_AUTO ?? '/run/ddibuntu/samba-sysvol-auto.json',
+    sambaSysvolQuarantineFile: e.DDI_SAMBA_SYSVOL_QUARANTINE ?? '/run/ddibuntu/samba-sysvol-quarantine.json',
+    sambaRolesFile: e.DDI_SAMBA_ROLES ?? '/run/ddibuntu/samba-roles.json',
+    // B5.1 : comptes repris et résultat de la dernière activation / désactivation (publié par root, sans mot de passe)
+    sambaAccountsFile: e.DDI_SAMBA_ACCOUNTS ?? '/run/ddibuntu/samba-accounts.json',
+    // B5.2 : postes préparés pour la jonction et résultat de la dernière préparation (publié par root, sans mot de passe)
+    sambaComputersFile: e.DDI_SAMBA_COMPUTERS ?? '/run/ddibuntu/samba-computers.json',
     // service PKI (ddibuntu-pki, root) : état de l'instance EJBCA et résultat de la dernière demande
     pkiStatusFile: e.DDI_PKI_STATUS ?? '/run/ddibuntu/pki-status.json',
     pkiResultFile: e.DDI_PKI_RESULT ?? '/run/ddibuntu/pki-result.json',

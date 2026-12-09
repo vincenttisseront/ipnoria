@@ -1,1 +1,1 @@
-podman freeradius freeradius-ldap freeradius-rest winbind samba-common-bin python3-gssapi smbclient
+podman freeradius freeradius-ldap freeradius-rest winbind samba-common-bin python3-gssapi smbclient samba samba-ad-provision samba-dsdb-modules samba-vfs-modules chrony

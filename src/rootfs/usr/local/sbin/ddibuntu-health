@@ -60,6 +60,7 @@ service named.service dns auto
 service kea-dhcp4-server.service dhcp auto
 service nftables.service firewall auto
 service keepalived.service keepalived auto
+service ddibuntu-samba.service samba auto                              # contrôleur de domaine hébergé (attendu s'il est activé)
 for u in chrony.service systemd-timesyncd.service; do if [ "$(unit_state "$u")" = active ] || unit_enabled "$u"; then service "$u" time 1; break; fi; done
 if [ -z "$NROLE" ]; then
   service postgresql@16-main.service postgresql 1                      # hors cluster : PostgreSQL est lancé par systemd
@@ -97,13 +98,50 @@ cert() {   # cert FICHIER NOM
 cert "$TLS/console.crt" console
 if [ -n "$NROLE" ]; then cert "$PKI/ca.crt" cluster-ca; cert "$PKI/node.crt" cluster-node; fi
 
+# ---------------------------------------------------------------- contrôleur de domaine hébergé (module Samba AD) : résumé sans secret
+# Relu depuis les états publiés par ddibuntu-samba (état, synchronisation de SYSVOL) : réplication, heure signée, SYSVOL, correctifs. Le leader
+# du cluster en tire les alertes de CHAQUE contrôleur, puisque la santé de chaque nœud lui parvient par etcd.
+samba="null"
+if [ -f "$RUNDIR/samba-status.json" ]; then
+  samba="$(python3 - "$RUNDIR/samba-status.json" "$RUNDIR/samba-sysvol-auto.json" "$RUNDIR/samba-roles.json" <<'SAMBAPY' 2>/dev/null || echo null
+import json, sys
+def load(p):
+    try:
+        with open(p) as f: return json.load(f)
+    except Exception: return None
+def i(v):
+    try: return int(v)
+    except Exception: return 0
+st, sv, ro = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+if not isinstance(st, dict) or st.get("provisioned") is not True: print("null"); raise SystemExit(0)
+dom = st.get("domain") if isinstance(st.get("domain"), dict) else {}
+rp = st.get("replication") if isinstance(st.get("replication"), dict) else None
+parts = [p for p in (rp.get("partitions") or []) if isinstance(p, dict)] if rp else []
+ntp = st.get("ntp") if isinstance(st.get("ntp"), dict) else None
+out = {"dc": str(dom.get("dc", ""))[:15], "realm": str(dom.get("realm", ""))[:253], "active": st.get("active") is True, "statusAt": i(st.get("at")),
+       "peers": len(st.get("peers") or []) if isinstance(st.get("peers"), list) else 0,
+       # « en échec » : 3 échecs consécutifs au moins (un échec isolé, connexion coupée pendant un redémarrage du pair, se résorbe seul : vu au banc)
+       "replication": {"ok": rp.get("ok") is True, "failing": sum(1 for p in parts if i(p.get("failures")) >= 3), "partitions": len(parts)} if rp else None,
+       "ntp": {k: ntp.get(k) is True for k in ("chrony", "configured", "signd", "listening")} if ntp else None,
+       "cveFixed": st.get("cveFixed") if isinstance(st.get("cveFixed"), bool) else None, "version": str(st.get("version") or "")[:64], "cveMin": str(st.get("cveMin") or "")[:64],
+       "sysvol": {"state": str(sv.get("state"))[:12], "at": i(sv.get("at")), "count": i(sv.get("localChangesCount")), "names": [str(x.get("name") or x.get("guid"))[:60] for x in (sv.get("policies") or [])[:3] if isinstance(x, dict)], "message": str(sv.get("message") or "")[:160]}
+                 if isinstance(sv, dict) and sv.get("mode") == "auto" else None,
+       # rôles qui suivent le maître du cluster : seuls les états demandant une décision remontent (alerte)
+       "roles": {"enabled": ro.get("enabled") is True, "state": str(ro.get("state"))[:16], "at": i(ro.get("at")), "waiting": len(ro.get("waiting") or []) if isinstance(ro.get("waiting"), list) else 0,
+                 "message": str(ro.get("message") or "")[:160]} if isinstance(ro, dict) and ro.get("enabled") is True else None}
+print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+SAMBAPY
+)"
+  [ -n "$samba" ] || samba="null"
+fi
+
 # ---------------------------------------------------------------- heure, charge, mémoire
 tsync="null"
 case "$(timedatectl show -p NTPSynchronized --value 2>/dev/null | head -n1)" in yes) tsync=true ;; no) tsync=false ;; esac
 up="$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)"; load="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)"
 mt="$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"; ma="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)"
 
-json="$(LINES_IN="$lines" NODE="$NODE" CLUSTER="$CLNAME" ROLE="${NROLE:-standalone}" HOST="$(hostname -s 2>/dev/null || echo)" PG="$pg" TSYNC="$tsync" UP="$up" LOAD="$load" MT="$mt" MA="$ma" python3 -c '
+json="$(LINES_IN="$lines" NODE="$NODE" CLUSTER="$CLNAME" ROLE="${NROLE:-standalone}" HOST="$(hostname -s 2>/dev/null || echo)" PG="$pg" TSYNC="$tsync" SAMBA="$samba" UP="$up" LOAD="$load" MT="$mt" MA="$ma" python3 -c '
 import json, os, re, time
 def num(v, d=0):
     try: return float(v)
@@ -121,6 +159,8 @@ d = {"at": int(time.time()), "node": os.environ["NODE"], "cluster": os.environ["
      "uptimeSeconds": int(num(os.environ["UP"])), "load1": round(num(os.environ["LOAD"]), 2),
      "memory": {"totalKb": int(num(os.environ["MT"])), "availKb": int(num(os.environ["MA"]))},
      "services": svc, "postgres": json.loads(os.environ["PG"]), "disks": disks, "certs": certs, "timeSynced": json.loads(os.environ["TSYNC"])}
+try: d["samba"] = json.loads(os.environ["SAMBA"])
+except ValueError: d["samba"] = None
 print(json.dumps(d, ensure_ascii=False, separators=(",", ":")))' 2>/dev/null)" || die "assemblage impossible (python3)"
 [ -n "$json" ] || die "assemblage vide"
 

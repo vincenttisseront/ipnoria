@@ -1,0 +1,10 @@
+[Unit]
+Description=Ipnoria : entretien périodique du contrôleur de domaine
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+RandomizedDelaySec=20s
+
+[Install]
+WantedBy=timers.target

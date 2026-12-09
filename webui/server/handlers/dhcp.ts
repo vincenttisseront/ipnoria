@@ -145,7 +145,7 @@ route('POST', '/dhcp/leases/reserve', 'operator', async (c) => {
 })
 
 const dhcpSettings = z.object({
-  interfaces: z.array(z.string().regex(/^(\*|[A-Za-z0-9_.:-]{1,15})$/)).min(1).max(8), ddns: z.boolean(),
+  interfaces: z.array(z.string().regex(/^(\*|[A-Za-z0-9_.:-]{1,15})$/)).min(1).max(8), ddns: z.boolean(), hostedDomain: z.boolean().default(false), hostedNtp: z.boolean().default(false),
   lease: z.object({ type: z.enum(['memfile', 'postgresql']), name: z.string().min(1).max(200), user: z.string().max(60).optional(), host: z.string().max(253).optional(), password: z.string().max(200).optional() }),
   globalOptions: optionsS,
 })
@@ -158,7 +158,7 @@ route('PUT', '/dhcp/settings', 'admin', async (c) => {
   const b = await c.body(dhcpSettings)
   const cur = { ...KEA_DEFAULTS, ...(await getSetting<any>('dhcp', {})) }
   const { password, ...lease } = b.lease
-  const next = { ...cur, interfaces: b.interfaces, ddns: b.ddns, globalOptions: cleanOptions(b.globalOptions), lease: { ...lease, passwordEnc: password ? encryptSecret(password) : (cur.lease as any).passwordEnc } }
+  const next = { ...cur, interfaces: b.interfaces, ddns: b.ddns, hostedDomain: b.hostedDomain, hostedNtp: b.hostedNtp && b.hostedDomain, globalOptions: cleanOptions(b.globalOptions), lease: { ...lease, passwordEnc: password ? encryptSecret(password) : (cur.lease as any).passwordEnc } }
   await setSetting('dhcp', next)
   await audit(c, 'dhcp_settings', 'settings', 'dhcp', { passwordChanged: !!password })
   return { ok: true }

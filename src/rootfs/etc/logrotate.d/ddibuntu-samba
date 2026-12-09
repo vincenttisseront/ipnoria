@@ -1,0 +1,11 @@
+# Ipnoria : journal du contrôleur de domaine Samba AD (écrit par samba, root seul). « copytruncate » : aucun rechargement du service.
+/var/log/ddibuntu-samba/*.log {
+	daily
+	rotate 14
+	maxsize 100M
+	missingok
+	notifempty
+	compress
+	delaycompress
+	copytruncate
+}

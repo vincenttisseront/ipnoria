@@ -84,7 +84,9 @@ export const sealSecret = (s: string) => encryptSecret(s)
 export interface EapStatus { enabled: boolean; server: { subject: string; notAfter: number | null } | null; cas: number; checkCrl: boolean; crls: Array<{ issuer: string; nextUpdate: number | null }> }
 export interface AuthzStatus { enabled: boolean; rules: number; servers: string[] }
 /** Jonction de CE nœud au domaine (PEAP-MSCHAPv2) publiée par root : sans secret. `trust` : null = non mesuré (winbindd arrêté). */
-export interface WinbindStatus { joined: boolean; realm: string; netbios: string; computer: string; at: number | null; active: boolean; trust: boolean | null }
+export interface WinbindStatus { joined: boolean; realm: string; netbios: string; computer: string; at: number | null; active: boolean; trust: boolean | null
+  /** PEAP-MSCHAPv2 par le winbindd du contrôleur de domaine hébergé sur ce nœud (aucun compte machine de RADIUS) ; `active` : son canal répond */
+  hosted: boolean }
 export interface RadiusStatus { winbind: WinbindStatus; at: number; installed: boolean; version: string; configured: boolean; active: boolean; enabled: boolean; clients: number; eap: EapStatus; authz: AuthzStatus; ldapModule: boolean; restModule: boolean }
 /** Règles d'accès déposées pour root : DONNÉES seulement (rules.json, ldap.json, ldap-ca.pem), jamais de texte de configuration. */
 export interface AuthzDeposit { rules: string; ldap: string; caPem?: string; auth?: string; mfa?: string; mfaCa?: string }
@@ -103,7 +105,7 @@ export async function readRadiusStatus(): Promise<RadiusStatus | null> {
     const authz: AuthzStatus = { enabled: z.enabled === true, rules: Number(z.rules) || 0, servers: (Array.isArray(z.servers) ? z.servers : []).slice(0, 5).map((x: unknown) => String(x).slice(0, 300)) }
     const w = j.winbind ?? {}
     const winbind: WinbindStatus = { joined: w.joined === true, realm: String(w.realm ?? '').slice(0, 253), netbios: String(w.netbios ?? '').slice(0, 15), computer: String(w.computer ?? '').slice(0, 15),
-      at: typeof w.at === 'number' ? w.at * 1000 : null, active: w.active === true, trust: typeof w.trust === 'boolean' ? w.trust : null }
+      at: typeof w.at === 'number' ? w.at * 1000 : null, active: w.active === true, trust: typeof w.trust === 'boolean' ? w.trust : null, hosted: w.joined !== true && w.hosted === true }
     return { at: j.at, installed: j.installed === true, version: String(j.version ?? '').slice(0, 24), configured: j.configured === true, active: j.active === true, enabled: j.enabled === true, clients: Number(j.clients) || 0, eap, authz, ldapModule: j.ldap_module === true, restModule: j.rest_module === true, winbind }
   } catch { return null }
 }
@@ -118,7 +120,7 @@ export async function radiusRequestPending(): Promise<boolean> {
   try { await fs.lstat(join(cfg().generatedDir, '.radius-request')); return true } catch { return false }
 }
 export type RadiusRequest = { action: 'apply'; clients: string; pki?: PkiDeposit; authz?: AuthzDeposit } | { action: 'stop' } | { action: 'status' } | { action: 'crl'; crls: Record<string, string> }
-  | { action: 'join'; join: JoinDeposit } | { action: 'leave'; join?: JoinDeposit }
+  | { action: 'join'; join: JoinDeposit } | { action: 'leave'; join?: JoinDeposit } | { action: 'usedc' } | { action: 'nodc' }
 /** Écrit le dossier radius-pki/ (fichiers 0600 : la clé privée n'est lisible que du propriétaire et de root ; root les efface après traitement). */
 async function writePkiDir(dir: string, files: Record<string, string>, crls: Record<string, string>) {
   const root = join(dir, 'radius-pki')

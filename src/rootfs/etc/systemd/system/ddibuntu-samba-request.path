@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for a domain controller request from the Ipnoria console
+
+[Path]
+PathChanged=/var/lib/ddibuntu/generated/.samba-request
+Unit=ddibuntu-samba-request.service
+
+[Install]
+WantedBy=multi-user.target

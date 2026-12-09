@@ -157,7 +157,7 @@ export const AD_DEFAULTS: AdSettings = { enabled: false, urls: [], baseDn: '', b
 
 export interface LdapLike {
   bind(dn: string, pw: string): Promise<unknown>
-  search(base: string, opts: { scope: 'sub' | 'base' | 'one'; filter: string; attributes: string[]; sizeLimit?: number; paged?: boolean }): Promise<{ searchEntries: any[] }>
+  search(base: string, opts: { scope: 'sub' | 'base' | 'one'; filter: string; attributes: string[]; sizeLimit?: number; paged?: boolean; explicitBufferAttributes?: string[] }): Promise<{ searchEntries: any[] }>
   unbind(): Promise<unknown>
 }
 export const escapeFilter = (v: string) => v.replace(/[\\*()\0]/g, (c) => '\\' + c.charCodeAt(0).toString(16).padStart(2, '0'))

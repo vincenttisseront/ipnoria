@@ -7,6 +7,7 @@ import { AUTH_KEY, authBody, loadAuth, NETBIOS_RE, saveAuth } from '../utils/rad
 import { loadDir } from '../utils/radius-dir-store'
 import { depositRadiusRequest, radiusRequestPending, readRadiusStatus } from '../utils/radius'
 import { depositBusy } from '../utils/radius-follow'
+import { readSambaStatus } from '../utils/samba'
 
 export const registered = true
 const CTRL = /[\x00-\x1f\x7f]/
@@ -28,7 +29,12 @@ async function defaultServers(): Promise<string[]> {
   return [...new Set(urls.map((u) => u.replace(/^ldaps:\/\//, '').replace(/:\d+$/, '')))].filter((h) => HOST_RE.test(h)).slice(0, 5)
 }
 
-route('GET', '/radius/auth', 'admin', async () => ({ ...(await loadAuth()), servers: await defaultServers() }))
+/** Contrôleur de domaine hébergé sur CE nœud (module Samba AD) : PEAP-MSCHAPv2 peut passer par lui, sans compte machine de RADIUS. */
+async function hostedDc(): Promise<{ realm: string; netbios: string } | null> {
+  const st = await readSambaStatus()
+  return st?.provisioned && st.domain ? { realm: st.domain.realm, netbios: st.domain.netbios } : null
+}
+route('GET', '/radius/auth', 'admin', async () => ({ ...(await loadAuth()), servers: await defaultServers(), hostedDc: await hostedDc() }))
 
 route('PUT', '/radius/auth', 'admin', async (c) => {
   const b = await c.body(authBody)
@@ -56,6 +62,19 @@ route('POST', '/radius/join', 'admin', async (c) => {
   if (cur.netbios !== b.netbios) await saveAuth({ ...cur, netbios: b.netbios })   // le même nom sert aux identifiants « DOMAINE\compte » (mémorisé seulement si la demande est partie)
   return out
 })
+
+// PEAP-MSCHAPv2 par le contrôleur de domaine hébergé sur CE nœud (aucun compte, aucun secret) ; refusé si le nœud est joint (un seul winbindd par
+// machine) ou s'il n'héberge pas de contrôleur. « nodc » revient au mode sans contrôleur. Les deux ne font que déposer une demande pour root.
+route('POST', '/radius/usedc', 'admin', async (c) => {
+  const dc = await hostedDc()
+  if (!dc) fail(409, 'radius_no_hosted_dc')
+  if ((await readRadiusStatus())?.winbind.joined) fail(409, 'radius_joined_member')
+  const out = await send(c, { action: 'usedc' }, { realm: dc.realm, netbios: dc.netbios })
+  const cur = await loadAuth()
+  if (cur.netbios !== dc.netbios) await saveAuth({ ...cur, netbios: dc.netbios }).catch(() => undefined)   // identifiants « DOMAINE\compte » (base en lecture seule sur un secondaire : ignoré)
+  return out
+})
+route('POST', '/radius/nodc', 'admin', async (c) => send(c, { action: 'nodc' }, {}))
 
 // Retirer la jonction de CE nœud. Avec un compte, le compte machine est aussi supprimé de l'annuaire ; sans compte, il y reste (à supprimer à la main).
 route('POST', '/radius/leave', 'admin', async (c) => {

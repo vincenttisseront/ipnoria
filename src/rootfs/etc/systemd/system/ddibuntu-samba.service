@@ -1,0 +1,32 @@
+[Unit]
+Description=Ipnoria : contrôleur de domaine Samba AD
+Documentation=man:samba(8)
+Wants=network-online.target
+After=network-online.target named.service
+# un seul winbindd par machine (/run/samba/winbindd) : ni celui du paquet, ni celui de RADIUS (ddibuntu-samba refuse avant d'en arriver là)
+Conflicts=winbind.service ddibuntu-radius-winbind.service
+# seul « ddibuntu-samba » (root, sur demande de la console) l'active, après avoir créé le domaine et vérifié l'adresse dédiée
+ConditionPathExists=/var/lib/ddibuntu/samba/etc/smb.conf
+
+[Service]
+Type=notify
+NotifyAccess=all
+# samba : socket de winbindd au chemin compilé, le seul que smbd et les autres clients connaissent
+RuntimeDirectory=ddibuntu-samba samba
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+LimitNOFILE=16384
+# B2.1 : Kerberos propre au contrôleur (KDC nommés) ; /etc/krb5.conf reste celui de l'intégration à un AD externe
+Environment=KRB5_CONFIG=/var/lib/ddibuntu/samba/etc/krb5.conf
+# samba_dnsupdate (tâche interne de Samba) interroge le DNS du contrôleur lui-même, pas le résolveur de l'appliance
+Environment=RESOLV_CONF=/var/lib/ddibuntu/samba/etc/resolv.conf
+# l'adresse du contrôleur n'existe que pendant qu'il tourne : aucun autre service ne peut la prendre au démarrage de la machine
+ExecStartPre=/usr/local/sbin/ddibuntu-samba net-up
+ExecStart=/usr/sbin/samba --foreground --no-process-group -s /var/lib/ddibuntu/samba/etc/smb.conf
+ExecReload=/bin/kill -HUP $MAINPID
+ExecStopPost=/usr/local/sbin/ddibuntu-samba net-down
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

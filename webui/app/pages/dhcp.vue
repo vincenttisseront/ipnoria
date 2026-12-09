@@ -60,14 +60,14 @@ const canReserve = (r: any) => canWrite.value && !r.reservation_id && !!r.mac &&
 
 // Paramètres globaux (administrateur)
 const { data: ds, refresh: refreshDs } = await useFetch<any>('/api/dhcp/settings')
-const f = reactive<any>({ interfaces: '', ddns: false, type: 'postgresql', name: '', user: '', host: '', password: '', routers: '', dnsServers: '', domainName: '', ntpServers: '' })
+const f = reactive<any>({ interfaces: '', ddns: false, hostedDomain: false, hostedNtp: false, type: 'postgresql', name: '', user: '', host: '', password: '', routers: '', dnsServers: '', domainName: '', ntpServers: '' })
 const sErr = ref('')
-watch(ds, (s) => { if (!s) return; f.interfaces = (s.interfaces ?? []).join(', '); f.ddns = s.ddns; f.type = s.lease.type; f.name = s.lease.name; f.user = s.lease.user ?? ''; f.host = s.lease.host ?? ''; const g = s.globalOptions ?? {}; f.routers = (g.routers ?? []).join(', '); f.dnsServers = (g.dnsServers ?? []).join(', '); f.domainName = g.domainName ?? ''; f.ntpServers = (g.ntpServers ?? []).join(', ') }, { immediate: true })
+watch(ds, (s) => { if (!s) return; f.interfaces = (s.interfaces ?? []).join(', '); f.ddns = s.ddns; f.hostedDomain = !!s.hostedDomain; f.hostedNtp = !!s.hostedNtp; f.type = s.lease.type; f.name = s.lease.name; f.user = s.lease.user ?? ''; f.host = s.lease.host ?? ''; const g = s.globalOptions ?? {}; f.routers = (g.routers ?? []).join(', '); f.dnsServers = (g.dnsServers ?? []).join(', '); f.domainName = g.domainName ?? ''; f.ntpServers = (g.ntpServers ?? []).join(', ') }, { immediate: true })
 const split = (v: string) => String(v ?? '').split(/[,\s]+/).filter(Boolean)
 async function saveSettings() {
   sErr.value = ''
   try {
-    await api.call('PUT', '/dhcp/settings', { interfaces: split(f.interfaces), ddns: f.ddns, lease: prune({ type: f.type, name: f.name, user: f.user, host: f.host, password: f.password }), globalOptions: prune({ routers: split(f.routers), dnsServers: split(f.dnsServers), domainName: f.domainName, ntpServers: split(f.ntpServers) }) ?? {} })
+    await api.call('PUT', '/dhcp/settings', { interfaces: split(f.interfaces), ddns: f.ddns, hostedDomain: f.hostedDomain, hostedNtp: f.hostedNtp && f.hostedDomain, lease: prune({ type: f.type, name: f.name, user: f.user, host: f.host, password: f.password }), globalOptions: prune({ routers: split(f.routers), dnsServers: split(f.dnsServers), domainName: f.domainName, ntpServers: split(f.ntpServers) }) ?? {} })
     f.password = ''; toast.add({ title: t('common.saved'), color: 'success', icon: 'i-lucide-check' }); await refreshDs()
   } catch (e: any) { sErr.value = e.info?.message ?? t('err.internal') }
 }
@@ -109,6 +109,8 @@ async function saveSettings() {
         <UAlert v-if="sErr" class="md:col-span-2" color="error" variant="subtle" icon="i-lucide-triangle-alert" :title="sErr" />
         <UFormField :label="t('dhcp.interfaces')" :help="t('dhcp.interfaces_hint')"><UInput v-model="f.interfaces" class="w-full font-mono" :disabled="!isAdmin" /></UFormField>
         <UFormField :label="t('dhcp.ddns')" :help="t('dhcp.ddns_hint')"><USwitch v-model="f.ddns" :disabled="!isAdmin" /></UFormField>
+        <UFormField :label="t('dhcp.hosted_domain')" :help="t('dhcp.hosted_domain_hint')"><USwitch v-model="f.hostedDomain" :disabled="!isAdmin" /></UFormField>
+        <UFormField v-if="f.hostedDomain" :label="t('dhcp.hosted_ntp')" :help="t('dhcp.hosted_ntp_hint')"><USwitch v-model="f.hostedNtp" :disabled="!isAdmin" /></UFormField>
         <UFormField :label="t('dhcp.backend')"><USelect v-model="f.type" :items="[{ label: 'PostgreSQL', value: 'postgresql' }, { label: t('dhcp.memfile'), value: 'memfile' }]" class="w-full" :disabled="!isAdmin" /></UFormField>
         <UFormField :label="t('dhcp.db_name')"><UInput v-model="f.name" class="w-full font-mono" :disabled="!isAdmin" /></UFormField>
         <template v-if="f.type === 'postgresql'">
