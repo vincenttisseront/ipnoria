@@ -1,5 +1,9 @@
 # Journal des modifications
 
+## 0.27.1 — « Réseaux clients depuis l'IPAM »
+
+- **Contrôleur de domaine : les réseaux clients se choisissent dans l'IPAM** (cases à cocher, à la réservation et dans la carte « Réseaux »), au lieu d'être ressaisis. Le réseau de l'adresse du contrôleur est coché d'office ; rien d'autre n'est coché automatiquement, car cela ouvre le pare-feu du contrôleur. La saisie libre reste possible pour un réseau absent de l'IPAM. Le contrôle de root est inchangé.
+
 ## 0.27.0 — « Un contrôleur de domaine dans l'appliance (expérimental) »
 
 **Module expérimental, non validé contre Windows** : tout a été vérifié contre de vrais contrôleurs Samba (bancs `b47` à `b50`), rien contre un contrôleur Windows Server ni un poste Windows. Il ne démarre que sur demande de l'administrateur ; sans cela, cette version ne change rien au fonctionnement. Premier passage sur un banc ou une copie isolée, jamais d'abord en production : [procédure et retour arrière](docs/MIGRATION-RUNBOOK.md).

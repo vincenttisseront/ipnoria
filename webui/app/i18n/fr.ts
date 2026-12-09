@@ -4483,7 +4483,7 @@ const messages: Record<string, string> = {
   "samba.nets": "Réseaux clients",
   "samba.nets_help": "Seuls ces réseaux atteignent les ports du contrôleur (pare-feu de l'appliance), et seulement sur son adresse.",
   "samba.nets_label": "Réseaux clients (IPv4)",
-  "samba.nets_hint": "Réseaux des postes et des serveurs du domaine, séparés par des virgules.",
+  "samba.nets_hint": "Réseaux des postes et des serveurs du domaine : cochez ceux de l'IPAM (ajoutez à la main un réseau qui n'y figure pas). Pensez aux réseaux de vos contrôleurs Windows actuels : ils doivent joindre ce contrôleur.",
   "samba.step1": "1. Réserver le domaine et l'adresse du contrôleur",
   "samba.step1_help": "Rien n'est encore créé. Le contrôleur aura sa propre adresse, dans un réseau de l'interface principale : le serveur DNS d'Ipnoria garde l'adresse principale, et il cessera d'écouter celle du contrôleur au prochain déploiement.",
   "samba.realm_hint": "Nom DNS du domaine Active Directory (au moins deux niveaux), par exemple corp.example.test.",

@@ -4483,7 +4483,7 @@ const messages: Record<string, string> = {
   "samba.nets": "Client networks",
   "samba.nets_help": "Only these networks reach the controller's ports (appliance firewall), and only on its address.",
   "samba.nets_label": "Client networks (IPv4)",
-  "samba.nets_hint": "Networks of the domain's computers and servers, separated by commas.",
+  "samba.nets_hint": "Networks of the domain's workstations and servers: tick those from the IPAM (type any network that is not there). Remember your current Windows controllers' networks: they must reach this controller.",
   "samba.step1": "1. Reserve the domain and the controller address",
   "samba.step1_help": "Nothing is created yet. The controller gets its own address, in a network of the main interface: the Ipnoria DNS server keeps the main address and stops listening on the controller's at the next deployment.",
   "samba.realm_hint": "DNS name of the Active Directory domain (at least two labels), for example corp.example.test.",
