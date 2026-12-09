@@ -252,6 +252,8 @@ de fichiers), les fichiers hors stratégie (scripts, modèles) étant comptés �
   liste « Versions mises de côté » (bouton « Restaurer comme nouvelle stratégie »), sans rien perdre ;
 - l'alerte « SYSVOL : synchronisation suspendue » nomme les stratégies concernées.
 
+Procédure complète avec retour arrière à chaque étape : [MIGRATION-RUNBOOK.md](MIGRATION-RUNBOOK.md).
+
 ## Limites de B2.0
 
 - Un contrôleur par nœud de données ; aucune jonction à un domaine existant hors d'Ipnoria (Samba ou Windows).
