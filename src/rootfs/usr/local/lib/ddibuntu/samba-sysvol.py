@@ -231,7 +231,7 @@ def local_server(conf, me):
 def backup_gpo(conf, me, guid, dest):
     """Sauvegarde la version LOCALE d'une stratégie (fichiers de ce contrôleur + objet de l'annuaire), avec le compte machine : aucun mot de passe."""
     os.makedirs(os.path.join(dest, "policy"), 0o700, exist_ok=True)
-    rc, out, err = H.samba_tool(["gpo", "backup", guid, "-H", "ldap://" + local_server(conf, me), "--tmpdir", dest, "-s", conf])
+    rc, out, err = H.samba_tool(["gpo", "backup", guid, "-H", "ldap://" + local_server(conf, me), "--tmpdir", dest, "-s", conf])   # NOSONAR : LDAP signé et chiffré (SASL, « ldap server require strong auth »), vers ce contrôleur ; pas de LDAPS (certificat propre au contrôleur)
     ok = rc == 0 and os.path.isdir(os.path.join(dest, "policy", guid))
     return ok, "" if ok else " ".join((err or out).strip().splitlines()[-2:])[:300]
 
@@ -242,7 +242,7 @@ def restore_gpo(conf, server, backup_dir, name, account, pw, scratch):
     shutil.rmtree(scratch, ignore_errors=True)
     os.makedirs(os.path.join(scratch, "policy"), 0o700)
     try:
-        rc, out, err = H.samba_tool(["gpo", "restore", name, backup_dir, "--tmpdir", scratch, "-H", "ldap://" + server, "-U", account + "%" + pw, "-s", conf])
+        rc, out, err = H.samba_tool(["gpo", "restore", name, backup_dir, "--tmpdir", scratch, "-H", "ldap://" + server, "-U", account + "%" + pw, "-s", conf])   # NOSONAR : LDAP signé et chiffré (SASL), vers l\'émulateur PDC ; pas de LDAPS (certificat propre au contrôleur)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     m = re.search(r"created as (\{[0-9A-Fa-f-]{36}\})", out or "")

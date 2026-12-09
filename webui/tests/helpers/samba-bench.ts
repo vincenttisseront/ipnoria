@@ -121,7 +121,7 @@ print('yes' if len(r) and md4_hash_blob(sys.argv[4].encode('utf-16-le')) == byte
         '--adminpass=Kx7-Target-Passw0rd-9!', '--function-level=2016', '--option=ad dc functional level = 2016'], { encoding: 'utf8', timeout: 180000 })
       this.target = p.status === 0 && existsSync(this.TDB)
       if (!this.target) console.warn(`[${this.o.name}] domaine cible non créé : ${(p.stderr || p.stdout).trim().split('\n').pop()}`)
-      else writeFileSync(join(this.SDIR, 'etc/ipnoria-samba.json'), JSON.stringify({ realm: 'new.example.test', netbios: 'NEWDOM', dc: 'dc1', address: '10.77.9.50', nets: [], level: '2016' }))
+      else writeFileSync(join(this.SDIR, 'etc/ipnoria-samba.json'), JSON.stringify({ realm: 'new.example.test', netbios: 'NEWDOM', dc: 'dc1', address: '10.77.9.50', nets: [], level: '2016' }))   // NOSONAR : adresse de banc
     }
     this.db = new pg.Client({ connectionString: DBURL }); await this.db.connect()
     await this.db.query('drop schema public cascade; create schema public')

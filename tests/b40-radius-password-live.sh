@@ -166,7 +166,7 @@ expect_eq "…aucune jonction n'a été enregistrée" no "$([ -e "$WB/joined.jso
 echo "== Déploiement : PEAP demandé mais appliance non jointe =="
 mkaz "$AZ" '{"peap":true,"ttls":true,"netbios":"LAB"}'
 "$RAD" apply "$CL" "$DEP" "$AZ" >"$D/apply1.out" 2>&1; rc=$?
-[ "$rc" -eq 0 ] && ok "apply : code 0" || ko "apply : code 0" "$(tail -n 5 "$D/apply1.out" | tr '\n' ' ')"
+[[ "$rc" -eq 0 ]] && ok "apply : code 0" || ko "apply : code 0" "$(tail -n 5 "$D/apply1.out" | tr '\n' ' ')"
 expect_grep "message : PEAP non activé faute de jonction" "AVERTISSEMENT : PEAP-MSCHAPv2 demandé mais cette appliance n'est pas jointe" "$D/apply1.out"
 expect_grep "message : TTLS actif" "Identifiant et mot de passe : TTLS" "$D/apply1.out"
 expect_nogrep "aucun module mschap installé" "mschap" <(ls "$D/etc/mods-enabled")
@@ -285,7 +285,7 @@ check_fail "…joined.json supprimé" test -e "$WB/joined.json"
 check_fail "…secrets.tdb supprimé" test -e "$WB/private/secrets.tdb"
 expect_grep "…le message prévient que le compte machine reste dans l'annuaire" "Le compte machine reste dans l'annuaire" "$D/leave.out"
 "$RAD" usedc >"$D/usedc.out" 2>&1; rc=$?
-[ "$rc" -ne 0 ] && ok "usedc refusé sans contrôleur de domaine hébergé" || ko "usedc refusé sans contrôleur de domaine hébergé" "$(tail -n 2 "$D/usedc.out" | tr '\n' ' ')"
+[[ "$rc" -ne 0 ]] && ok "usedc refusé sans contrôleur de domaine hébergé" || ko "usedc refusé sans contrôleur de domaine hébergé" "$(tail -n 2 "$D/usedc.out" | tr '\n' ' ')"
 expect_grep "…message clair" "aucun contrôleur de domaine n'est hébergé sur ce nœud" "$D/usedc.out"
 
 echo "== PEAP par le contrôleur de domaine hébergé (usedc : aucun compte machine, aucun second winbindd) =="
@@ -293,7 +293,7 @@ echo "== PEAP par le contrôleur de domaine hébergé (usedc : aucun compte mach
 FS="$D/fakesamba"; mkdir -p "$FS/etc"; printf '{"realm":"lab.test","netbios":"LAB"}\n' > "$FS/etc/ipnoria-samba.json"; : > "$FS/etc/smb.conf"; ln -s "$LAB/state" "$FS/state"
 export DDI_SAMBA_SDIR="$FS"
 "$RAD" usedc >"$D/usedc2.out" 2>&1; rc=$?
-[ "$rc" -eq 0 ] && ok "usedc : code 0" || ko "usedc : code 0" "$(tail -n 3 "$D/usedc2.out" | tr '\n' ' ')"
+[[ "$rc" -eq 0 ]] && ok "usedc : code 0" || ko "usedc : code 0" "$(tail -n 3 "$D/usedc2.out" | tr '\n' ' ')"
 expect_grep "…message : PEAP par le contrôleur de ce nœud" "passera par le contrôleur de domaine de ce nœud \(lab.test, NetBIOS LAB\)" "$D/usedc2.out"
 expect_eq "…canal privilégié du contrôleur ouvert au groupe freerad" "freerad 750" "$(stat -c '%G %a' "$LAB/state/winbindd_privileged")"
 mkaz "$AZ" '{"peap":true,"ttls":true,"netbios":"LAB"}'
@@ -305,7 +305,7 @@ check_fail "…le winbindd de RADIUS ne tourne pas" "$D/bin/systemctl" is-active
 check "le démon, EN TANT QUE freerad, lit toute l'arborescence" runuser -u freerad -- /usr/sbin/freeradius -d "$D/etc" -Cx -lstdout
 localize
 expect_nogrep "le démon ne signale aucune erreur de configuration" 'Error:|Failed to' "$D/daemon.out"
-[ "${B40_PAUSE:-}" = hosted ] && { B40_HOLD=1; exit 0; }   # mise au point : s'arrête ici, tout reste en place
+[[ "${B40_PAUSE:-}" = hosted ]] && { B40_HOLD=1; exit 0; }   # mise au point : s'arrête ici, tout reste en place
 t "PEAP (contrôleur hébergé) : alice acceptée"                       accept PEAP 'LAB\alice' 'Passw0rd-alice-1!'
 grep -q 'Tunnel-Private-Group' "$D/t.out" && ok "…le VLAN de la règle est dans l'Access-Accept" || ko "…le VLAN de la règle est dans l'Access-Accept" "$(grep -iE 'Tunnel|Reply' "$D/t.out" | head -n 3 | tr '\n' ' ')"
 t "PEAP (contrôleur hébergé) : UPN accepté"                          accept PEAP 'alice@lab.test' 'Passw0rd-alice-1!'
