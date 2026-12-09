@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import { cfg } from './config'
 import { renderZone } from './dns'
 import type { RecInfo, ZoneInfo } from './dns'
-import { isValidDnsName } from './net'
+import { cidrContainsCidr, isValidDnsName, parseCidr } from './net'
 import type { ViewInfo } from './views'
 
 export const ZONES_DIR = '@ZONESDIR@'
@@ -170,13 +170,25 @@ export interface KeaScope {
   pools: Array<{ start: string; end: string }>
   reservations: Array<{ mac: string; ip: string; hostname: string | null }>
 }
-export interface KeaSettings { interfaces: string[]; ddns: boolean; socket: string; lease: { type: 'memfile' | 'postgresql'; name: string; user?: string; password?: string; host?: string }; globalOptions: KeaScope['options'] }
-export const KEA_DEFAULTS: KeaSettings = { interfaces: ['*'], ddns: false, socket: '/run/kea/kea4-ctrl-socket', lease: { type: 'postgresql', name: 'ddibuntu', user: 'kea', host: '127.0.0.1' }, globalOptions: {} }
+export interface KeaSettings { interfaces: string[]; ddns: boolean; socket: string; hostedDomain?: boolean; hostedNtp?: boolean; lease: { type: 'memfile' | 'postgresql'; name: string; user?: string; password?: string; host?: string }; globalOptions: KeaScope['options'] }
+export const KEA_DEFAULTS: KeaSettings = { interfaces: ['*'], ddns: false, hostedDomain: false, hostedNtp: false, socket: '/run/kea/kea4-ctrl-socket', lease: { type: 'postgresql', name: 'ddibuntu', user: 'kea', host: '127.0.0.1' }, globalOptions: {} }
 
-export function renderKea(s: KeaSettings, scopes: KeaScope[], classes: any[] = []): string {
+/** Domaine hébergé par Ipnoria : ses réseaux clients (ceux des contrôleurs) et les adresses des contrôleurs. */
+export interface HostedDhcp { realm: string; nets: string[]; controllers: string[] }
+const filled = (o: KeaScope['options']) => Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length))) as KeaScope['options']
+/** Valeurs par défaut d'une étendue incluse dans un réseau du domaine hébergé : nom de domaine et suffixe de recherche (et, au choix, l'heure des contrôleurs). Toujours sous les options globales et celles de l'étendue. */
+export function hostedDhcpDefaults(h: HostedDhcp | null | undefined, cidr: string, ntp: boolean): KeaScope['options'] {
+  if (!h) return {}
+  const c = parseCidr(cidr)
+  if (!c || !h.nets.some((n) => { const o = parseCidr(n); return !!o && o.v === c.v && cidrContainsCidr(o, c) })) return {}
+  const realm = h.realm.toLowerCase()
+  return { domainName: realm, domainSearch: [realm], ...(ntp && h.controllers.length ? { ntpServers: h.controllers.slice(0, 8) } : {}) }
+}
+
+export function renderKea(s: KeaSettings, scopes: KeaScope[], classes: any[] = [], hosted?: HostedDhcp | null): string {
   const defs: any[] = []
   const subnets = scopes.filter((x) => x.enabled).map((sc) => {
-    const o = { ...s.globalOptions, ...Object.fromEntries(Object.entries(sc.options).filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length))) } as KeaScope['options']
+    const o = { ...(s.hostedDomain ? hostedDhcpDefaults(hosted, sc.cidr, !!s.hostedNtp) : {}), ...filled(s.globalOptions), ...filled(sc.options) } as KeaScope['options']
     const od: any[] = []
     const add = (name: string, data: string | undefined) => { if (data) od.push({ name, data }) }
     add('routers', o.routers?.join(', ')); add('domain-name-servers', o.dnsServers?.join(', ')); add('domain-name', o.domainName)

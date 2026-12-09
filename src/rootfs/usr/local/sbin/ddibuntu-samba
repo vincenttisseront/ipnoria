@@ -502,8 +502,68 @@ cmd_maintain() {   # minuterie : pairs, références de réplication, puis état
     fi
   fi
   [[ -z "$m" ]] || log "entretien :$m"
+  roles_follow   # avant la copie de SYSVOL : si les rôles viennent ici, ce contrôleur est la source dès ce passage
   [[ "$(svc_state is-active)" = true ]] && sysvol_auto
   cmd_status
+}
+
+# B3c : les rôles FSMO suivent le maître du cluster (palliatif de DFS-R : SYSVOL se copie à sens unique depuis l'émulateur PDC, donc les stratégies
+# doivent s'éditer là, et l'émulateur PDC doit être sur le nœud qui est le maître). Aucun secret : transfert et saisie passent par la base locale.
+# Maître depuis ROLES_SETTLE s ; détenteur vivant → dernière copie de SYSVOL depuis lui (rien ne se perd), puis transfert ; détenteur muet depuis
+# ROLES_GRACE s → seul l'émulateur PDC est saisi, les autres rôles restent à décider par un humain (alerte).
+roles_publish() {   # $1 = JSON ; ajoute l'heure et l'état « activé »
+  publish samba-roles.json "$(E="$([[ -f "$SDIR/state/roles-follow" ]] && echo 1 || echo 0)" python3 -c 'import json,os,sys,time; d=json.load(sys.stdin); d["enabled"]=os.environ["E"]=="1"; d["at"]=int(time.time()); print(json.dumps(d, ensure_ascii=False))' <<< "$1")" || true
+}
+roles_follow() {
+  provisioned || return 0
+  if [[ ! -f "$SDIR/state/roles-follow" ]]; then roles_publish '{"state":"disabled"}'; return 0; fi
+  if [[ "$(svc_state is-active)" != true ]]; then roles_publish '{"state":"stopped"}'; return 0; fi
+  local cs lead=other plan st prev out rc=0
+  cs="$(cluster_state)"
+  [[ "$cs" = leader || "$cs" = standalone ]] && lead=leader
+  prev="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state", ""))' "$RUN/samba-roles.json" 2>/dev/null || true)"
+  plan="$(timeout 90 "$PY" -I "$HELPER" roles-plan "$CONF" "$SDIR/state/roles.json" "$lead" "${DDI_SAMBA_ROLES_SETTLE:-180}" "${DDI_SAMBA_ROLES_GRACE:-900}" 2>&1 | tail -n1)" || plan=""
+  st="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state", ""))' 2>/dev/null || true)"
+  if [[ -z "$st" ]]; then roles_publish '{"state":"error","message":"lecture des rôles impossible"}'; return 0; fi
+  if [[ "$st" != plan ]]; then roles_publish "$plan"; return 0; fi
+  local transfer seize waiting
+  transfer="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["transfer"]))')"
+  seize="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["seize"]))')"
+  waiting="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["waiting"]))')"
+  local moved="" seized="" blocked="" errtxt=""
+  if [[ -n "$transfer" ]]; then
+    # dernière copie de SYSVOL depuis le détenteur actuel : ce qui y a été édité n'est pas perdu quand les rôles changent de côté
+    sysvol_auto
+    local ss; ss="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state", ""))' "$RUN/samba-sysvol-auto.json" 2>/dev/null || true)"
+    case "$ss" in
+      copied|uptodate|source|disabled)
+        out="$(timeout 300 "$PY" -I "$HELPER" roles-apply "$CONF" transfer "$transfer" 2>"$SDIR/state/.roles-err" | tail -n1)" || rc=$?
+        [[ ! -s "$SDIR/state/.roles-err" ]] || { errtxt="$(grep -v '^INFO' "$SDIR/state/.roles-err" | head -n 3 | tr '\n' ' ')"; log "rôles non repris : $errtxt"; }
+        moved="$(printf '%s' "$out" | python3 -c 'import json,sys; print(",".join(k for k, v in sorted(json.load(sys.stdin).items()) if v))' 2>/dev/null || true)"
+        [[ -z "$moved" ]] || log "rôles repris par ce contrôleur (nœud maître du cluster) : $moved" ;;
+      *) blocked="SYSVOL non synchronisé depuis le détenteur des rôles ($ss) : rien n'est déplacé tant que sa dernière version n'est pas ici" ;;
+    esac
+  fi
+  if [[ -n "$seize" ]]; then
+    out="$(timeout 300 "$PY" -I "$HELPER" roles-apply "$CONF" seize "$seize" 2>"$SDIR/state/.roles-err" | tail -n1)" || rc=$?
+    [[ ! -s "$SDIR/state/.roles-err" ]] || { errtxt="$(grep -v '^INFO' "$SDIR/state/.roles-err" | head -n 3 | tr '\n' ' ')"; log "saisie refusée : $errtxt"; }
+    seized="$(printf '%s' "$out" | python3 -c 'import json,sys; print(",".join(k for k, v in sorted(json.load(sys.stdin).items()) if v))' 2>/dev/null || true)"
+    [[ -z "$seized" ]] || log "émulateur PDC saisi : son détenteur ne répond plus depuis plus de ${DDI_SAMBA_ROLES_GRACE:-900} s"
+  fi
+  local state=ok
+  [[ -n "$blocked" ]] && state=blocked
+  [[ -z "$blocked" && -n "$waiting" ]] && state=holder_down
+  [[ -z "$blocked" && -z "$waiting" && -n "$transfer$seize" && -z "$moved$seized" ]] && state=error
+  roles_publish "$(M="$moved" S="$seized" W="$waiting" B="$blocked" X="$errtxt" ST="$state" H="$(printf '%s' "$plan" | python3 -c 'import json,sys; print(",".join(json.load(sys.stdin)["holders"]))')" python3 -c '
+import json, os
+l = lambda k: [x for x in os.environ[k].split(",") if x]
+m = os.environ["B"]
+if not m and os.environ["ST"] == "holder_down": m = "détenteur injoignable (%s) : rôles en attente de décision : %s" % (", ".join(l("H")), ", ".join(l("W")))
+if not m and os.environ["ST"] == "error": m = os.environ["X"][:300] or "le transfert des rôles a échoué (voir le journal du service)"
+if not m and os.environ["X"]: m = os.environ["X"][:300]
+print(json.dumps({"state": os.environ["ST"], "moved": l("M"), "seized": l("S"), "waiting": l("W"), "holders": l("H"), "message": m}, ensure_ascii=False))')"
+  [[ "$state" = "$prev" ]] || { [[ "$state" = ok ]] || log "rôles : $state"; }
+  return 0
 }
 
 # B3b : SYSVOL reproduit depuis l'émulateur PDC (compte machine, aucun secret). Résultat publié à part (samba-sysvol-auto.json) pour ne pas masquer
@@ -631,12 +691,24 @@ cmd_sysvol() {   # $1 = dossier : sysvol.json {"mode":"pull","server":"…","for
 import json, sys
 try: d = json.load(sys.stdin)
 except Exception: raise SystemExit(0)
-if isinstance(d, dict) and d.get("mode") in ("pull", "restore", "check", "auto", "auto-force", "auto-on", "auto-off"): print(d["mode"])' || true)"
+if isinstance(d, dict) and d.get("mode") in ("pull", "restore", "check", "auto", "auto-force", "auto-on", "auto-off", "roles-on", "roles-off", "roles-now"): print(d["mode"])' || true)"
   [[ -n "$mode" ]] || ddi_die "demande SYSVOL invalide"
   install -d -m 0700 "$SDIR/state/sysvol-pull"
   case "$mode" in   # synchronisation automatique : marche / arrêt (marque root) et « maintenant », sans secret
     auto-off) : > "$SDIR/state/sysvol-pull/auto-disabled"; sysvol_auto; printf 'Synchronisation automatique de SYSVOL arrêtée.'; return 0 ;;
     auto-on) rm -f "$SDIR/state/sysvol-pull/auto-disabled"; sysvol_auto; printf '%s' "Synchronisation automatique de SYSVOL en marche (depuis le contrôleur qui détient l'émulateur PDC)."; return 0 ;;
+    roles-off) rm -f "$SDIR/state/roles-follow"; roles_follow; printf 'Rôles : plus de suivi du maître du cluster.'; return 0 ;;
+    roles-on|roles-now) [[ "$mode" = roles-on ]] && : > "$SDIR/state/roles-follow"
+      [[ -f "$SDIR/state/roles-follow" ]] || ddi_die "le suivi des rôles est arrêté"
+      # « maintenant » : pas de délai de séjour (l'administrateur sait que ce nœud est le maître) ; le délai de grâce d'un détenteur muet reste
+      if [[ "$mode" = roles-now ]]; then DDI_SAMBA_ROLES_SETTLE=0 roles_follow; else roles_follow; fi
+      python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1])); s = d.get("state")
+msg = {"held": "Ce contrôleur détient déjà tous les rôles.", "ok": "Rôles repris par ce contrôleur.", "replica": "Ce nœud n\u2019est pas le maître du cluster : il n\u2019y a rien à reprendre.",
+       "settling": "Suivi en marche : les rôles viendront quand ce nœud sera maître depuis quelques minutes.", "stopped": "Le contrôleur est arrêté."}.get(s)
+if s in ("blocked", "holder_down", "error") or msg is None: print("Rôles : " + (d.get("message") or s)); sys.exit(1)
+print(msg)' "$RUN/samba-roles.json"; return $? ;;
     auto|auto-force) [[ "$(svc_state is-active)" = true ]] || ddi_die "le contrôleur doit être en service"
       sysvol_auto "$([[ "$mode" = auto-force ]] && echo force)"
       python3 -c '

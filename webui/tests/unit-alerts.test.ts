@@ -220,6 +220,16 @@ describe('règles : contrôleurs de domaine hébergés (module Samba AD)', () =>
     expect(keys({ sysvol: { state: 'error', at: NOW - 30, count: 0, message: 'connexion SMB impossible' } })).toEqual(['samba.sysvol_failing|n2|DC2'])
     expect(keys({ sysvol: { state: 'error', at: NOW - 7200, count: 0, message: 'x' } })).toEqual([])
   })
+  it('rôles qui suivent le maître : blocage, détenteur muet, erreur ; suivi arrêté ou réussi : rien ; état ancien : rien', () => {
+    const ro = (state: string, over: Record<string, unknown> = {}) => ({ state, at: NOW - 30, waiting: 0, message: '', ...over })
+    expect(keys({ roles: ro('blocked', { message: 'SYSVOL non synchronisé' }) })).toEqual(['samba.roles_stuck|n2|DC2'])
+    const f = run(withDc({ roles: ro('holder_down', { waiting: 6, message: 'détenteur injoignable (DC1)' }) })).findings.find((x) => x.rule === 'samba.roles_stuck')!
+    expect(f.params).toMatchObject({ state: 'holder_down', waiting: 6 })
+    expect(keys({ roles: ro('error') })).toEqual(['samba.roles_stuck|n2|DC2'])
+    for (const st of ['ok', 'held', 'replica', 'settling']) expect(keys({ roles: ro(st) })).toEqual([])
+    expect(keys({ roles: null })).toEqual([])
+    expect(keys({ roles: ro('blocked', { at: NOW - 7200 }) })).toEqual([])
+  })
   it('état non mis à jour (entretien arrêté) ; correctif manquant (critique, même contrôleur arrêté)', () => {
     expect(keys({ statusAt: NOW - 1800 })).toEqual(['samba.status_stale|n2|DC2'])
     const f = run(withDc({ cveFixed: false, active: false })).findings.filter((x) => x.rule.startsWith('samba.'))
@@ -229,8 +239,8 @@ describe('règles : contrôleurs de domaine hébergés (module Samba AD)', () =>
     expect(keys({ replication: { ok: false, failing: 2, partitions: 5 } }, { at: NOW - 3600 })).toEqual([])
   })
   it('lecture bornée : valeurs piégées ramenées à des valeurs sûres, état de SYSVOL inconnu écarté', () => {
-    const h = parseNodeHealth({ ...health('n2'), samba: { dc: 'D'.repeat(40), active: 'oui', peers: 1e9, replication: { failing: -3, partitions: 'x' }, ntp: { chrony: 1 }, cveFixed: 'non', sysvol: { state: 'rm -rf', at: 1 } } }, NOW)!
-    expect(h.samba).toMatchObject({ dc: 'D'.repeat(15), active: false, peers: 64, replication: { ok: false, failing: 0, partitions: 0 }, ntp: { chrony: false }, cveFixed: null, sysvol: null })
+    const h = parseNodeHealth({ ...health('n2'), samba: { dc: 'D'.repeat(40), active: 'oui', peers: 1e9, replication: { failing: -3, partitions: 'x' }, ntp: { chrony: 1 }, cveFixed: 'non', sysvol: { state: 'rm -rf', at: 1 }, roles: { state: 'rm -rf' } } }, NOW)!
+    expect(h.samba).toMatchObject({ dc: 'D'.repeat(15), active: false, peers: 64, replication: { ok: false, failing: 0, partitions: 0 }, ntp: { chrony: false }, cveFixed: null, sysvol: null, roles: null })
     expect(parseNodeHealth(health('n2'), NOW)!.samba).toBeNull()
   })
 })

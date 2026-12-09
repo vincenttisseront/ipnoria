@@ -117,6 +117,16 @@ async function sysvolAutoDo(action: 'now' | 'force' | 'on' | 'off') {
   if (action === 'off' && !(await ask(t('samba.sva_off_title'), t('samba.sva_off_body'), true))) return
   await run('sysvol_auto', () => api.call('POST', '/samba/sysvol/auto', { action }))
 }
+// B3c : rôles de l'annuaire qui suivent le maître du cluster
+const roles = computed(() => data.value?.roles ?? null)
+const rolesOn = computed(() => !!roles.value?.enabled)
+const pdcHolder = computed<string | null>(() => status.value?.directory?.fsmo?.pdc ?? null)
+const rolesColor = computed(() => ({ held: 'success', ok: 'success', replica: 'neutral', settling: 'info', stopped: 'neutral', blocked: 'warning', holder_down: 'warning', error: 'error', disabled: 'neutral' } as const)[roles.value?.state as 'ok'] ?? 'neutral')
+async function rolesDo(action: 'on' | 'off' | 'now') {
+  if (action === 'off' && !(await ask(t('samba.roles_off_title'), t('samba.roles_off_body'), true))) return
+  if (action === 'now' && !(await ask(t('samba.roles_now_title'), t('samba.roles_now_body'), true))) return
+  await run('roles', () => api.call('POST', '/samba/roles', { action }))
+}
 const mib = (n: number) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0)
 
 // ---- Exploitation ----
@@ -261,6 +271,24 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
           <UButton v-if="sysvolAuto?.state === 'conflict'" size="sm" icon="i-lucide-triangle-alert" color="warning" variant="outline" :label="t('samba.sva_force')" :disabled="waiting" data-test="samba-sva-force" @click="sysvolAutoDo('force')" />
           <UButton v-if="sysvolAuto?.state === 'disabled'" size="sm" icon="i-lucide-play" :label="t('samba.sva_on')" :disabled="waiting" data-test="samba-sva-on" @click="sysvolAutoDo('on')" />
           <UButton v-else size="sm" icon="i-lucide-pause" color="neutral" variant="ghost" :label="t('samba.sva_off')" :disabled="waiting" data-test="samba-sva-off" @click="sysvolAutoDo('off')" />
+        </div>
+      </div>
+      <div class="mb-4 rounded-md border border-default p-3" data-test="samba-roles">
+        <div class="flex flex-wrap items-center gap-2 mb-1">
+          <span class="font-medium text-sm">{{ t('samba.roles') }}</span>
+          <UBadge :color="rolesColor" variant="subtle" :label="t(`samba.roles_${roles?.state ?? 'disabled'}`)" data-test="samba-roles-state" />
+          <span v-if="roles?.at" class="text-xs text-dimmed">{{ fmt.dateTime(roles.at * 1000) }}</span>
+        </div>
+        <p class="text-sm text-muted">{{ t('samba.roles_help') }}</p>
+        <p v-if="pdcHolder" class="text-sm mt-1" data-test="samba-roles-pdc">{{ t('samba.roles_pdc', { dc: pdcHolder }) }}</p>
+        <p v-if="roles?.message" class="text-sm text-warning mt-1" data-test="samba-roles-message">{{ roles.message }}</p>
+        <p v-if="roles?.state === 'holder_down' && roles.waiting.length" class="text-sm mt-1">{{ t('samba.roles_waiting', { list: roles.waiting.join(', ') }) }}</p>
+        <div class="flex flex-wrap gap-2 mt-2">
+          <UButton v-if="!rolesOn" size="sm" icon="i-lucide-play" :label="t('samba.roles_on')" :loading="busy === 'roles'" :disabled="waiting || !status?.active" data-test="samba-roles-on" @click="rolesDo('on')" />
+          <template v-else>
+            <UButton size="sm" icon="i-lucide-crown" color="neutral" variant="outline" :label="t('samba.roles_now')" :loading="busy === 'roles'" :disabled="waiting || !status?.active" data-test="samba-roles-now" @click="rolesDo('now')" />
+            <UButton size="sm" icon="i-lucide-pause" color="neutral" variant="ghost" :label="t('samba.roles_off')" :disabled="waiting" data-test="samba-roles-off" @click="rolesDo('off')" />
+          </template>
         </div>
       </div>
       <p class="font-medium text-sm mb-1">{{ t('samba.sv_manual') }}</p>

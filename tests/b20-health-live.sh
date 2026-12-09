@@ -110,6 +110,14 @@ printf '{"mode": "auto", "state": "conflict", "at": 5, "localChangesCount": 2, "
 hc run >/dev/null 2>&1
 expect_eq "résumé : contrôleur, réplication (partitions en échec), heure, SYSVOL" '["dc1", 2, 1, false, "conflict", 2]' "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["samba"]; print(json.dumps([s["dc"], s["peers"], s["replication"]["failing"], s["ntp"]["signd"], s["sysvol"]["state"], s["sysvol"]["count"]]))' "$HJ")"
 expect_nogrep "aucun champ étranger ni secret relayé" 'ne-doit-pas-passer|scripts/a.cmd' "$HJ"
+expect_eq "rôles : suivi arrêté, rien n'est relayé" null "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["samba"]["roles"]))' "$HJ")"
+printf '{"enabled": true, "state": "holder_down", "at": 7, "waiting": ["rid", "schema"], "holders": ["DC1"], "message": "détenteur injoignable (DC1)", "adminPassword": "ne-doit-pas-passer-2"}' > "$SR/samba-roles.json"
+hc run >/dev/null 2>&1
+expect_eq "rôles : état, rôles en attente, message relayés" '["holder_down", 2, "détenteur injoignable (DC1)"]' "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["samba"]["roles"]; print(json.dumps([r["state"], r["waiting"], r["message"]], ensure_ascii=False))' "$HJ")"
+expect_nogrep "rôles : aucun champ étranger relayé" 'ne-doit-pas-passer-2' "$HJ"
+printf '{"enabled": false, "state": "disabled"}' > "$SR/samba-roles.json"; hc run >/dev/null 2>&1
+expect_eq "rôles : suivi arrêté après coup, plus rien relayé" null "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["samba"]["roles"]))' "$HJ")"
+rm -f "$SR/samba-roles.json"
 printf '{pas du json' > "$SR/samba-status.json"; hc run >/dev/null 2>&1
 expect_eq "état illisible : samba nul, la santé reste publiée" null "$(hjs samba)"
 rm -f "$SR/samba-status.json" "$SR/samba-sysvol-auto.json"

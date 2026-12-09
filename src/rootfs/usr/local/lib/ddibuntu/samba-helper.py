@@ -22,6 +22,8 @@ Sous-commandes :
   join META PWFILE SDIR RUNDIR LOGDIR FORWARDER   (B2.1) joint ce nœud au domaine comme contrôleur (samba-tool domain join, en processus)
   demote CONF PWFILE SERVEUR     (B2.1) retire ce contrôleur du domaine (après une jonction dont le démarrage a échoué)
   fsmo-transfer CONF PWFILE ADRESSE   (B2.1) transfère les sept rôles FSMO vers ce contrôleur
+  roles-plan CONF ÉTAT leader|other SÉJOUR GRÂCE   (B3c) que faire des rôles FSMO : le maître du cluster les reprend (JSON)
+  roles-apply CONF transfer|seize RÔLES   (B3c) transfert ou saisie par la base locale (aucun mot de passe)
   peers CONF                     (B2.1) contrôleurs du domaine lus dans la base locale : nom, FQDN, GUID, adresses (JSON)
   render-krb5 META PEERS         (B2.1) krb5.conf propre au contrôleur (KDC nommés : aucune recherche DNS)
   hosts-sync FICHIER PEERS ROYAUME [META]   (B2.1) réécrit le bloc géré de /etc/hosts (noms des contrôleurs et leurs noms GUID._msdcs)
@@ -692,6 +694,120 @@ def directory(conf):
     }
 
 
+# ---- Rôles qui suivent le maître du cluster (remplace ce que DFS-R ne fait pas) ----
+ROLE_NAMES = ("pdc", "rid", "infrastructure", "schema", "naming", "domaindns", "forestdns")
+
+
+def _tcp_up(addr, port=389, timeout=3.0):
+    import socket
+    try:
+        with socket.create_connection((addr, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _save_json(path, data):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def roles_plan(conf, statefile, leader, settle, grace, now=None):
+    """Que faire des rôles FSMO d'un contrôleur dont le nœud est (ou non) le maître du cluster ?
+    Le maître reprend les sept rôles tant que leur détenteur répond (transfert propre). Un détenteur injoignable ne se remplace jamais tout
+    de suite : après le délai de grâce seul l'émulateur PDC est saisi (le seul rôle dont la saisie est sans danger pour l'annuaire) ; les autres
+    rôles restent à un humain. Le nœud doit être maître depuis `settle` secondes (une bascule brève du cluster ne déplace rien).
+    L'état (depuis quand maître, depuis quand chaque détenteur est muet) est gardé dans `statefile`."""
+    now = int(now if now is not None else __import__("time").time())
+    statefile = confined(statefile)
+    try:
+        st = json.loads(read_small(statefile).decode("utf-8")) if os.path.isfile(statefile) and not os.path.islink(statefile) else {}
+    except (ValueError, UnicodeDecodeError, SystemExit):
+        st = {}
+    if not isinstance(st, dict):
+        st = {}
+    if not leader:
+        _save_json(statefile, {})
+        return {"state": "replica"}
+    info = directory(conf)
+    me = info["me"].upper()
+    since = st.get("leaderSince") if isinstance(st.get("leaderSince"), int) and st["leaderSince"] <= now else now
+    foreign = {r: str(o).upper() for r, o in info["fsmo"].items() if r in ROLE_NAMES and o and str(o).upper() != me}
+    mine = sum(1 for r in ROLE_NAMES if str(info["fsmo"].get(r) or "").upper() == me)
+    if not foreign:
+        _save_json(statefile, {"leaderSince": since})
+        return {"state": "held", "mine": mine}
+    if now - since < settle:
+        _save_json(statefile, {"leaderSince": since})
+        return {"state": "settling", "wait": settle - (now - since), "roles": sorted(foreign)}
+    addrs = {p["name"].upper(): p["addresses"] for p in peers(conf)}
+    prev = st.get("down") if isinstance(st.get("down"), dict) else {}
+    down = {}
+    for h in sorted(set(foreign.values())):
+        if not any(_tcp_up(a) for a in addrs.get(h, [])):
+            down[h] = prev[h] if isinstance(prev.get(h), int) and prev[h] <= now else now
+    _save_json(statefile, {"leaderSince": since, "down": down})
+    transfer = sorted(r for r, h in foreign.items() if h not in down)
+    seize = sorted(r for r, h in foreign.items() if h in down and r == "pdc" and now - down[h] >= grace)
+    waiting = sorted(r for r, h in foreign.items() if h in down and r not in seize)
+    return {"state": "plan", "transfer": transfer, "seize": seize, "waiting": waiting, "holders": sorted(set(foreign.values())),
+            "down": {h: now - t for h, t in down.items()}}
+
+
+def _take_dns_role(conf, role):
+    import ldb
+    from samba.auth import admin_session
+    from samba.samdb import SamDB
+    lp, sysdb = _samdb(conf)
+    db = SamDB(url=os.path.join(lp.get("private dir"), "sam.ldb"), session_info=admin_session(lp, sysdb.get_domain_sid()), lp=lp)
+    part = "DC=DomainDnsZones," if role == "domaindns" else "DC=ForestDnsZones,"
+    obj = "CN=Infrastructure," + part + str(db.domain_dn() if role == "domaindns" else db.get_root_basedn())
+    new_owner = str(db.get_dsServiceName())
+    res = db.search(obj, attrs=["fSMORoleOwner"], scope=ldb.SCOPE_BASE)
+    old = str(ldb.Dn(db, res[0]["fSMORoleOwner"][0].decode("utf8"))) if len(res) and "fSMORoleOwner" in res[0] else None
+    if old and old.lower() == new_owner.lower():
+        return
+    m = ldb.Message()
+    m.dn = ldb.Dn(db, obj)
+    if old:
+        m["fSMORoleOwner_Del"] = ldb.MessageElement(old, ldb.FLAG_MOD_DELETE, "fSMORoleOwner")
+    m["fSMORoleOwner_Add"] = ldb.MessageElement(new_owner, ldb.FLAG_MOD_ADD, "fSMORoleOwner")
+    db.modify(m)
+
+
+def roles_apply(conf, action, roles):
+    """Transfert (détenteur vivant) ou saisie, par la base LOCALE ouverte par root : aucun compte, aucun mot de passe. Rôle par rôle ;
+    sortie JSON {role: ok}. Seul l'émulateur PDC peut être saisi."""
+    if action not in ("transfer", "seize") or not roles or any(r not in ROLE_NAMES for r in roles):
+        die("rôles ou action invalides")
+    if action == "seize" and roles != ["pdc"]:
+        die("seul l'émulateur PDC se saisit automatiquement")
+    lp, db = _samdb(conf)
+    url = os.path.join(lp.get("private dir"), "sam.ldb")
+    out = {}
+    for r in roles:
+        if r in ("domaindns", "forestdns"):
+            # la session « système » de root n'a pas le droit d'écrire dans ces partitions (vu au labo) : session d'administrateur du domaine,
+            # ouverte localement par root, sans compte ni mot de passe ; même modification que samba-tool (retrait puis ajout du propriétaire)
+            try:
+                _take_dns_role(conf, r)
+                out[r] = True
+            except Exception as ex:
+                out[r] = False
+                sys.stderr.write("rôle %s refusé : %s\n" % (r, str(ex)[:300]))
+            continue
+        args = ["fsmo", "transfer" if action == "transfer" else "seize", "--role=" + r, "-s", conf, "-H", url] + (["--force"] if action == "seize" else [])
+        rc, o, e = samba_tool(args)
+        out[r] = rc == 0
+        if rc:
+            sys.stderr.write("rôle %s refusé : %s\n" % (r, " ".join((e or o).strip().splitlines()[-2:])[:300]))
+    print(json.dumps(out, sort_keys=True))
+    return 0 if all(out.values()) else 1
+
+
 def listen_excluded(options, address):
     """« listen-on { !ADRESSE; … }; » dans le named.conf.options DÉPLOYÉ (pas dans un rendu de la console)."""
     try:
@@ -746,6 +862,10 @@ def main():
         sys.exit(demote(a[0], read_small(a[1], 1024).decode("utf-8").rstrip("\n"), norm_address(a[2]) or die("serveur invalide")))
     elif cmd == "fsmo-transfer" and len(a) == 3:
         sys.exit(fsmo_transfer(a[0], read_small(a[1], 1024).decode("utf-8").rstrip("\n"), norm_address(a[2]) or die("adresse invalide")))
+    elif cmd == "roles-plan" and len(a) == 5 and a[2] in ("leader", "other") and a[3].isdigit() and a[4].isdigit():
+        print(json.dumps(roles_plan(a[0], a[1], a[2] == "leader", int(a[3]), int(a[4])), sort_keys=True))
+    elif cmd == "roles-apply" and len(a) == 3:
+        sys.exit(roles_apply(a[0], a[1], [x for x in a[2].split(",") if x]))
     elif cmd == "peers" and len(a) == 1:
         print(json.dumps({"peers": peers(a[0])}, sort_keys=True))
     elif cmd == "render-krb5" and len(a) == 2:

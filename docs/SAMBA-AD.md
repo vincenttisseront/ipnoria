@@ -98,6 +98,22 @@ Les postes Windows d'un domaine prennent l'heure sur un contrôleur et **refusen
 - Carte SYSVOL : état (source, à jour, synchronisé, suspendu, arrêtée, en échec), **Synchroniser maintenant**, **Arrêter** / **Remettre en marche** (marque root `state/sysvol-pull/auto-disabled`). Résultat publié dans `/run/ddibuntu/samba-sysvol-auto.json` (à part de la copie manuelle) ; le journal ne note que les copies, conflits et erreurs.
 - **Vérifié au banc** (`b48`) : nœud 2 miroir du nœud 1 sans aucun secret ; second passage sans téléchargement ; ajout à la source copié ; fichier changé ici → suspendu, rien écrasé, puis forcé ; arrêt et remise en marche ; après le transfert des rôles, le sens s'inverse et un script créé sur le nouvel émulateur PDC arrive sur l'autre contrôleur. **Non vérifié** : un contrôleur Windows comme source (le compte machine y a le droit de lecture de SYSVOL comme tout compte authentifié).
 
+## Rôles qui suivent le maître du cluster (B3c) — la parade à DFS-R
+
+Samba n'a pas DFS-R : SYSVOL (stratégies de groupe, scripts) ne se copie qu'**à sens unique, depuis le contrôleur qui détient l'émulateur PDC** (B3b). La parade est donc de faire en sorte que cet émulateur PDC, et les autres rôles de l'annuaire, soient toujours sur le contrôleur du **nœud maître du cluster** : la source de SYSVOL se déplace avec le maître, et les autres contrôleurs la suivent.
+
+Carte « Rôles qui suivent le maître du cluster » (page du contrôleur), arrêtée par défaut. En marche, à chaque entretien d'un nœud **maître** (ou seul) :
+- il attend d'être maître depuis quelques minutes (une bascule brève du cluster ne déplace rien) ;
+- si un autre contrôleur détient des rôles et répond : **dernière copie de SYSVOL depuis lui** (ce qui y a été édité n'est pas perdu), puis transfert des rôles un par un. Si cette copie échoue ou si des fichiers ont changé ici (conflit), rien n'est déplacé et une alerte l'explique ;
+- si le détenteur ne répond plus depuis 15 min : seul l'**émulateur PDC** est saisi (saisie sans danger pour l'annuaire). Les six autres rôles (maître RID, schéma, noms de domaine, infrastructure, partitions DNS) attendent une décision humaine : « Retirer un contrôleur disparu » puis « Reprendre maintenant ». Une saisie hâtive du maître RID ou du schéma peut corrompre l'annuaire ;
+- un nœud qui n'est pas maître ne fait rien (il reçoit SYSVOL).
+
+Aucun mot de passe : le transfert et la saisie passent par la base locale ouverte par root (les rôles des partitions DNS par une session d'administrateur locale). **Où éditer les stratégies :** toujours sur le contrôleur qui détient l'émulateur PDC (affiché sur la carte) ; les consoles de gestion des stratégies s'y connectent par défaut. Une modification faite ailleurs est signalée (conflit de SYSVOL) et jamais écrasée sans accord.
+
+Pendant la migration, le suivi peut aussi **reprendre les rôles d'un contrôleur Windows** vivant, ce qui est l'étape « rôles » du parcours : à mettre en marche seulement quand les contrôleurs d'Ipnoria sont prêts (réplication saine, SYSVOL copié).
+
+Alerte « rôles qui ne suivent pas le maître » (blocage, détenteur muet, erreur) ; état relayé par la santé du nœud. Délais réglables côté appliance (`DDI_SAMBA_ROLES_SETTLE`, `DDI_SAMBA_ROLES_GRACE`, 180 s et 900 s par défaut). Testé sur deux vrais contrôleurs (`tests/b50-samba-roles-live.sh`).
+
 ## Alertes des contrôleurs de domaine
 
 Chaque nœud ajoute à sa santé (`ddibuntu-health`, chaque minute, relayée par etcd) un **résumé sans secret** de son contrôleur, relu depuis les états publiés par `ddibuntu-samba` : nom, état, nombre de contrôleurs, partitions en échec, heure signée, synchronisation de SYSVOL, niveau de correctif. Le service `ddibuntu-samba` entre aussi dans la liste des services (attendu s'il est activé). Le moteur d'alertes du leader en tire, **pour chaque contrôleur du cluster** (notifications, silences et rappels habituels) :
@@ -180,7 +196,9 @@ Les postes trouvent leurs contrôleurs par DNS (enregistrements SRV de la zone d
 - **Zone homonyme** : une zone du même nom gérée dans Ipnoria masquerait le domaine. La réservation est refusée (`samba_realm_zone_exists`) ; si une telle zone est créée ensuite, la zone de renvoi n'est pas rendue (dans cette vue) et la page l'indique.
 - La zone de renvoi passe telle quelle sur le nœud secondaire du cluster (dérivation de `ddibuntu-reload`, comme toute zone de renvoi).
 
-Restent à faire : options DHCP (serveurs DNS et domaine pour les sous-réseaux des postes), zones inverses, mises à jour DNS du DHCP vers la zone du domaine.
+**Options DHCP du domaine.** Réglages du DHCP › Paramètres : « Domaine hébergé par Ipnoria » donne aux étendues incluses dans les réseaux clients du domaine (premier contrôleur et membres) le **nom de domaine** et le **suffixe de recherche** du domaine ; « Heure des contrôleurs » y ajoute leurs adresses comme serveurs de temps (les postes du domaine suivent déjà la hiérarchie du domaine). Ces valeurs passent **sous** les options globales et celles de l'étendue, qui gardent la priorité. Les serveurs DNS ne sont pas imposés : les postes utilisent le DNS d'Ipnoria, qui renvoie la zone du domaine vers les contrôleurs.
+
+Restent à faire : zones inverses, mises à jour DNS du DHCP vers la zone du domaine.
 
 ## Rapport de compatibilité de l'AD source (B1)
 
@@ -229,4 +247,4 @@ Côté source, une liste découpée en tranches (`member;range=…`, AD Microsof
 
 ## Tests
 
-`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts`, `webui/tests/unit-samba-dns.test.ts`, `webui/tests/unit-samba-waves.test.ts`, `webui/tests/e2e-iter68.test.ts`, `webui/tests/e2e-iter69.test.ts` : voir `TESTING.md`.
+`tests/b47-samba-live.sh` (vrai Samba), `tests/b48-samba-join-live.sh` (deux contrôleurs réels, résolveur étranger), `tests/b50-samba-roles-live.sh` (rôles qui suivent le maître), `webui/tests/unit-samba.test.ts`, `webui/tests/e2e-iter65.test.ts`, `webui/tests/unit-ad-report.test.ts`, `webui/tests/e2e-iter66.test.ts`, `tests/b49-samba-import-live.sh`, `webui/tests/unit-ad-import.test.ts`, `webui/tests/e2e-iter67.test.ts`, `webui/tests/unit-samba-dns.test.ts`, `webui/tests/unit-samba-waves.test.ts`, `webui/tests/e2e-iter68.test.ts`, `webui/tests/e2e-iter69.test.ts` : voir `TESTING.md`.

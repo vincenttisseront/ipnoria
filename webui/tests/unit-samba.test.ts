@@ -263,3 +263,15 @@ describe('B2.1 : krb5.conf et /etc/hosts écrits par root', () => {
     expect(r.status).not.toBe(0); rmSync(other)
   })
 })
+
+describe('B3c — parseSambaRoles', () => {
+  it('lit un état sain et borne les valeurs', () => {
+    const r = s.parseSambaRoles(JSON.stringify({ at: 5, enabled: true, state: 'ok', moved: ['pdc', 'rid', 'rm -rf'], seized: [], waiting: ['schema'], holders: ['dc1', 'x;y'], message: '', mine: 99 }))!
+    expect(r).toMatchObject({ enabled: true, state: 'ok', moved: ['pdc', 'rid'], waiting: ['schema'], holders: ['DC1'], message: null, mine: 7 })
+  })
+  it('refuse un état inconnu ou un texte invalide', () => {
+    expect(s.parseSambaRoles(JSON.stringify({ state: 'pwn' }))).toBeNull()
+    expect(s.parseSambaRoles('pas du json')).toBeNull()
+    expect(s.parseSambaRoles(JSON.stringify({ state: 'blocked', message: 'x'.repeat(900) }))!.message!.length).toBe(400)
+  })
+})

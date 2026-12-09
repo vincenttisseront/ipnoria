@@ -103,7 +103,7 @@ if [ -n "$NROLE" ]; then cert "$PKI/ca.crt" cluster-ca; cert "$PKI/node.crt" clu
 # du cluster en tire les alertes de CHAQUE contrôleur, puisque la santé de chaque nœud lui parvient par etcd.
 samba="null"
 if [ -f "$RUNDIR/samba-status.json" ]; then
-  samba="$(python3 - "$RUNDIR/samba-status.json" "$RUNDIR/samba-sysvol-auto.json" <<'SAMBAPY' 2>/dev/null || echo null
+  samba="$(python3 - "$RUNDIR/samba-status.json" "$RUNDIR/samba-sysvol-auto.json" "$RUNDIR/samba-roles.json" <<'SAMBAPY' 2>/dev/null || echo null
 import json, sys
 def load(p):
     try:
@@ -112,7 +112,7 @@ def load(p):
 def i(v):
     try: return int(v)
     except Exception: return 0
-st, sv = load(sys.argv[1]), load(sys.argv[2])
+st, sv, ro = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
 if not isinstance(st, dict) or st.get("provisioned") is not True: print("null"); raise SystemExit(0)
 dom = st.get("domain") if isinstance(st.get("domain"), dict) else {}
 rp = st.get("replication") if isinstance(st.get("replication"), dict) else None
@@ -125,7 +125,10 @@ out = {"dc": str(dom.get("dc", ""))[:15], "realm": str(dom.get("realm", ""))[:25
        "ntp": {k: ntp.get(k) is True for k in ("chrony", "configured", "signd", "listening")} if ntp else None,
        "cveFixed": st.get("cveFixed") if isinstance(st.get("cveFixed"), bool) else None, "version": str(st.get("version") or "")[:64], "cveMin": str(st.get("cveMin") or "")[:64],
        "sysvol": {"state": str(sv.get("state"))[:12], "at": i(sv.get("at")), "count": i(sv.get("localChangesCount")), "message": str(sv.get("message") or "")[:160]}
-                 if isinstance(sv, dict) and sv.get("mode") == "auto" else None}
+                 if isinstance(sv, dict) and sv.get("mode") == "auto" else None,
+       # rôles qui suivent le maître du cluster : seuls les états demandant une décision remontent (alerte)
+       "roles": {"enabled": ro.get("enabled") is True, "state": str(ro.get("state"))[:16], "at": i(ro.get("at")), "waiting": len(ro.get("waiting") or []) if isinstance(ro.get("waiting"), list) else 0,
+                 "message": str(ro.get("message") or "")[:160]} if isinstance(ro, dict) and ro.get("enabled") is True else None}
 print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
 SAMBAPY
 )"

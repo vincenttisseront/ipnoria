@@ -143,6 +143,11 @@ export function hostedForwarders(s: SambaSettings | null): string[] {
   const own = reservedAddresses(s)
   return s?.existing ? [...new Set([s.existing.server, ...own])] : own
 }
+/** Réseaux clients du domaine hébergé : ceux du premier contrôleur et des membres. */
+export function hostedNets(s: SambaSettings | null): string[] {
+  if (!s) return []
+  return [...new Set([...(s.nets ?? []), ...(s.members ?? []).flatMap((m) => m.nets ?? [])])]
+}
 export function reservedAddresses(s: SambaSettings | null): string[] {
   if (!s) return []
   return [...new Set([s.address, ...(s.members ?? []).map((m) => m.address)].filter((a) => typeof a === 'string' && normAddress(a) === a))]
@@ -233,7 +238,7 @@ export type SambaRequest =
   // B5.1 : comptes repris ; « accounts » (texte JSON, 0600) porte les mots de passe temporaires (activate) ou les identifiants (deactivate)
   | { action: 'import'; mode: 'accounts' | 'computers' } | { action: 'import'; mode: 'activate' | 'deactivate' | 'stage'; accounts: string }
   // B3 : SYSVOL copié à sens unique depuis un autre contrôleur du domaine (Windows : DFS-R absent de Samba) ; mot de passe en 0600, effacé par root
-  | { action: 'sysvol'; mode: 'pull'; server: string; force: boolean; password: string } | { action: 'sysvol'; mode: 'restore' | 'check' | 'auto' | 'auto-force' | 'auto-on' | 'auto-off' }
+  | { action: 'sysvol'; mode: 'pull'; server: string; force: boolean; password: string } | { action: 'sysvol'; mode: 'restore' | 'check' | 'auto' | 'auto-force' | 'auto-on' | 'auto-off' | 'roles-on' | 'roles-off' | 'roles-now' }
   // B2.2 : contrôleur disparu (dernier contrôleur Windows) retiré de l'annuaire local par root, sans compte ni mot de passe
   | { action: 'removedc'; name: string }
 export async function depositSambaRequest(req: SambaRequest): Promise<{ requestedAt: number }> {
@@ -362,6 +367,27 @@ export async function readSambaSysvolAuto(): Promise<SambaSysvolAuto | null> {
     const st = await fs.stat(cfg().sambaSysvolAutoFile)
     if (!st.isFile() || st.size > 1024 * 1024) return null
     return parseSambaSysvolAuto(await fs.readFile(cfg().sambaSysvolAutoFile, 'utf8'))
+  } catch { return null }
+}
+// ---- B3c : rôles de l'annuaire qui suivent le maître du cluster (samba-roles.json, publié à chaque entretien) ----
+export type SambaRolesState = 'disabled' | 'held' | 'ok' | 'replica' | 'settling' | 'stopped' | 'blocked' | 'holder_down' | 'error'
+export interface SambaRoles { at: number; enabled: boolean; state: SambaRolesState; moved: string[]; seized: string[]; waiting: string[]; holders: string[]; message: string | null; mine: number | null }
+const ROLES_STATES: SambaRolesState[] = ['disabled', 'held', 'ok', 'replica', 'settling', 'stopped', 'blocked', 'holder_down', 'error']
+const ROLE_NAMES = ['pdc', 'rid', 'infrastructure', 'schema', 'naming', 'domaindns', 'forestdns']
+export function parseSambaRoles(text: string): SambaRoles | null {
+  let j: any
+  try { j = JSON.parse(text) } catch { return null }
+  if (!j || typeof j !== 'object' || !ROLES_STATES.includes(j.state)) return null
+  const roles = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && ROLE_NAMES.includes(x)).slice(0, 7) : [])
+  return { at: num(j.at), enabled: j.enabled === true, state: j.state, moved: roles(j.moved), seized: roles(j.seized), waiting: roles(j.waiting),
+    holders: (Array.isArray(j.holders) ? j.holders : []).filter((x: unknown): x is string => typeof x === 'string' && /^[A-Za-z0-9-]{1,15}$/.test(x)).slice(0, 8).map((x: string) => x.toUpperCase()),
+    message: typeof j.message === 'string' && j.message ? str(j.message, 400) : null, mine: typeof j.mine === 'number' ? Math.max(0, Math.min(7, Math.trunc(j.mine))) : null }
+}
+export async function readSambaRoles(): Promise<SambaRoles | null> {
+  try {
+    const st = await fs.stat(cfg().sambaRolesFile)
+    if (!st.isFile() || st.size > 64 * 1024) return null
+    return parseSambaRoles(await fs.readFile(cfg().sambaRolesFile, 'utf8'))
   } catch { return null }
 }
 export async function readSambaSysvol(): Promise<SambaSysvolResult | null> {

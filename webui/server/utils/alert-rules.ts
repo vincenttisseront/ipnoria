@@ -47,7 +47,7 @@ export const RULES: Record<string, Severity> = {
   'pki.no_recovery_key': 'warning', 'pki.backup_disabled': 'warning', 'pki.bundle_missing': 'warning',
   'pki.update_available': 'info', 'pki.update_pending': 'warning', 'pki.update_failed': 'warning',
   'ipam.subnet_full': 'warning', 'ipam.ghosts': 'info', 'ipam.unknown_hosts': 'warning', 'ipam.mac_changed': 'warning',
-  'samba.replication_failing': 'warning', 'samba.time_unsigned': 'warning', 'samba.sysvol_conflict': 'warning', 'samba.sysvol_failing': 'warning',
+  'samba.replication_failing': 'warning', 'samba.time_unsigned': 'warning', 'samba.sysvol_conflict': 'warning', 'samba.sysvol_failing': 'warning', 'samba.roles_stuck': 'warning',
   'samba.status_stale': 'warning', 'samba.cve': 'critical',
 }
 export const RULE_IDS = Object.keys(RULES)
@@ -230,6 +230,9 @@ export function evaluate(s: Snapshot, th: Thresholds, memory: Memory): { finding
     const v = sb.sysvol
     if (v?.state === 'conflict') out.push(f('samba.sysvol_conflict', 'warning', node, dc, { count: v.count }))
     else if (v?.state === 'error' && s.now - v.at < 3600) out.push(f('samba.sysvol_failing', 'warning', node, dc, { message: v.message.slice(0, 120) }))
+    // B3c : le suivi des rôles est en marche mais ne peut pas finir (SYSVOL non à jour chez le détenteur, détenteur muet, transfert refusé)
+    const ro = sb.roles
+    if (ro && ['blocked', 'holder_down', 'error'].includes(ro.state) && s.now - ro.at < 3600) out.push(f('samba.roles_stuck', 'warning', node, dc, { state: ro.state, waiting: ro.waiting, message: (ro.message || ro.state).slice(0, 120) }))
   }
 
   // un seul constat par clé (la première occurrence gagne)
