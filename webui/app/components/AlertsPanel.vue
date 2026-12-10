@@ -4,7 +4,25 @@
 const { t } = useT(); const api = useApi(); const toast = useToast(); const { ask } = useConfirm()
 const data = ref<any>(null), conf = ref<any>(null), loadError = ref(false), dirty = ref(false)
 const lang = useCookie<string>('ddi_lang')
-async function load() { try { data.value = await api.call('GET', '/alerts', undefined, { silent: true }); loadError.value = false } catch { loadError.value = true } }
+async function load() { try { data.value = await api.call('GET', '/alerts', undefined, { silent: true }); loadError.value = false } catch { loadError.value = true }; await loadMacs() }
+// ---- « MAC différente de l'IPAM » : le détail et les actions sont sous l'alerte, sans changer de page
+const macs = ref<any[]>([]), macBusy = ref('')
+const hasMacAlert = computed(() => (data.value?.active ?? []).some((a: any) => a.rule === 'ipam.mac_changed'))
+async function loadMacs() { if (!hasMacAlert.value) { macs.value = []; return }; try { macs.value = (await api.call<any>('GET', '/discovery/mac-changed', undefined, { silent: true })).hosts } catch { macs.value = [] } }
+async function resolveMacs(action: 'adopt' | 'keep', list: any[]) {
+  if (macBusy.value || !list.length) return
+  const one = list.length === 1 ? list[0].ip : `${list.length}`
+  if (action === 'adopt' && !(await ask(t('alerts.mac.adopt_title', { n: list.length }), t('alerts.mac.adopt_msg', { who: one }), false))) return
+  macBusy.value = action + one
+  try {
+    await api.call('POST', '/discovery/mac-changed/resolve', { action, ips: list.map((h) => h.ip) })
+    toast.add({ title: t(`alerts.mac.done_${action}`, { n: list.length }), color: 'success' })
+    if (runsHere.value) { try { await api.call('POST', '/alerts/evaluate', {}) } catch { /* le moteur repasse seul */ } }
+    await load()
+  }
+  catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error' }) }
+  finally { macBusy.value = '' }
+}
 async function loadConf() { conf.value = await api.call('GET', '/alerts/config', undefined, { silent: true }); fillForm(); await nextTick(); dirty.value = false }
 let poll: ReturnType<typeof setInterval> | undefined
 onMounted(() => { void load(); loadConf().catch(() => {}); poll = setInterval(load, 15000) })
@@ -152,6 +170,27 @@ const promExample = computed(() => `scrape_configs:\n  - job_name: ddibuntu\n   
           <UButton v-if="remoteNodeIp(a)" size="xs" color="primary" variant="soft" icon="i-lucide-external-link" :label="t('alerts.handle_on_node', { node: a.node })" @click="openConsole(remoteNodeIp(a)!)" />
           <UButton v-else-if="actionFor(a)" size="xs" color="primary" variant="soft" icon="i-lucide-arrow-right" :label="t('alerts.handle')" :to="actionFor(a)!" />
           <UButton v-if="!a.silenced" size="xs" color="neutral" variant="outline" icon="i-lucide-bell-off" :label="t('alerts.silence')" @click="openSilence(a)" />
+          <section v-if="a.rule === 'ipam.mac_changed'" class="w-full rounded-md border border-default p-3 text-sm" data-testid="mac-detail">
+            <p class="text-xs text-muted mb-2">{{ t('alerts.mac.hint') }}</p>
+            <p v-if="!macs.length" class="text-xs text-muted">{{ t('alerts.mac.none') }}</p>
+            <template v-else>
+              <div class="flex flex-wrap items-center gap-2 mb-2">
+                <UButton size="xs" color="primary" variant="soft" icon="i-lucide-check-check" :label="t('alerts.mac.adopt_all')" :loading="macBusy === 'adopt' + macs.length" :disabled="!!macBusy" @click="resolveMacs('adopt', macs)" />
+                <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-shield-check" :label="t('alerts.mac.keep_all')" :loading="macBusy === 'keep' + macs.length" :disabled="!!macBusy" @click="resolveMacs('keep', macs)" />
+                <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-radar" :label="t('alerts.mac.open')" to="/ipam#discovery" />
+              </div>
+              <div class="overflow-x-auto"><table class="w-full text-xs">
+                <thead><tr class="text-left text-muted"><th class="p-1 font-normal">{{ t('alerts.mac.col_ip') }}</th><th class="p-1 font-normal">{{ t('alerts.mac.col_name') }}</th><th class="p-1 font-normal">{{ t('alerts.mac.col_ipam') }}</th><th class="p-1 font-normal">{{ t('alerts.mac.col_seen') }}</th><th class="p-1" /></tr></thead>
+                <tbody><tr v-for="h in macs" :key="h.ip" class="border-t border-default" :data-ip="h.ip">
+                  <td class="p-1 font-mono">{{ h.ip }}</td><td class="p-1">{{ h.hostname ?? '—' }}</td>
+                  <td class="p-1 font-mono">{{ h.ipamMac }}</td><td class="p-1 font-mono text-warning">{{ h.seenMac }}</td>
+                  <td class="p-1 text-right whitespace-nowrap">
+                    <UButton size="xs" color="primary" variant="soft" :label="t('alerts.mac.adopt')" :loading="macBusy === 'adopt' + h.ip" :disabled="!!macBusy" @click="resolveMacs('adopt', [h])" />
+                    <UButton size="xs" color="neutral" variant="outline" class="ml-1" :label="t('alerts.mac.keep')" :loading="macBusy === 'keep' + h.ip" :disabled="!!macBusy" @click="resolveMacs('keep', [h])" />
+                  </td></tr></tbody>
+              </table></div>
+            </template>
+          </section>
         </li>
       </ul>
     </UCard>

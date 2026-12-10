@@ -9,7 +9,7 @@ import { DiscoveryError, PORT_PRESETS, classify, discoverHosts, enumerateTargets
 import type { Job, KnownAddr } from '../utils/discovery'
 import { preImportSnapshot, record } from './importer'
 import { leaseMap } from '../utils/leasemap'
-import { ScheduleBody, viaDhcp, getFound, getLastRun, getSchedule, runScheduled, scheduleRunning } from '../utils/discovery-schedule'
+import { ScheduleBody, viaDhcp, getFound, getLastRun, getMacChanges, getSchedule, runScheduled, scheduleRunning } from '../utils/discovery-schedule'
 
 route('GET', '/discovery/capabilities', 'operator', async () => ({ icmp: await pingWorks(), maxTargets: 4096, presets: PORT_PRESETS }))
 
@@ -98,6 +98,34 @@ route('POST', '/discovery/found/import', 'operator', async (c) => {
   const last = await getLastRun(); if (last) await setSetting('discovery_schedule_last', { ...last, unknown: left.length })
   await record(c, 'discovery', undefined, out, snapshotId)
   await audit(c, 'discovery_import', 'discovery', undefined, out)
+  return out
+})
+
+// ---- Adresses qui répondent avec une MAC différente de l'IPAM (découverte planifiée) : voir, adopter la nouvelle MAC ou garder celle de l'IPAM
+route('GET', '/discovery/mac-changed', 'operator', async () => {
+  const f = await getMacChanges()
+  const ips = f.hosts.map((h) => h.ip)
+  // l'IPAM a pu changer depuis le dernier passage : on ne montre que ce qui diffère encore
+  const cur = ips.length ? new Map((await query<any>('select host(ip) as ip, mac::text as mac, hostname from addresses where host(ip) = any($1)', [ips])).map((r) => [r.ip, r])) : new Map<string, any>()
+  const subs = new Map((await query<any>('select id, text(cidr) as cidr, name from subnets where id = any($1)', [[...new Set(f.hosts.map((h) => h.subnetId))]])).map((r) => [r.id, r]))
+  const hosts = f.hosts.filter((h) => { const c = cur.get(h.ip); return c?.mac && normMac(c.mac) !== h.seenMac })
+    .map((h) => ({ ...h, ipamMac: normMac(cur.get(h.ip).mac), hostname: cur.get(h.ip).hostname ?? h.hostname, subnet: subs.get(h.subnetId)?.cidr ?? null }))
+  return { at: f.at || null, hosts }
+})
+route('POST', '/discovery/mac-changed/resolve', 'operator', async (c) => {
+  const b = await c.body(z.object({ action: z.enum(['adopt', 'keep']), ips: z.array(z.string().max(45)).min(1).max(200) }).strict())
+  const f = await getMacChanges(), pick = new Set(b.ips), todo = f.hosts.filter((h) => pick.has(h.ip))
+  if (!todo.length) fail(404, 'not_found')
+  const out = { action: b.action, count: todo.length, snapshotId: null as number | null }
+  if (b.action === 'adopt') {
+    out.snapshotId = await preImportSnapshot(c, `avant adoption de la MAC vue par la découverte (${todo.length} adresse(s))`)
+    await tx(async (cl) => { for (const h of todo) await cl.query('update addresses set mac = $3::macaddr where subnet_id = $1 and host(ip) = $2', [h.subnetId, h.ip, h.seenMac]) })
+  }
+  // la liste et le compteur de l'alerte reflètent aussitôt ce qui reste à traiter
+  const left = f.hosts.filter((h) => !pick.has(h.ip))
+  await setSetting('discovery_macchanged', { at: f.at, hosts: left })
+  const last = await getLastRun(); if (last) await setSetting('discovery_schedule_last', { ...last, macChanged: left.length })
+  await audit(c, b.action === 'adopt' ? 'discovery_mac_adopt' : 'discovery_mac_keep', 'discovery', undefined, { ips: todo.map((h) => h.ip).slice(0, 20), ...out })
   return out
 })
 
