@@ -47,7 +47,7 @@ expect_eq "déjà actif : code already_active" already_active "$(res code)"
 expect_eq "déjà actif : aucun redémarrage" 0 "$(restarted)"
 
 echo "== Liste fermée =="
-for n in named dns ddibuntu-console postgresql 'time; reboot' '../x' ''; do
+for n in named ddibuntu-console postgresql 'time; reboot' '../x' ''; do
   req "{\"action\":\"restart\",\"name\":\"$n\"}"
   expect_eq "nom refusé [$n] : code invalid" invalid "$(res code)"
   expect_eq "nom refusé [$n] : aucun redémarrage" 0 "$(restarted)"

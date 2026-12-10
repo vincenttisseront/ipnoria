@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { t } = useT()
+const { t, lang } = useT()
 const { isAdmin } = useRole()
 const { dateTime, time } = useFmt()
 // non bloquant : la page s'affiche aussitôt (indicateur d'attente), les données arrivent ensuite
@@ -83,6 +83,25 @@ async function restartService(x: any) {
   catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error' }) }
   finally { restarting.value = null }
 }
+// ---- journal des actions sur les services de CE nœud (manuelles et automatiques) + relance automatique
+const svcLog = ref<{ events: any[]; auto: boolean; stuck: boolean } | null>(null)
+const autoBusy = ref(false)
+async function loadSvcLog() { if (!isAdmin.value) return; try { svcLog.value = await api.call('GET', '/system/services/events') } catch { /* journal facultatif */ } }
+onMounted(loadSvcLog)
+watch(() => node.value?.restart?.result?.at, loadSvcLog)
+const evTime = (at: number) => new Date(at * 1000).toLocaleString(lang.value === 'en' ? 'en-GB' : 'fr-FR', { dateStyle: 'short', timeStyle: 'medium' })
+const evText = (e: any) => { const k = `dash.svc.ev.${e.source}.${e.code}`; const v = t(k, { name: svcName(e.name) }); return v === k ? t(`dash.svc.ev.other`, { name: svcName(e.name), code: e.code }) : v }
+async function setAuto(on: boolean) {
+  if (autoBusy.value) return
+  autoBusy.value = true
+  try {
+    await api.call('PUT', '/system/services/auto', { enabled: on })
+    for (let i = 0; i < 15; i++) { await sleep(1000); await loadSvcLog(); if (svcLog.value?.auto === on) break }
+    toast.add({ title: t(on ? 'dash.svc.auto_on' : 'dash.svc.auto_off'), color: 'success' })
+  }
+  catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error' }); await loadSvcLog() }
+  finally { autoBusy.value = false }
+}
 const certName = (n: string) => { const k = `dash.cert.${n}`; const v = t(k); return v === k ? n : v }
 const bytes = (n: number | null | undefined) => (n == null ? '—' : n < 1048576 ? `${Math.round(n / 1024)} Kio` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} Mio` : `${(n / 1073741824).toFixed(2)} Gio`)
 const quorumOk = computed(() => cl.value?.quorum?.hasQuorum === true)
@@ -137,6 +156,22 @@ const quorumOk = computed(() => cl.value?.quorum?.hasQuorum === true)
             <li v-for="c in node.certs" :key="c.name" class="flex items-center gap-2"><UIcon name="i-lucide-badge-check" class="size-3.5 shrink-0" :class="c.days <= 7 ? 'text-error' : c.days <= 30 ? 'text-warning' : 'text-muted'" />
               <span class="flex-1">{{ t('dash.cert', { name: certName(c.name) }) }}</span><span :class="c.days <= 7 ? 'text-error' : c.days <= 30 ? 'text-warning' : 'text-muted'">{{ c.days < 0 ? t('dash.cert_expired') : t('dash.cert_days', { d: c.days }) }}</span></li>
           </ul>
+          <section v-if="isAdmin && svcLog" class="mt-3 pt-2 border-t border-default text-xs" data-testid="svc-log">
+            <div class="flex items-center gap-2 mb-1">
+              <span class="flex-1 font-medium">{{ t('dash.svc.log') }}</span>
+              <UIcon v-if="autoBusy" name="i-lucide-loader-circle" class="size-3.5 animate-spin text-muted" />
+              <USwitch size="xs" :model-value="svcLog.auto" :disabled="autoBusy" :label="t('dash.svc.auto')" data-testid="svc-auto" @update:model-value="setAuto" />
+            </div>
+            <p class="text-muted mb-1">{{ t('dash.svc.auto_hint') }}</p>
+            <p v-if="svcLog.stuck" class="text-warning flex items-center gap-1 mb-1" role="alert" data-testid="svc-stuck"><UIcon name="i-lucide-triangle-alert" class="size-3.5 shrink-0" />{{ t('dash.svc.stuck') }}</p>
+            <p v-if="!svcLog.events.length" class="text-muted">{{ t('dash.svc.log_empty') }}</p>
+            <ul v-else class="flex flex-col gap-1">
+              <li v-for="(e, i) in svcLog.events.slice(0, 6)" :key="i" :data-code="e.code">
+                <span class="text-muted font-mono">{{ evTime(e.at) }}</span> <span :class="e.code === 'restarted' || e.code.startsWith('saved') ? '' : 'text-warning'">{{ evText(e) }}</span>
+                <pre v-if="e.detail?.length" class="mt-0.5 whitespace-pre-wrap break-words font-mono text-muted">{{ e.detail.join('\n') }}</pre>
+              </li>
+            </ul>
+          </section>
         </template>
         <p v-else class="text-sm text-muted flex items-center gap-2"><UIcon name="i-lucide-loader-circle" class="size-4 animate-spin" />{{ t('dash.services.collecting') }}</p>
       </UCard>

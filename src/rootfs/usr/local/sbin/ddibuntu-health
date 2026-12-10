@@ -10,6 +10,7 @@ RUNDIR="$ROOT/run/ddibuntu"
 SYSTEMCTL="${DDI_SYSTEMCTL:-systemctl}"
 DF="${DDI_DF:-df}"
 CLCMD="${DDI_CLUSTER_CMD:-/usr/local/sbin/ddibuntu-cluster}"
+SVCCMD="${DDI_SERVICE_CMD:-/usr/local/sbin/ddibuntu-service}"
 CLCONF="$ROOT/etc/ddibuntu-cluster/cluster.conf"
 PKI="$ROOT/etc/ddibuntu-cluster/pki"
 TLS="${DDI_TLS_DIR:-$ROOT/etc/ddibuntu/tls}"
@@ -173,7 +174,7 @@ publish() {
   return 0
 }
 case "${1:-run}" in
-  run) publish ;;
+  run) publish; [ -x "$SVCCMD" ] && "$SVCCMD" watchdog >/dev/null 2>&1 || true ;;   # veille : relance un service de la liste resté arrêté
   show) printf '%s\n' "$json" ;;
   *) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
