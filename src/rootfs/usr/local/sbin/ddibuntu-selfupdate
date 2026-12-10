@@ -528,6 +528,11 @@ cmd_apply() {
   # unités « demande de la console » ajoutées après l'installation initiale (ex. création de cluster) : activées aussi sur les nœuds mis à jour
   svc enable ddibuntu-cluster-setup.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-service-request.path ddibuntu-backup-request.path ddibuntu-reload.path ddibuntu-health.timer ddibuntu-backup.timer ddibuntu-radius-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer >/dev/null 2>&1 || true
   svc start ddibuntu-cluster-setup.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-service-request.path ddibuntu-backup-request.path ddibuntu-reload.path ddibuntu-health.timer ddibuntu-backup.timer ddibuntu-radius-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer >/dev/null 2>&1 || true
+  # toute unité « .path » livrée par cette version est activée, même si la liste ci-dessus (celle de l'ancienne version installée) ne la connaît pas
+  local pu; for pu in "$DDI_ROOT"/etc/systemd/system/ddibuntu-*.path; do
+    [ -e "$pu" ] || continue
+    svc enable "${pu##*/}" >/dev/null 2>&1 || true; svc start "${pu##*/}" >/dev/null 2>&1 || true
+  done
   st state=restarting "message=Redémarrage de la console"
   svc start ddibuntu-console.service
   local ok=0

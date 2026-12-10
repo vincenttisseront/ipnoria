@@ -3,7 +3,7 @@
 import { z } from 'zod'
 import { audit, fail, route } from '../utils/router'
 import { readLocalHealth } from '../utils/health'
-import { canRestart, depositServiceRequest, isRestartable, serviceRequestPending } from '../utils/services'
+import { canRestart, depositAutoRequest, depositServiceRequest, isRestartable, pendingAge, readAutoRestart, readServiceEvents, serviceRequestPending } from '../utils/services'
 
 route('POST', '/system/services/restart', 'admin', async (c) => {
   const b = await c.body(z.object({ name: z.string().trim().min(1).max(32) }).strict())
@@ -15,6 +15,19 @@ route('POST', '/system/services/restart', 'admin', async (c) => {
   const r = await depositServiceRequest(b.name)
   await audit(c, 'service.restart', 'service', b.name, { state: sv.state })
   return { accepted: true, requestedAt: r.requestedAt }
+})
+
+// Journal des actions (manuelles et automatiques) de CE nœud, avec la cause donnée par systemd ; « stuck » : une demande n'est pas reprise par root.
+route('GET', '/system/services/events', 'admin', async () => {
+  const age = await pendingAge()
+  return { events: await readServiceEvents(), auto: await readAutoRestart(), stuck: age !== null && age > 60 }
+})
+route('PUT', '/system/services/auto', 'admin', async (c) => {
+  const b = await c.body(z.object({ enabled: z.boolean() }).strict())
+  if (await serviceRequestPending()) fail(409, 'request_pending')
+  await depositAutoRequest(b.enabled)
+  await audit(c, 'service.auto', 'service', 'auto', { enabled: b.enabled })
+  return { accepted: true, enabled: b.enabled }
 })
 
 export const registered = true

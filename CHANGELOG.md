@@ -1,5 +1,12 @@
 # Journal des modifications
 
+## 0.27.4 — « Le redémarrage d'un service laisse enfin des traces »
+
+- **Correctif : le bouton « Redémarrer » n'avait aucun effet après la mise à jour vers 0.27.3.** La mise à jour est exécutée par l'ancien `ddibuntu-selfupdate`, qui ne connaissait pas la nouvelle unité `ddibuntu-service-request.path` : elle n'était ni activée ni démarrée, et la demande restait sans réponse. Désormais le contrôle de santé (une fois par minute) la réactive seul et traite la demande en attente, et la mise à jour active toute unité `.path` livrée.
+- **Journal des services (tableau de bord, administrateurs).** Chaque redémarrage, manuel ou automatique, est consigné avec la date, le résultat et les dernières lignes du journal de l'unité quand il échoue : on voit enfin pourquoi un service ne repart pas. Une demande que root ne reprend pas au bout d'une minute est signalée avec la commande à lancer.
+- **Relance automatique des services.** L'heure (`chrony` / `systemd-timesyncd`), l'adresse de service (`keepalived`), le DNS (`named`) et le DHCP (`kea`) arrêtés trois contrôles de suite (environ 3 minutes) sont relancés, jamais un service actif, trois fois par heure au plus et à 5 minutes d'écart ; au-delà, l'alerte « service en défaut » reste ouverte. Base de données, etcd, Patroni, console, pare-feu et Samba ne sont jamais relancés seuls. Un interrupteur « Relance automatique » (activée par défaut) se trouve dans le journal ; le réglage est propre à chaque nœud (`/etc/ddibuntu/service-watchdog.conf`).
+- Le DNS et le DHCP arrêtés peuvent aussi être redémarrés à la main depuis le tableau de bord.
+
 ## 0.27.3 — « Voir et relancer un service en défaut »
 
 - **Tableau de bord : redémarrer un service arrêté.** Un service de l'heure (`chrony`) ou de l'adresse de service (`keepalived`) arrêté ou en échec affiche un bouton « Redémarrer » (administrateurs). Une fenêtre demande confirmation, un indicateur d'attente suit le redémarrage, puis un message donne le résultat. Seuls les services non critiques de cette liste fermée sont proposés ; un service déjà actif n'est jamais redémarré ; l'action est inscrite au journal d'audit. Elle est revalidée par root (`ddibuntu-service`) : la console ne touche à aucune unité systemd.

@@ -1,8 +1,10 @@
 #!/bin/bash
-# ddibuntu-service — redémarrage, sur demande de la console, d'un service de supervision de CE nœud.
-# La console (sans privilège) dépose {"action":"restart","name":"time"} ; root revalide tout ici : le nom est cherché dans une liste fermée,
-# l'unité systemd ne vient jamais de la demande, et un service déjà actif n'est pas touché (pas de coupure inutile).
-# Le résultat (code, jamais de texte libre) est publié dans /run/ddibuntu/service-result.json ; la console le traduit.
+# ddibuntu-service — services de supervision de CE nœud : redémarrage sur demande de la console, et relance automatique (veille).
+#   request    traite la demande déposée par la console (.service-request) :
+#              {"action":"restart","name":…} ou {"action":"auto","enabled":true|false}
+#   watchdog   appelé chaque minute par ddibuntu-health : relance un service de la liste resté arrêté (si la relance automatique est activée)
+# Liste fermée (time, keepalived, dns, dhcp) ; l'unité systemd ne vient jamais d'une demande, un service déjà actif n'est jamais touché.
+# Chaque action est consignée dans /run/ddibuntu/service-events.json (affiché par la console) avec les dernières lignes du journal de l'unité.
 set -euo pipefail
 
 DDI_LIBDIR="${DDI_LIBDIR:-/usr/local/lib/ddibuntu}"
@@ -12,34 +14,64 @@ DDI_LIBDIR="${DDI_LIBDIR:-/usr/local/lib/ddibuntu}"
 GEN="${DDI_GENERATED_DIR:-/var/lib/ddibuntu/generated}"
 RUN="${DDI_RUN_DIR:-/run/ddibuntu}"
 SYSTEMCTL="${DDI_SYSTEMCTL:-systemctl}"
+JOURNALCTL="${DDI_JOURNALCTL:-journalctl}"
 WAIT_SECONDS="${DDI_SERVICE_WAIT:-10}"
+CONF="${DDI_SERVICE_WATCHDOG_CONF:-${DDI_CONFDIR:-/etc/ddibuntu}/service-watchdog.conf}"
+WD="$RUN/watchdog"                                # compteurs de la veille : en mémoire (/run), remis à zéro au redémarrage du nœud
+AFTER="${DDI_WATCHDOG_AFTER:-3}"                  # contrôles consécutifs (un par minute) avant la première relance
+MAX_PER_HOUR="${DDI_WATCHDOG_MAX:-3}"             # au-delà, la veille n'insiste plus : l'alerte « service en défaut » reste ouverte
+SPACING="${DDI_WATCHDOG_SPACING:-300}"            # secondes minimum entre deux relances d'un même service
+NAMES="time keepalived dns dhcp"
 
 usage() {
   cat <<'USAGE'
-Usage : ddibuntu-service request
-  request   traite la demande déposée par la console (.service-request) : redémarrer un service arrêté
-            de la liste fermée (time, keepalived). Un service déjà actif n'est jamais redémarré.
+Usage : ddibuntu-service <commande>
+  request    traite la demande déposée par la console (.service-request) : redémarrer un service arrêté de la liste fermée
+             (time, keepalived, dns, dhcp), ou activer / couper la relance automatique
+  watchdog   relance un service de la liste resté arrêté trois contrôles de suite (trois fois par heure au plus, espacées de 5 minutes)
 USAGE
 }
 
-publish_result() {   # $1 = nom, $2 = ok (true|false), $3 = code
+publish_json() {   # $1 = nom de fichier, $2 = JSON
   install -d -m 0755 "$RUN" 2>/dev/null || return 0
   local t; t="$(mktemp "$RUN/.service.XXXXXX")" || return 0
-  N="$1" O="$2" C="$3" python3 -c 'import json,os,time; print(json.dumps({"at": int(time.time()), "action": "restart", "name": os.environ["N"], "ok": os.environ["O"] == "true", "code": os.environ["C"]}))' > "$t"
-  chmod 0644 "$t"; mv -f "$t" "$RUN/service-result.json"
+  printf '%s\n' "$2" > "$t"; chmod 0644 "$t"; mv -f "$t" "$RUN/$1"
+}
+publish_result() {   # $1 = nom, $2 = ok (true|false), $3 = code
+  publish_json service-result.json "$(N="$1" O="$2" C="$3" python3 -c 'import json,os,time; print(json.dumps({"at": int(time.time()), "action": "restart", "name": os.environ["N"], "ok": os.environ["O"] == "true", "code": os.environ["C"]}))')"
+}
+
+# Journal des actions : les 30 dernières des dernières 48 h ; « detail » = fin du journal de l'unité, nettoyée (texte brut, 3 lignes de 160 caractères au plus)
+record_event() {   # $1 = source (manual|auto|config), $2 = nom, $3 = code, $4 = unité (facultative)
+  local detail=""
+  if [ -n "${4:-}" ] && [ "$3" != restarted ] && [ "$3" != saved ]; then
+    detail="$(timeout 5 "$JOURNALCTL" -u "$4" -n 3 --no-pager -o cat 2>/dev/null || true)"
+  fi
+  F="$RUN/service-events.json" S="$1" N="$2" C="$3" D="$detail" python3 - <<'PY' 2>/dev/null || true
+import json, os, re, tempfile, time
+f = os.environ["F"]; now = int(time.time())
+try: ev = json.load(open(f))
+except Exception: ev = []
+ev = [e for e in ev if isinstance(e, dict) and isinstance(e.get("at"), int) and e["at"] >= now - 172800] if isinstance(ev, list) else []
+lines = [re.sub(r"[^\x20-\x7e -￿]", "", l)[:160] for l in os.environ["D"].splitlines()[-3:]]
+ev.append({"at": now, "source": os.environ["S"], "name": os.environ["N"], "code": os.environ["C"], "detail": [l for l in lines if l.strip()]})
+d = os.path.dirname(f); os.makedirs(d, exist_ok=True)
+fd, t = tempfile.mkstemp(dir=d, prefix=".service."); os.write(fd, (json.dumps(ev[-30:], ensure_ascii=False, separators=(",", ":")) + "\n").encode()); os.close(fd)
+os.chmod(t, 0o644); os.replace(t, f)
+PY
 }
 
 load_state() {   # $1 = unité : absent | active | autre état
   local ls st
-  ls="$("$SYSTEMCTL" show -p LoadState --value -- "$1" 2>/dev/null | head -n1)" || ls=""
+  ls="$("$SYSTEMCTL" show -p LoadState --value -- "$1" 2>/dev/null | head -n1 || true)"
   if [ "$ls" = not-found ] || [ -z "$ls" ]; then echo absent; return; fi
-  st="$("$SYSTEMCTL" is-active -- "$1" 2>/dev/null | head -n1)" || st=""
+  st="$("$SYSTEMCTL" is-active -- "$1" 2>/dev/null | head -n1 || true)"   # is-active sort en erreur pour tout état autre qu'actif : on lit le texte
   [[ "$st" =~ ^[a-z-]{3,20}$ ]] || st=unknown
   echo "$st"
 }
 unit_enabled() { [ "$("$SYSTEMCTL" is-enabled -- "$1" 2>/dev/null | head -n1)" = enabled ]; }
 
-# Liste fermée : nom de supervision → unité de CE nœud (même choix que ddibuntu-health pour l'heure)
+# Liste fermée : nom de supervision → unité de CE nœud (mêmes choix que ddibuntu-health)
 unit_for() {
   local u
   case "$1" in
@@ -47,49 +79,128 @@ unit_for() {
             if [ "$(load_state "$u")" = active ] || unit_enabled "$u"; then echo "$u"; return 0; fi
           done; return 1 ;;
     keepalived) echo keepalived.service ;;
+    dns) echo named.service ;;
+    dhcp) echo kea-dhcp4-server.service ;;
     *) return 1 ;;
   esac
 }
 
+restart_unit() {   # $1 = unité ; code de résultat : restarted | failed
+  local _
+  if timeout 30 "$SYSTEMCTL" restart -- "$1" >/dev/null 2>&1; then
+    for _ in $(seq 1 "$WAIT_SECONDS"); do
+      if [ "$(load_state "$1")" = active ]; then echo restarted; return 0; fi
+      sleep 1
+    done
+  fi
+  echo failed
+}
+refresh_health() {   # photographie de santé aussitôt, pour que le tableau de bord reflète le nouvel état sans attendre le minuteur
+  "$SYSTEMCTL" start --no-block ddibuntu-health.service >/dev/null 2>&1 || true
+}
+
+auto_enabled() {   # activée par défaut ; coupée seulement par « AUTO_RESTART=off »
+  [ -f "$CONF" ] || return 0
+  [ "$(sed -n 's/^AUTO_RESTART="\{0,1\}\([a-z]*\)"\{0,1\}$/\1/p' "$CONF" | head -n1)" != off ]
+}
+set_auto() {   # $1 = on | off
+  install -d -m 0755 "$(dirname "$CONF")" 2>/dev/null || true
+  local t; t="$(mktemp "$CONF.XXXXXX")" || return 1
+  printf '# Relance automatique des services arrêtés (ddibuntu-service watchdog) : on | off\nAUTO_RESTART="%s"\n' "$1" > "$t"
+  chmod 0644 "$t"; mv -f "$t" "$CONF"
+}
+
+# ---- demande de la console
 service_request() {
-  local rq="$GEN/.service-request" raw="" name="" unit st code="invalid" ok=false
+  local rq="$GEN/.service-request" raw="" parsed action arg unit st code="invalid" ok=false
   [ -e "$rq" ] || [ -L "$rq" ] || return 0
   if [ -f "$rq" ] && [ ! -L "$rq" ]; then raw="$(head -c 2048 "$rq")"; fi
-  rm -f "$rq"
-  name="$(RAW="$raw" python3 - <<'PY' 2>/dev/null || true
+  rm -f -- "$rq"
+  parsed="$(RAW="$raw" python3 - <<'PY' 2>/dev/null || true
 import json, os
 try: d = json.loads(os.environ["RAW"])
 except Exception: raise SystemExit(0)
-if not isinstance(d, dict) or d.get("action") != "restart": raise SystemExit(0)
-n = d.get("name")
-if isinstance(n, str) and n in ("time", "keepalived"): print(n)
+if not isinstance(d, dict): raise SystemExit(0)
+if d.get("action") == "restart" and d.get("name") in ("time", "keepalived", "dns", "dhcp"): print("restart"); print(d["name"])
+elif d.get("action") == "auto" and isinstance(d.get("enabled"), bool): print("auto"); print("on" if d["enabled"] else "off")
 PY
 )"
-  if [ -z "$name" ]; then publish_result "invalid" false invalid; return 1; fi
-  if ! unit="$(unit_for "$name")"; then publish_result "$name" false absent; return 1; fi
+  action="$(sed -n 1p <<<"$parsed")"; arg="$(sed -n 2p <<<"$parsed")"
+  case "$action" in
+    auto)
+      if set_auto "$arg"; then
+        publish_result auto true saved; record_event config auto "saved-$arg"
+        ddi_log "relance automatique des services : $arg (demande de la console)"; return 0
+      fi
+      publish_result auto false failed; return 1 ;;
+    restart) ;;
+    *) publish_result invalid false invalid; record_event manual invalid invalid; return 1 ;;
+  esac
+  if ! unit="$(unit_for "$arg")"; then publish_result "$arg" false absent; record_event manual "$arg" absent; return 1; fi
   st="$(load_state "$unit")"
   if [ "$st" = absent ]; then code=absent
   elif [ "$st" = active ]; then code=already_active
   else
-    if "$SYSTEMCTL" restart -- "$unit" >/dev/null 2>&1; then
-      code=failed
-      for _ in $(seq 1 "$WAIT_SECONDS"); do
-        if [ "$(load_state "$unit")" = active ]; then code=restarted; ok=true; break; fi
-        sleep 1
-      done
-    else
-      code=failed
-    fi
-    ddi_log "service $name ($unit) : redémarrage demandé par la console, résultat $code"
-    # photographie de santé aussitôt, pour que le tableau de bord reflète le nouvel état sans attendre le minuteur
-    "$SYSTEMCTL" start --no-block ddibuntu-health.service >/dev/null 2>&1 || true
+    code="$(restart_unit "$unit")"; [ "$code" = restarted ] && ok=true
+    ddi_log "service $arg ($unit) : redémarrage demandé par la console, résultat $code"
+    refresh_health
   fi
-  publish_result "$name" "$ok" "$code"
+  record_event manual "$arg" "$code" "$unit"
+  publish_result "$arg" "$ok" "$code"
   [ "$ok" = true ]
+}
+
+# ---- veille : un service attendu et arrêté trois contrôles de suite est relancé, avec des limites
+# Auto-réparation : la mise à jour est exécutée par l'ancien ddibuntu-selfupdate, qui ne connaît pas les unités ajoutées par la nouvelle version.
+# Sans cette unité, aucune demande de la console n'est traitée : on l'active ici (le contrôle de santé, lui, vient de la nouvelle version).
+ensure_request_unit() {
+  local u=ddibuntu-service-request.path
+  [ "$(load_state "$u")" != absent ] || return 0
+  if [ "$("$SYSTEMCTL" is-enabled -- "$u" 2>/dev/null | head -n1 || true)" = enabled ] && [ "$(load_state "$u")" = active ]; then return 0; fi
+  "$SYSTEMCTL" enable -- "$u" >/dev/null 2>&1 || true
+  "$SYSTEMCTL" start -- "$u" >/dev/null 2>&1 || true
+  record_event config request "unit-repaired"
+  ddi_log "unité $u réactivée (demandes de la console)"
+  # une demande déposée entre-temps n'a pas été vue : traitée maintenant
+  [ ! -e "$GEN/.service-request" ] || service_request || true
+}
+
+watchdog() {
+  ensure_request_unit
+  if ! auto_enabled; then rm -rf -- "${WD:?}"; return 0; fi
+  mkdir -p "$WD"
+  local now n unit st cnt last tries kept line code
+  now="$(date +%s)"
+  for n in $NAMES; do
+    unit="$(unit_for "$n")" || { rm -f -- "${WD:?}/${n:?}.down"; continue; }
+    unit_enabled "$unit" || { rm -f -- "${WD:?}/${n:?}.down"; continue; }   # non attendu sur ce nœud (ou désactivé volontairement)
+    st="$(load_state "$unit")"
+    case "$st" in active|activating|reloading|deactivating|absent) rm -f -- "${WD:?}/${n:?}.down"; continue ;; esac
+    cnt=$(( $(cat "$WD/$n.down" 2>/dev/null || echo 0) + 1 )); echo "$cnt" > "$WD/$n.down"
+    [ "$cnt" -ge "$AFTER" ] || continue
+    # tentatives de la dernière heure : au plus MAX_PER_HOUR, espacées d'au moins SPACING secondes
+    kept=""; tries=0; last=0
+    if [ -f "$WD/$n.log" ]; then
+      while IFS= read -r line; do
+        [[ "$line" =~ ^[0-9]{9,12}$ ]] || continue
+        [ "$line" -ge $((now - 3600)) ] || continue
+        kept+="$line"$'\n'; tries=$((tries + 1)); last="$line"
+      done < "$WD/$n.log"
+    fi
+    printf '%s' "$kept" > "$WD/$n.log"
+    [ "$tries" -lt "$MAX_PER_HOUR" ] || continue
+    [ $((now - last)) -ge "$SPACING" ] || continue
+    echo "$now" >> "$WD/$n.log"
+    code="$(restart_unit "$unit")"
+    ddi_log "service $n ($unit) : arrêté depuis $cnt contrôles, relance automatique, résultat $code"
+    record_event auto "$n" "$code" "$unit"
+    refresh_health
+  done
 }
 
 case "${1:-}" in
   request) service_request ;;
+  watchdog) watchdog ;;
   -h|--help|help|"") usage ;;
   *) usage >&2; exit 2 ;;
 esac

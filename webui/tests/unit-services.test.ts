@@ -5,27 +5,27 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import fr from '../app/i18n/fr'
 import en from '../app/i18n/en'
-import { RESTARTABLE, canRestart, depositServiceRequest, isRestartable, readServiceResult, serviceRequestPending } from '../server/utils/services'
+import { RESTARTABLE, canRestart, depositAutoRequest, depositServiceRequest, isRestartable, pendingAge, readAutoRestart, readServiceEvents, readServiceResult, serviceRequestPending } from '../server/utils/services'
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 
 describe('services redémarrables', () => {
   it('liste fermée : l\'heure et l\'adresse de service, jamais un service critique', () => {
-    expect([...RESTARTABLE]).toEqual(['time', 'keepalived'])
-    for (const n of ['console', 'dns', 'dhcp', 'postgresql', 'patroni', 'etcd', 'firewall', 'samba', '', 'time; reboot', '../x']) expect(isRestartable(n)).toBe(false)
+    expect([...RESTARTABLE]).toEqual(['time', 'keepalived', 'dns', 'dhcp'])
+    for (const n of ['console', 'postgresql', 'patroni', 'etcd', 'firewall', 'samba', '', 'time; reboot', '../x']) expect(isRestartable(n)).toBe(false)
   })
   it('la même liste est revalidée par root (ddibuntu-service)', () => {
     const sh = read('../../src/rootfs/usr/local/sbin/ddibuntu-service')
-    expect(sh).toContain(`in ("time", "keepalived")`)
+    expect(sh).toContain(`in ("time", "keepalived", "dns", "dhcp")`)
     expect(sh).toContain('keepalived) echo keepalived.service')
-    expect(sh).not.toMatch(/ddibuntu-console|named|postgresql/)
+    expect(sh).not.toMatch(/ddibuntu-console|postgresql|etcd|patroni/)
   })
   it('proposé seulement pour un service attendu, arrêté ou en échec', () => {
     expect(canRestart({ name: 'time', state: 'inactive', expected: true })).toBe(true)
     expect(canRestart({ name: 'keepalived', state: 'failed', expected: true })).toBe(true)
     for (const state of ['active', 'activating', 'reloading', 'deactivating', 'absent']) expect(canRestart({ name: 'time', state, expected: true })).toBe(false)
     expect(canRestart({ name: 'time', state: 'inactive', expected: false })).toBe(false)   // non attendu sur ce nœud
-    expect(canRestart({ name: 'dns', state: 'failed', expected: true })).toBe(false)       // hors liste
+    expect(canRestart({ name: 'postgresql', state: 'failed', expected: true })).toBe(false)  // hors liste
   })
 })
 
@@ -54,6 +54,47 @@ describe('demande et résultat', () => {
     process.env.DDI_GENERATED_DIR = mkdtempSync(join(tmpdir(), 'ddi-svc-'))
     symlinkSync('/etc/hostname', join(process.env.DDI_GENERATED_DIR, '.service-request'))
     expect(await serviceRequestPending()).toBe(true)
+  })
+})
+
+describe('journal des actions et relance automatique', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ddi-svc-'))
+  afterEach(() => { delete process.env.DDI_GENERATED_DIR; delete process.env.DDI_SERVICE_EVENTS; delete process.env.DDI_SERVICE_AUTO_CONF })
+  it('lit le journal de root : valeurs assainies, plus récent d\'abord, 30 au plus', async () => {
+    process.env.DDI_SERVICE_EVENTS = join(dir, 'ev.json')
+    expect(await readServiceEvents()).toEqual([])
+    const ev = Array.from({ length: 40 }, (_, i) => ({ at: 1_800_000_000 + i, source: 'auto', name: 'dns', code: 'failed', detail: ['x'.repeat(500), 'b', 'c', 'd'] }))
+    writeFileSync(process.env.DDI_SERVICE_EVENTS, JSON.stringify([...ev, { at: 'x', source: 'auto' }, { at: 5, source: 'pirate', name: 'a', code: 'b' }, null]))
+    const r = await readServiceEvents()
+    expect(r).toHaveLength(30); expect(r[0]!.at).toBeGreaterThan(r[1]!.at)
+    expect(r[0]!.detail).toHaveLength(3); expect(r[0]!.detail[0]).toHaveLength(160)
+    writeFileSync(process.env.DDI_SERVICE_EVENTS, '{"pas":"une liste"}'); expect(await readServiceEvents()).toEqual([])
+  })
+  it('relance automatique : activée par défaut, coupée seulement par AUTO_RESTART=off', async () => {
+    process.env.DDI_SERVICE_AUTO_CONF = join(dir, 'wd.conf')
+    expect(await readAutoRestart()).toBe(true)
+    writeFileSync(process.env.DDI_SERVICE_AUTO_CONF, '# x\nAUTO_RESTART="off"\n'); expect(await readAutoRestart()).toBe(false)
+    writeFileSync(process.env.DDI_SERVICE_AUTO_CONF, 'AUTO_RESTART="on"\n'); expect(await readAutoRestart()).toBe(true)
+  })
+  it('dépose la demande de réglage ; une demande non reprise est signalée', async () => {
+    process.env.DDI_GENERATED_DIR = mkdtempSync(join(tmpdir(), 'ddi-svc-'))
+    expect(await pendingAge()).toBeNull()
+    await depositAutoRequest(false)
+    expect(JSON.parse(readFileSync(join(process.env.DDI_GENERATED_DIR, '.service-request'), 'utf8'))).toEqual({ action: 'auto', enabled: false })
+    expect(await pendingAge()).toBeLessThan(5)
+  })
+  it('routes réservées aux administrateurs, journalisées, admises sur un secondaire, corps strict', () => {
+    const h = read('../server/handlers/services.ts')
+    expect(h).toContain(`route('GET', '/system/services/events', 'admin'`)
+    expect(h).toContain(`route('PUT', '/system/services/auto', 'admin'`)
+    expect(h).toContain(`audit(c, 'service.auto'`)
+    expect(h).toContain('z.object({ enabled: z.boolean() }).strict()')
+    expect(read('../server/utils/router.ts')).toContain(`'/system/services/auto'`)
+  })
+  it('textes français et anglais, mêmes variables', () => {
+    const keys = ['dash.svc.log', 'dash.svc.auto', 'dash.svc.auto_hint', 'dash.svc.auto_on', 'dash.svc.auto_off', 'dash.svc.stuck', 'dash.svc.log_empty', 'dash.svc.ev.other', 'dash.svc.ev.config.saved-on', 'dash.svc.ev.config.saved-off',
+      ...['manual.restarted', 'manual.failed', 'manual.already_active', 'manual.absent', 'auto.restarted', 'auto.failed'].map((c) => `dash.svc.ev.${c}`)]
+    for (const k of keys) { expect(fr[k], `fr ${k}`).toBeTruthy(); expect(en[k], `en ${k}`).toBeTruthy(); expect([...fr[k]!.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort()).toEqual([...en[k]!.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort()) }
   })
 })
 

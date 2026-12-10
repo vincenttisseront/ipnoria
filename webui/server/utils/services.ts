@@ -4,8 +4,8 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { cfg } from './config'
 
-/** Liste fermée, identique à celle de ddibuntu-service : le service de l'heure et l'adresse de service (VRRP). Les services critiques n'y sont pas. */
-export const RESTARTABLE = ['time', 'keepalived'] as const
+/** Liste fermée, identique à celle de ddibuntu-service : l'heure, l'adresse de service (VRRP), le DNS et le DHCP. Base de données, etcd, Patroni et console n'y sont pas. */
+export const RESTARTABLE = ['time', 'keepalived', 'dns', 'dhcp'] as const
 export type RestartableService = (typeof RESTARTABLE)[number]
 export const isRestartable = (name: string): name is RestartableService => (RESTARTABLE as readonly string[]).includes(name)
 
@@ -31,4 +31,28 @@ export async function depositServiceRequest(name: RestartableService): Promise<{
   const requestedAt = Math.floor(Date.now() / 1000)
   await fs.writeFile(join(cfg().generatedDir, '.service-request'), JSON.stringify({ action: 'restart', name }) + '\n', { mode: 0o640 })
   return { requestedAt }
+}
+
+export interface ServiceEvent { at: number; source: 'manual' | 'auto' | 'config'; name: string; code: string; detail: string[] }
+/** Journal des actions sur les services (écrit par root) : valeurs assainies, 30 entrées au plus, la plus récente d'abord. */
+export async function readServiceEvents(): Promise<ServiceEvent[]> {
+  try {
+    const j = JSON.parse(await fs.readFile(cfg().serviceEventsFile, 'utf8'))
+    if (!Array.isArray(j)) return []
+    return j.filter((e) => e && typeof e.at === 'number' && ['manual', 'auto', 'config'].includes(e.source))
+      .map((e): ServiceEvent => ({ at: e.at, source: e.source, name: String(e.name ?? '').slice(0, 24), code: String(e.code ?? '').slice(0, 32),
+        detail: Array.isArray(e.detail) ? e.detail.slice(0, 3).map((l: unknown) => String(l).slice(0, 160)) : [] }))
+      .sort((a, b) => b.at - a.at).slice(0, 30)
+  } catch { return [] }
+}
+/** Âge (secondes) d'une demande que root n'a pas encore reprise ; null s'il n'y en a pas. Au-delà d'une minute, l'unité .path de root ne la traite pas. */
+export async function pendingAge(): Promise<number | null> {
+  try { const st = await fs.lstat(join(cfg().generatedDir, '.service-request')); return Math.max(0, Math.floor((Date.now() - st.mtimeMs) / 1000)) } catch { return null }
+}
+/** Relance automatique : activée tant que le fichier de root ne dit pas « AUTO_RESTART=off ». */
+export async function readAutoRestart(): Promise<boolean> {
+  try { return !/^AUTO_RESTART="?off"?$/m.test(await fs.readFile(cfg().serviceAutoConf, 'utf8')) } catch { return true }
+}
+export async function depositAutoRequest(enabled: boolean): Promise<void> {
+  await fs.writeFile(join(cfg().generatedDir, '.service-request'), JSON.stringify({ action: 'auto', enabled }) + '\n', { mode: 0o640 })
 }

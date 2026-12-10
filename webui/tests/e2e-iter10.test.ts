@@ -77,7 +77,7 @@ beforeAll(async () => {
 async function boot(interval: number) {
   srv = spawn('node', ['.output/server/index.mjs'], { env: { ...process.env, NODE_ENV: 'production', PORT: String(PORT), NITRO_HOST: '127.0.0.1', DDI_TEST_MODE: '1', DDI_COOKIE_SECURE: 'false', DDI_DATABASE_URL: DBURL,
     DDI_SECRET_KEY: 'cle-secrete-de-test-0123456789abcdefghij', DDI_SETUP_TOKEN: SETUP_TOKEN, DDI_PBKDF2_ITERATIONS: '2000', DDI_GENERATED_DIR: join(TMP, 'gen'), DDI_RELOAD_STATUS: join(TMP, 'rs'),
-    DDI_CLUSTER_STATUS: CL, DDI_HEALTH_STATUS: HL, DDI_SERVICE_RESULT: join(TMP, 'service-result.json'), DDI_BACKUP_STATUS: BK, DDI_BACKUP_RESULT: BR, DDI_BACKUP_RESTORE: join(TMP, 'bk-restore.json'),
+    DDI_CLUSTER_STATUS: CL, DDI_HEALTH_STATUS: HL, DDI_SERVICE_RESULT: join(TMP, 'service-result.json'), DDI_SERVICE_EVENTS: join(TMP, 'service-events.json'), DDI_SERVICE_AUTO_CONF: join(TMP, 'service-watchdog.conf'), DDI_BACKUP_STATUS: BK, DDI_BACKUP_RESULT: BR, DDI_BACKUP_RESTORE: join(TMP, 'bk-restore.json'),
     DDI_ALERT_INTERVAL_MS: String(interval), DDI_ALERT_RESOLVE_MISSES: '1' } })
   srv.stdout!.on('data', (d) => { srvLog += d }); srv.stderr!.on('data', (d) => { srvLog += d })
   await until(async () => (await fetch(BASE + '/api/health')).status === 200)
@@ -326,7 +326,7 @@ describe('tableau de bord', () => {
     writeFileSync(HL, JSON.stringify(hlth('solo', { cluster: null, role: 'standalone', services: [{ name: 'console', state: 'active', expected: true }, { name: 'dns', state: 'failed', expected: true }, { name: 'dhcp', state: 'inactive', expected: false }], certs: [{ name: 'console', notAfter: now() + 12 * 86400 + 3600 }] })))
     const d = (await viewer.get('/api/dashboard')).json
     expect(d.node).toMatchObject({ name: 'solo', stale: false, postgres: true, timeSynced: true })
-    expect(d.node.services).toEqual([{ name: 'console', state: 'active', expected: true, restartable: false }, { name: 'dns', state: 'failed', expected: true, restartable: false }, { name: 'dhcp', state: 'inactive', expected: false, restartable: false }])
+    expect(d.node.services).toEqual([{ name: 'console', state: 'active', expected: true, restartable: false }, { name: 'dns', state: 'failed', expected: true, restartable: true }, { name: 'dhcp', state: 'inactive', expected: false, restartable: false }])
     expect(d.node.certs).toEqual([{ name: 'console', days: 12 }]); expect(d.node.disks[0]).toMatchObject({ mount: '/', percent: 30 })
     await evaluate(); expect(await keys()).toEqual(['node.service_down|solo|dns', 'node.cert_expiry|solo|console'].sort())
     expect((await viewer.get('/api/dashboard')).json.alerts.top.map((a: any) => a.rule).sort()).toEqual(['node.cert_expiry', 'node.service_down'])
@@ -336,11 +336,11 @@ describe('tableau de bord', () => {
     const REQ = join(TMP, 'gen', '.service-request'), RES = join(TMP, 'service-result.json'), url = '/api/system/services/restart'
     writeFileSync(HL, JSON.stringify(hlth('solo', { cluster: null, role: 'standalone', services: [{ name: 'console', state: 'active', expected: true }, { name: 'dns', state: 'failed', expected: true }, { name: 'time', state: 'inactive', expected: true }, { name: 'keepalived', state: 'active', expected: true }] })))
     const d = (await admin.get('/api/dashboard')).json
-    expect(d.node.services.map((x: any) => [x.name, x.restartable])).toEqual([['console', false], ['dns', false], ['time', true], ['keepalived', false]])   // seuls « time » et « keepalived », et seulement arrêtés
+    expect(d.node.services.map((x: any) => [x.name, x.restartable])).toEqual([['console', false], ['dns', true], ['time', true], ['keepalived', false]])   // heure, adresse de service, DNS, DHCP, et seulement à l'arrêtés
     expect(d.node.restart).toEqual({ pending: false, result: null })
     expect((await viewer.post(url, { name: 'time' })).status).toBe(403)
     expect((await anon.post(url, { name: 'time' })).status).toBe(401)
-    code(await admin.post(url, { name: 'dns' }), 400, 'service_not_restartable')          // service critique : refusé même en échec
+    code(await admin.post(url, { name: 'postgresql' }), 400, 'service_not_restartable')   // base de données : refusée même en échec
     code(await admin.post(url, { name: 'time; reboot' }), 400, 'service_not_restartable')
     code(await admin.post(url, { name: 'keepalived' }), 409, 'service_running')           // actif : jamais redémarré
     expect((await admin.post(url, { name: 'time', unit: 'ddibuntu-console.service' })).status).toBe(400)   // l'unité ne vient jamais de la requête
@@ -355,6 +355,26 @@ describe('tableau de bord', () => {
     expect((await admin.get('/api/dashboard')).json.node.restart).toEqual({ pending: false, result: { at: ok.json.requestedAt, name: 'time', ok: true, code: 'restarted' } })
     writeFileSync(RES, JSON.stringify({ at: 1, name: 'time', ok: true, code: 'texte libre' })); expect((await admin.get('/api/dashboard')).json.node.restart.result).toBeNull()
     rmSync(RES); rmSync(HL)
+  })
+  it('journal des services et relance automatique : administrateur seulement, demande déposée pour root, valeurs assainies', async () => {
+    const EV = join(TMP, 'service-events.json'), CONF = join(TMP, 'service-watchdog.conf'), REQ = join(TMP, 'gen', '.service-request')
+    expect((await viewer.get('/api/system/services/events')).status).toBe(403)
+    expect((await anon.get('/api/system/services/events')).status).toBe(401)
+    let r = (await admin.get('/api/system/services/events')).json
+    expect(r).toEqual({ events: [], auto: true, stuck: false })
+    writeFileSync(EV, JSON.stringify([{ at: now() - 60, source: 'auto', name: 'dns', code: 'failed', detail: ['named: erreur de configuration'] }, { at: 'x', source: 'auto' }]))
+    writeFileSync(CONF, 'AUTO_RESTART="off"\n')
+    r = (await admin.get('/api/system/services/events')).json
+    expect(r.auto).toBe(false); expect(r.events).toHaveLength(1); expect(r.events[0]).toMatchObject({ source: 'auto', name: 'dns', code: 'failed', detail: ['named: erreur de configuration'] })
+    expect((await viewer.put('/api/system/services/auto', { enabled: true })).status).toBe(403)
+    expect((await admin.put('/api/system/services/auto', { enabled: 'oui' })).status).toBe(400)
+    expect((await admin.put('/api/system/services/auto', { enabled: true, unit: 'x' })).status).toBe(400)
+    const ok = await admin.put('/api/system/services/auto', { enabled: true })
+    expect([ok.status, ok.json.accepted]).toEqual([200, true])
+    expect(JSON.parse(readFileSync(REQ, 'utf8'))).toEqual({ action: 'auto', enabled: true })
+    code(await admin.put('/api/system/services/auto', { enabled: false }), 409, 'request_pending')
+    expect((await db.query(`select entity_id from audit_log where action = 'service.auto' order by id desc limit 1`)).rows[0]).toMatchObject({ entity_id: 'auto' })
+    rmSync(REQ); rmSync(EV); rmSync(CONF)
   })
   it('cluster, quorum, nœuds (santé de l’arbitre comprise), adresse de service', async () => {
     publish({ n2: { services: [{ name: 'dns', state: 'failed', expected: true }] } })
