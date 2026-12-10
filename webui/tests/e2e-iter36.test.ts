@@ -94,3 +94,38 @@ describe('hôtes découverts : liste puis import', () => {
     code(await oper.post('/api/discovery/found/import', { ips: ['10.77.0.10'] }), 404, 'not_found')
   })
 })
+
+describe('adresses avec une MAC différente : détail, adopter ou garder', () => {
+  let sid = 0
+  it('liste : seulement ce qui diffère encore dans l\'IPAM ; lecteur refusé', async () => {
+    code(await viewer.get('/api/discovery/mac-changed'), 403, 'forbidden')
+    expect((await oper.get('/api/discovery/mac-changed')).json).toEqual({ at: null, hosts: [] })
+    sid = (await admin.post('/api/ipam/subnets', { cidr: '10.78.0.0/24', name: 'MAC' })).json.id
+    for (const [ip, mac] of [['10.78.0.1', 'aa:aa:aa:00:00:01'], ['10.78.0.2', 'aa:aa:aa:00:00:02'], ['10.78.0.3', 'aa:aa:aa:00:00:33']] as const)
+      await db.query("insert into addresses (subnet_id, ip, status, mac, hostname) values ($1, $2, 'used', $3, $4)", [sid, ip, mac, 'h' + ip.slice(-1)])
+    await setJson('discovery_macchanged', { at: 1_700_000_000, hosts: [
+      { ip: '10.78.0.1', subnetId: sid, hostname: null, ipamMac: 'aa:aa:aa:00:00:01', seenMac: 'bb:bb:bb:00:00:01' },
+      { ip: '10.78.0.2', subnetId: sid, hostname: null, ipamMac: 'aa:aa:aa:00:00:02', seenMac: 'bb:bb:bb:00:00:02' },
+      { ip: '10.78.0.3', subnetId: sid, hostname: null, ipamMac: 'aa:aa:aa:00:00:03', seenMac: 'aa:aa:aa:00:00:33' }] })   // .3 : l'IPAM a déjà adopté la MAC vue
+    await setJson('discovery_schedule_last', { at: 1_700_000_000, ok: true, scanned: 254, alive: 3, known: 3, unknown: 0, macChanged: 3, unreachable: 0 })
+    const r = (await oper.get('/api/discovery/mac-changed')).json
+    expect(r.hosts.map((h: any) => h.ip)).toEqual(['10.78.0.1', '10.78.0.2'])
+    expect(r.hosts[0]).toMatchObject({ ipamMac: 'aa:aa:aa:00:00:01', seenMac: 'bb:bb:bb:00:00:01', hostname: 'h1', subnet: '10.78.0.0/24' })
+  })
+  it('adopter : point de restauration, MAC de l\'IPAM remplacée, liste et compteur d\'alerte mis à jour', async () => {
+    code(await viewer.post('/api/discovery/mac-changed/resolve', { action: 'adopt', ips: ['10.78.0.1'] }), 403, 'forbidden')
+    code(await oper.post('/api/discovery/mac-changed/resolve', { action: 'adopt', ips: ['10.99.9.9'] }), 404, 'not_found')
+    expect((await oper.post('/api/discovery/mac-changed/resolve', { action: 'supprimer', ips: ['10.78.0.1'] })).status).toBe(400)
+    const r = await oper.post('/api/discovery/mac-changed/resolve', { action: 'adopt', ips: ['10.78.0.1'] }); expect(r.status).toBe(200)
+    expect(r.json.snapshotId).toBeGreaterThan(0)
+    expect((await rows("select mac::text m from addresses where host(ip) = '10.78.0.1'"))[0]!.m).toBe('bb:bb:bb:00:00:01')
+    expect((await rows("select value->>'macChanged' n from settings where key = 'discovery_schedule_last'"))[0]!.n).toBe('2')
+    expect((await oper.get('/api/discovery/mac-changed')).json.hosts.map((h: any) => h.ip)).toEqual(['10.78.0.2'])
+  })
+  it('garder : l\'IPAM reste inchangée, l\'adresse sort de la liste', async () => {
+    const r = await oper.post('/api/discovery/mac-changed/resolve', { action: 'keep', ips: ['10.78.0.2'] }); expect(r.status).toBe(200)
+    expect((await rows("select mac::text m from addresses where host(ip) = '10.78.0.2'"))[0]!.m).toBe('aa:aa:aa:00:00:02')
+    expect((await oper.get('/api/discovery/mac-changed')).json.hosts).toEqual([])
+    expect((await rows("select count(*)::int n from audit_log where action in ('discovery_mac_adopt','discovery_mac_keep')"))[0]!.n).toBeGreaterThanOrEqual(2)
+  })
+})

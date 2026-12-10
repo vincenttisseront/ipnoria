@@ -1,5 +1,10 @@
 # Journal des modifications
 
+## 0.27.5 — « MAC différente : le détail et les actions sous l'alerte »
+
+- **L'alerte « adresse(s) avec une MAC différente de l'IPAM » montre tout de suite quoi faire.** Dans Système › Alertes, le détail s'affiche sous l'alerte : adresse, nom, MAC de l'IPAM et MAC vue par la découverte. Chaque ligne propose « Adopter la nouvelle MAC » (changement de matériel : l'IPAM est mise à jour après un instantané) ou « Garder celle de l'IPAM » (conflit d'adresse : rien ne change, l'alerte revient si le conflit persiste), avec « Tout adopter » / « Tout garder » et un lien vers la découverte. L'alerte se referme aussitôt quand il ne reste rien à traiter.
+- La découverte planifiée mémorise désormais ces adresses (200 au plus) ; routes `GET /discovery/mac-changed` et `POST /discovery/mac-changed/resolve` (opérateur), journalisées.
+
 ## 0.27.4 — « Le redémarrage d'un service laisse enfin des traces »
 
 - **Correctif : le bouton « Redémarrer » n'avait aucun effet après la mise à jour vers 0.27.3.** La mise à jour est exécutée par l'ancien `ddibuntu-selfupdate`, qui ne connaissait pas la nouvelle unité `ddibuntu-service-request.path` : elle n'était ni activée ni démarrée, et la demande restait sans réponse. Désormais le contrôle de santé (une fois par minute) la réactive seul et traite la demande en attente, et la mise à jour active toute unité `.path` livrée.
