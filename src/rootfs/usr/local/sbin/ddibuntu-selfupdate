@@ -521,13 +521,13 @@ cmd_apply() {
     svc restart kea-dhcp4-server >/dev/null 2>&1 || log "avertissement : kea-dhcp4-server n'a pas pu être redémarré"
   fi
   # unités « demande » éventuellement modifiées par cette version : redémarrées pour prendre en compte leurs nouvelles règles (sans effet si elles sont inactives)
-  svc restart ddibuntu-cluster-request.path ddibuntu-cluster-setup.path ddibuntu-reload.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-backup-request.path >/dev/null 2>&1 || true
+  svc restart ddibuntu-cluster-request.path ddibuntu-cluster-setup.path ddibuntu-reload.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-service-request.path ddibuntu-backup-request.path >/dev/null 2>&1 || true
   "$DDI_ROOT/usr/local/sbin/ddibuntu-fw" write >/dev/null 2>&1 || log "avertissement : règles du pare-feu non re-rendues"
   svc enable ddibuntu-update-check.timer ddibuntu-selfupdate.path >/dev/null 2>&1 || true
   svc start ddibuntu-update-check.timer ddibuntu-selfupdate.path >/dev/null 2>&1 || true
   # unités « demande de la console » ajoutées après l'installation initiale (ex. création de cluster) : activées aussi sur les nœuds mis à jour
-  svc enable ddibuntu-cluster-setup.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-backup-request.path ddibuntu-reload.path ddibuntu-health.timer ddibuntu-backup.timer ddibuntu-radius-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer >/dev/null 2>&1 || true
-  svc start ddibuntu-cluster-setup.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-backup-request.path ddibuntu-reload.path ddibuntu-health.timer ddibuntu-backup.timer ddibuntu-radius-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer >/dev/null 2>&1 || true
+  svc enable ddibuntu-cluster-setup.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-service-request.path ddibuntu-backup-request.path ddibuntu-reload.path ddibuntu-health.timer ddibuntu-backup.timer ddibuntu-radius-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer >/dev/null 2>&1 || true
+  svc start ddibuntu-cluster-setup.path ddibuntu-ad-request.path ddibuntu-fw-request.path ddibuntu-service-request.path ddibuntu-backup-request.path ddibuntu-reload.path ddibuntu-health.timer ddibuntu-backup.timer ddibuntu-radius-request.path ddibuntu-pki-request.path ddibuntu-pki-maint.timer >/dev/null 2>&1 || true
   st state=restarting "message=Redémarrage de la console"
   svc start ddibuntu-console.service
   local ok=0

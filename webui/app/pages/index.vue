@@ -44,18 +44,45 @@ const nAlerts = computed(() => (alerts.value ? alerts.value.summary.critical + a
 const worst = computed<'error' | 'warning' | 'info'>(() => (alerts.value?.summary.critical ? 'error' : alerts.value?.summary.warning ? 'warning' : 'info'))
 const sevIcon = (s: string) => (s === 'critical' ? 'i-lucide-octagon-alert' : s === 'warning' ? 'i-lucide-triangle-alert' : 'i-lucide-info')
 const sevClass = (s: string) => (s === 'critical' ? 'text-error' : s === 'warning' ? 'text-warning' : 'text-info')
-const ruleText = (a: any) => t(`alerts.rule.${a.rule}`, { node: a.node || '?', subject: a.subject || '', ...(a.params ?? {}) })
+const { svcName, stateText, alertText: ruleText } = useServiceLabels()
 const alertCounts = computed(() => { const m = alerts.value?.summary; if (!m) return ''
   return [m.critical && t('dash.alerts.crit', { n: m.critical }), m.warning && t('dash.alerts.warn', { n: m.warning }), m.info && t('dash.alerts.info', { n: m.info }), m.silenced && t('dash.alerts.silenced', { n: m.silenced })].filter(Boolean).join(' · ') })
 const node = computed(() => data.value?.node ?? null)
+// adresses des nœuds : jamais dans les données du tableau de bord, mais dans l'état du cluster (le même que le sélecteur de nœud de l'en-tête)
+const { data: clusterInfo } = useFetch<any>('/api/cluster/status', { server: false, lazy: true, default: () => null })
+const nodeIp = (name: string): string | null => (clusterInfo.value?.state?.nodes ?? []).find((x: any) => x.name === name && x.role === 'data')?.ip ?? null
 const cl = computed(() => data.value?.cluster ?? null)
 const bk = computed(() => data.value?.backup ?? null)
 const age = (s: number) => (s < 120 ? `${s} s` : s < 7200 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`)
 const svcOk = (x: any) => x.state === 'active'
 const svcColor = (x: any) => (x.state === 'active' ? 'text-success' : ['activating', 'reloading'].includes(x.state) ? 'text-info' : x.expected ? 'text-error' : 'text-muted')
 const svcIcon = (x: any) => (x.state === 'active' ? 'i-lucide-circle-check' : ['activating', 'reloading'].includes(x.state) ? 'i-lucide-loader-circle' : x.expected ? 'i-lucide-circle-x' : 'i-lucide-circle-minus')
-const stateText = (s: string) => { const k = `dash.state.${s}`; const v = t(k); return v === k ? s : v }
-const svcName = (n: string) => { const k = `dash.svc.${n}`; const v = t(k); return v === k ? n : v }
+
+// ---- redémarrer un service arrêté de CE nœud (liste fermée côté serveur) : confirmation, attente du résultat de root, puis état à jour
+const { ask } = useConfirm(); const api = useApi(); const toast = useToast()
+const restarting = ref<string | null>(null)
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+async function restartService(x: any) {
+  if (restarting.value) return
+  const name = svcName(x.name), noteKey = `dash.svc.restart_note.${x.name}`, note = t(noteKey)
+  const msg = t('dash.svc.restart_msg', { node: node.value?.name ?? '' }) + (note !== noteKey ? ` ${note}` : '')
+  if (!(await ask(t('dash.svc.restart_title', { name }), msg, false))) return
+  restarting.value = x.name
+  try {
+    const r = await api.call<{ requestedAt: number }>('POST', '/system/services/restart', { name: x.name })
+    let code = 'timeout'
+    for (let i = 0; i < 30; i++) {   // root publie le résultat sous quelques secondes (10 s d'attente au plus pour que le service reparte)
+      await sleep(1000)
+      await refresh()
+      const res = node.value?.restart?.result
+      if (res && res.name === x.name && res.at >= r.requestedAt) { code = res.code; break }
+    }
+    await sleep(3000); await refresh()   // la photographie de santé suit le redémarrage de quelques secondes
+    toast.add({ title: t(`dash.svc.result.${code}`, { name }), color: code === 'restarted' ? 'success' : code === 'timeout' ? 'warning' : 'error' })
+  }
+  catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error' }) }
+  finally { restarting.value = null }
+}
 const certName = (n: string) => { const k = `dash.cert.${n}`; const v = t(k); return v === k ? n : v }
 const bytes = (n: number | null | undefined) => (n == null ? '—' : n < 1048576 ? `${Math.round(n / 1024)} Kio` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} Mio` : `${(n / 1073741824).toFixed(2)} Gio`)
 const quorumOk = computed(() => cl.value?.quorum?.hasQuorum === true)
@@ -99,6 +126,9 @@ const quorumOk = computed(() => cl.value?.quorum?.hasQuorum === true)
             <li v-for="x in node.services" :key="x.name" class="flex items-center gap-2" :data-svc="x.name" :data-state="x.state">
               <UIcon :name="svcIcon(x)" class="size-4 shrink-0" :class="[svcColor(x), x.state === 'activating' ? 'animate-spin' : '']" />
               <span class="flex-1">{{ svcName(x.name) }}</span><span class="text-xs" :class="svcOk(x) ? 'text-muted' : svcColor(x)">{{ stateText(x.state) }}</span>
+              <span v-if="restarting === x.name" class="flex items-center gap-1 text-xs text-muted" role="status"><UIcon name="i-lucide-loader-circle" class="size-3.5 animate-spin" />{{ t('dash.svc.restarting') }}</span>
+              <UButton v-else-if="isAdmin && x.restartable" size="xs" color="neutral" variant="outline" icon="i-lucide-rotate-cw" :label="t('dash.svc.restart')" :aria-label="t('dash.svc.restart_label', { name: svcName(x.name) })"
+                :disabled="!!restarting" :data-testid="`restart-${x.name}`" @click="restartService(x)" />
             </li>
             <li v-if="node.postgres === false" class="flex items-center gap-2 text-error"><UIcon name="i-lucide-circle-x" class="size-4" />{{ t('dash.postgres_down') }}</li>
             <li v-if="node.timeSynced === false" class="flex items-center gap-2 text-warning"><UIcon name="i-lucide-clock-alert" class="size-4" />{{ t('dash.time_unsynced') }}</li>
@@ -129,7 +159,11 @@ const quorumOk = computed(() => cl.value?.quorum?.hasQuorum === true)
               <UBadge size="sm" color="neutral" variant="subtle" :label="t(`dash.cluster.role.${n.role}`)" />
               <UBadge v-if="n.isLeader" size="sm" color="primary" variant="subtle" :label="t('dash.cluster.leader_tag')" />
               <span v-if="n.health?.stale" class="text-xs text-error">{{ t('dash.cluster.silent') }}</span>
-              <span v-else-if="n.health?.servicesDown" class="text-xs text-warning">{{ t('dash.cluster.svc_down', { n: n.health.servicesDown }) }}</span>
+              <template v-else-if="n.health?.servicesDown">
+                <span class="text-xs text-warning">{{ t('dash.cluster.svc_down_names', { n: n.health.servicesDown, names: n.health.down.map((d: any) => svcName(d.name)).join(', ') }) }}</span>
+                <UButton v-if="isAdmin && n.name !== cl.node && nodeIp(n.name)" size="xs" color="neutral" variant="link" icon="i-lucide-external-link" :label="t('dash.cluster.open_node')"
+                  :aria-label="t('dash.cluster.open_node_hint', { node: n.name })" @click="openConsole(nodeIp(n.name)!)" />
+              </template>
               <span v-else-if="n.state && !n.isLeader" class="text-xs text-muted">{{ n.state }}<template v-if="n.lagBytes"> · {{ t('dash.cluster.lag', { n: bytes(n.lagBytes) }) }}</template></span>
             </li>
           </ul>
