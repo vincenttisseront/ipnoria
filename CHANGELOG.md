@@ -1,5 +1,11 @@
 # Journal des modifications
 
+## 0.27.3 — « Voir et relancer un service en défaut »
+
+- **Tableau de bord : redémarrer un service arrêté.** Un service de l'heure (`chrony`) ou de l'adresse de service (`keepalived`) arrêté ou en échec affiche un bouton « Redémarrer » (administrateurs). Une fenêtre demande confirmation, un indicateur d'attente suit le redémarrage, puis un message donne le résultat. Seuls les services non critiques de cette liste fermée sont proposés ; un service déjà actif n'est jamais redémarré ; l'action est inscrite au journal d'audit. Elle est revalidée par root (`ddibuntu-service`) : la console ne touche à aucune unité systemd.
+- **Le service en défaut est nommé.** La carte Cluster indique « 1 service(s) en défaut : Heure (NTP) » au lieu d'un simple compte, et les alertes parlent de « Heure (NTP) » « arrêté » plutôt que de `time` « inactive ».
+- **« Traiter » mène au bon endroit.** Pour un service en défaut ou une horloge non synchronisée, le bouton ouvre le tableau de bord de ce nœud, ou « Traiter sur {nœud} » ouvre la console de l'autre nœud, où se fait le redémarrage.
+
 ## 0.27.2 — « Un vrai sélecteur de réseaux »
 
 - **Contrôleur de domaine : sélecteur de réseaux clients.** Les cases en ligne (illisibles dès qu'il y a beaucoup de sous-réseaux) sont remplacées par un bouton « Choisir dans l'IPAM… » qui ouvre une fenêtre : filtre par adresse ou nom, « Tout sélectionner » (sur les résultats filtrés), « Tout désélectionner », compteur. Les réseaux choisis s'affichent en puces ; ceux saisis à la main (hors IPAM) sont conservés.

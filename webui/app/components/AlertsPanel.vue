@@ -12,12 +12,21 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
 
 const fmt = useFmt()
 const when = (v: string | number | null | undefined) => (v ? fmt.dateTime(v) : '—')
-const ruleText = (a: any) => t(`alerts.rule.${a.rule}`, { node: a.node || '?', subject: a.subject || '', ...(a.params ?? {}) })
+const { alertText: ruleText } = useServiceLabels()
 const sevColor = (s: string) => (s === 'critical' ? 'error' : s === 'warning' ? 'warning' : 'info')
 const sevIcon = (s: string) => (s === 'critical' ? 'i-lucide-octagon-alert' : s === 'warning' ? 'i-lucide-triangle-alert' : 'i-lucide-info')
 // Où traiter une alerte : écran adapté à la règle (aucune action automatique n'est lancée)
 const ACTION: Array<[RegExp, string]> = [[/^ipam\.(unknown_hosts|mac_changed)$/, '/ipam#discovery'], [/^ipam\.ghosts$/, '/ipam#ghosts'], [/^ipam\.subnet_full$/, '/ipam#subnets'], [/^(cluster|node)\./, '/cluster'], [/^backup\./, '/system#backup']]
-const actionFor = (a: any) => ACTION.find(([re]) => re.test(a.rule))?.[1] ?? null
+// Service en défaut ou horloge : le redémarrage se fait depuis le tableau de bord du nœud concerné (ici s'il s'agit de ce nœud, sinon dans sa console)
+const { data: clusterInfo } = useFetch<any>('/api/cluster/status', { server: false, lazy: true, default: () => null })
+const NODE_LOCAL_RULE = /^node\.(service_down|time_unsynced)$/
+const localNode = computed<string | null>(() => clusterInfo.value?.state?.node ?? null)
+const remoteNodeIp = (a: any): string | null => {
+  if (!NODE_LOCAL_RULE.test(a.rule) || !a.node || !localNode.value || a.node === localNode.value) return null
+  const n = (clusterInfo.value?.state?.nodes ?? []).find((x: any) => x.name === a.node)
+  return n?.role === 'data' && n.ip ? n.ip : null
+}
+const actionFor = (a: any) => (NODE_LOCAL_RULE.test(a.rule) && (!localNode.value || a.node === localNode.value) ? '/' : ACTION.find(([re]) => re.test(a.rule))?.[1] ?? null)
 const runsHere = computed(() => data.value?.engine?.runsHere !== false)
 
 // ---- évaluation immédiate
@@ -140,7 +149,8 @@ const promExample = computed(() => `scrape_configs:\n  - job_name: ddibuntu\n   
             <div class="text-xs text-muted">{{ t('alerts.col.since') }} {{ when(a.started_at) }}<template v-if="a.node"> · <span class="font-mono">{{ a.node }}</span></template></div>
           </div>
           <UBadge v-if="a.silenced" color="neutral" variant="outline" icon="i-lucide-bell-off" :label="t('alerts.silenced')" />
-          <UButton v-if="actionFor(a)" size="xs" color="primary" variant="soft" icon="i-lucide-arrow-right" :label="t('alerts.handle')" :to="actionFor(a)!" />
+          <UButton v-if="remoteNodeIp(a)" size="xs" color="primary" variant="soft" icon="i-lucide-external-link" :label="t('alerts.handle_on_node', { node: a.node })" @click="openConsole(remoteNodeIp(a)!)" />
+          <UButton v-else-if="actionFor(a)" size="xs" color="primary" variant="soft" icon="i-lucide-arrow-right" :label="t('alerts.handle')" :to="actionFor(a)!" />
           <UButton v-if="!a.silenced" size="xs" color="neutral" variant="outline" icon="i-lucide-bell-off" :label="t('alerts.silence')" @click="openSilence(a)" />
         </li>
       </ul>

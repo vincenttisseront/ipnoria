@@ -1,0 +1,9 @@
+[Unit]
+Description=Ipnoria : demande de redémarrage de service de la console (validée par root)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ddibuntu-service request
+TimeoutStartSec=90
+PrivateTmp=yes
+ProtectHome=yes

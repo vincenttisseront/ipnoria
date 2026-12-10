@@ -1,0 +1,95 @@
+#!/bin/bash
+# ddibuntu-service — redémarrage, sur demande de la console, d'un service de supervision de CE nœud.
+# La console (sans privilège) dépose {"action":"restart","name":"time"} ; root revalide tout ici : le nom est cherché dans une liste fermée,
+# l'unité systemd ne vient jamais de la demande, et un service déjà actif n'est pas touché (pas de coupure inutile).
+# Le résultat (code, jamais de texte libre) est publié dans /run/ddibuntu/service-result.json ; la console le traduit.
+set -euo pipefail
+
+DDI_LIBDIR="${DDI_LIBDIR:-/usr/local/lib/ddibuntu}"
+# shellcheck source=/dev/null
+. "$DDI_LIBDIR/common.sh"
+
+GEN="${DDI_GENERATED_DIR:-/var/lib/ddibuntu/generated}"
+RUN="${DDI_RUN_DIR:-/run/ddibuntu}"
+SYSTEMCTL="${DDI_SYSTEMCTL:-systemctl}"
+WAIT_SECONDS="${DDI_SERVICE_WAIT:-10}"
+
+usage() {
+  cat <<'USAGE'
+Usage : ddibuntu-service request
+  request   traite la demande déposée par la console (.service-request) : redémarrer un service arrêté
+            de la liste fermée (time, keepalived). Un service déjà actif n'est jamais redémarré.
+USAGE
+}
+
+publish_result() {   # $1 = nom, $2 = ok (true|false), $3 = code
+  install -d -m 0755 "$RUN" 2>/dev/null || return 0
+  local t; t="$(mktemp "$RUN/.service.XXXXXX")" || return 0
+  N="$1" O="$2" C="$3" python3 -c 'import json,os,time; print(json.dumps({"at": int(time.time()), "action": "restart", "name": os.environ["N"], "ok": os.environ["O"] == "true", "code": os.environ["C"]}))' > "$t"
+  chmod 0644 "$t"; mv -f "$t" "$RUN/service-result.json"
+}
+
+load_state() {   # $1 = unité : absent | active | autre état
+  local ls st
+  ls="$("$SYSTEMCTL" show -p LoadState --value -- "$1" 2>/dev/null | head -n1)" || ls=""
+  if [ "$ls" = not-found ] || [ -z "$ls" ]; then echo absent; return; fi
+  st="$("$SYSTEMCTL" is-active -- "$1" 2>/dev/null | head -n1)" || st=""
+  [[ "$st" =~ ^[a-z-]{3,20}$ ]] || st=unknown
+  echo "$st"
+}
+unit_enabled() { [ "$("$SYSTEMCTL" is-enabled -- "$1" 2>/dev/null | head -n1)" = enabled ]; }
+
+# Liste fermée : nom de supervision → unité de CE nœud (même choix que ddibuntu-health pour l'heure)
+unit_for() {
+  local u
+  case "$1" in
+    time) for u in chrony.service systemd-timesyncd.service; do
+            if [ "$(load_state "$u")" = active ] || unit_enabled "$u"; then echo "$u"; return 0; fi
+          done; return 1 ;;
+    keepalived) echo keepalived.service ;;
+    *) return 1 ;;
+  esac
+}
+
+service_request() {
+  local rq="$GEN/.service-request" raw="" name="" unit st code="invalid" ok=false
+  [ -e "$rq" ] || [ -L "$rq" ] || return 0
+  if [ -f "$rq" ] && [ ! -L "$rq" ]; then raw="$(head -c 2048 "$rq")"; fi
+  rm -f "$rq"
+  name="$(RAW="$raw" python3 - <<'PY' 2>/dev/null || true
+import json, os
+try: d = json.loads(os.environ["RAW"])
+except Exception: raise SystemExit(0)
+if not isinstance(d, dict) or d.get("action") != "restart": raise SystemExit(0)
+n = d.get("name")
+if isinstance(n, str) and n in ("time", "keepalived"): print(n)
+PY
+)"
+  if [ -z "$name" ]; then publish_result "invalid" false invalid; return 1; fi
+  if ! unit="$(unit_for "$name")"; then publish_result "$name" false absent; return 1; fi
+  st="$(load_state "$unit")"
+  if [ "$st" = absent ]; then code=absent
+  elif [ "$st" = active ]; then code=already_active
+  else
+    if "$SYSTEMCTL" restart -- "$unit" >/dev/null 2>&1; then
+      code=failed
+      for _ in $(seq 1 "$WAIT_SECONDS"); do
+        if [ "$(load_state "$unit")" = active ]; then code=restarted; ok=true; break; fi
+        sleep 1
+      done
+    else
+      code=failed
+    fi
+    ddi_log "service $name ($unit) : redémarrage demandé par la console, résultat $code"
+    # photographie de santé aussitôt, pour que le tableau de bord reflète le nouvel état sans attendre le minuteur
+    "$SYSTEMCTL" start --no-block ddibuntu-health.service >/dev/null 2>&1 || true
+  fi
+  publish_result "$name" "$ok" "$code"
+  [ "$ok" = true ]
+}
+
+case "${1:-}" in
+  request) service_request ;;
+  -h|--help|help|"") usage ;;
+  *) usage >&2; exit 2 ;;
+esac

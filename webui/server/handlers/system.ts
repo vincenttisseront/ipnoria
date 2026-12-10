@@ -17,6 +17,7 @@ import { mergedHealth } from '../utils/alert-rules'
 import { alertSummary, SILENCED_SQL } from '../utils/alert-engine'
 import { loadConfig } from '../utils/alert-config'
 import { fileUpdateRequest, installedVersion, isBusy, readUpdateStatus } from '../utils/selfupdate'
+import { canRestart, readServiceResult, serviceRequestPending } from '../utils/services'
 
 route('GET', '/system/config-generation', 'viewer', async () => configState())
 
@@ -110,12 +111,13 @@ export const registered = true
 // Supervision pour le tableau de bord (lecture seule) : services de CE nœud, cluster et quorum, sauvegardes, alertes ouvertes.
 async function supervision() {
   const nowSec = Math.floor(Date.now() / 1000)
-  const [st, local, bk] = await Promise.all([readClusterState(), readLocalHealth(), readBackupStatus()])
+  const [st, local, bk, restartResult, reqPending] = await Promise.all([readClusterState(), readLocalHealth(), readBackupStatus(), readServiceResult(), serviceRequestPending()])
   const merged = mergedHealth({ now: nowSec, cluster: st, localHealth: local, backup: null, backupResult: null, subnets: [] })
   const me = local ?? (st ? merged[st.node] : undefined) ?? null
   const node = me ? {
     name: me.node, ageSeconds: Math.max(0, nowSec - me.at), stale: nowSec - me.at > 180, postgres: me.postgres, timeSynced: me.timeSynced,
-    services: me.services.map((x) => ({ name: x.name, state: x.state, expected: x.expected })),
+    services: me.services.map((x) => ({ name: x.name, state: x.state, expected: x.expected, restartable: canRestart(x) })),
+    restart: { pending: reqPending, result: restartResult },
     disks: me.disks.map((d) => ({ mount: d.mount, percent: Math.round(((d.sizeBytes - d.availBytes) / d.sizeBytes) * 1000) / 10, freeGb: Math.round((d.availBytes / 1024 ** 3) * 10) / 10 })),
     certs: me.certs.map((c) => ({ name: c.name, days: Math.floor((c.notAfter - nowSec) / 86400) })),
   } : null
@@ -125,7 +127,8 @@ async function supervision() {
     nodes: st.nodes.map((n) => {
       const h = merged[n.name]
       return { name: n.name, role: n.role, state: n.state ?? null, patroniRole: n.patroniRole ?? null, lagBytes: n.lagBytes ?? null, isLeader: n.name === st.leader,
-        health: h ? { ageSeconds: Math.max(0, nowSec - h.at), stale: nowSec - h.at > 180, servicesDown: h.services.filter((x) => x.expected && x.state !== 'active').length, services: h.services.length } : null }
+        health: h ? { ageSeconds: Math.max(0, nowSec - h.at), stale: nowSec - h.at > 180, servicesDown: h.services.filter((x) => x.expected && x.state !== 'active').length, services: h.services.length,
+          down: h.services.filter((x) => x.expected && x.state !== 'active').map((x) => ({ name: x.name, state: x.state })) } : null }
     }),
   } : null
   const backup = bk && bk.enabled && bk.role !== 'witness' ? {

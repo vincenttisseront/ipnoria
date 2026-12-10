@@ -33,6 +33,8 @@ export function cfg() {
     fwConfFile: e.DDI_FW_CONF ?? '/etc/ddibuntu/firewall.conf',
     fwResultFile: e.DDI_FW_RESULT ?? '/run/ddibuntu/fw-result.json',
     fwPendingFile: e.DDI_FW_PENDING ?? '/run/ddibuntu/fw-pending.json',
+    // redémarrage d'un service de ce nœud (ddibuntu-service, root) : résultat de la dernière demande, publié dans /run
+    serviceResultFile: e.DDI_SERVICE_RESULT ?? '/run/ddibuntu/service-result.json',
     adStatusFile: e.DDI_AD_STATUS ?? '/run/ddibuntu/ad-status.json',
     // enrôlement des postes (0.18.0) : assistant d'acceptation Kerberos (lancé par la console) et dossier du cache anti-rejeu de Kerberos
     enrollGss: e.DDI_ENROLL_GSS ?? '/usr/local/lib/ddibuntu/enroll-gss',

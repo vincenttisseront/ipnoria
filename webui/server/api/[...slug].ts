@@ -29,6 +29,7 @@ import * as migration from '../handlers/migration'
 import * as dhcpclasses from '../handlers/dhcpclasses'
 import * as reverse from '../handlers/reverse'
 import * as firewall from '../handlers/firewall'
+import * as services from '../handlers/services'
 import * as mfa from '../handlers/mfa'
 import * as sso from '../handlers/sso'
 import * as ldap from '../handlers/ldap'
@@ -56,7 +57,7 @@ import * as migrate from '../handlers/migrate'
 import { dispatch, routeCount } from '../utils/router'
 
 // Chaque module enregistre ses routes à l'évaluation ; on vérifie ici qu'ils ont tous été inclus.
-const modules = [auth, ipam, ipamLabels, dns, dhcp, filtering, importer, system, consoletls, snapshots, adimport, netbox, discovery, cockpit, cluster, adkrb, search, hygiene, tunnel, backup, alerts, trace, tokens, addrcheck, mfa, sso, ldap, aliases, leasedns, dnshealth, migration, dhcpclasses, reverse, firewall, radius, radiusdir, radiusauth, radiusmfa, radiuspki, radiusddi, radiusrules, siem, radiusnps, pki, pkica, pkicert, pkiad, pkirecovery, pkiupdate, pkiscep, enroll, ai, integration, samba, migrate]
+const modules = [auth, ipam, ipamLabels, dns, dhcp, filtering, importer, system, consoletls, snapshots, adimport, netbox, discovery, cockpit, cluster, adkrb, search, hygiene, tunnel, backup, alerts, trace, tokens, addrcheck, mfa, sso, ldap, aliases, leasedns, dnshealth, migration, dhcpclasses, reverse, firewall, services, radius, radiusdir, radiusauth, radiusmfa, radiuspki, radiusddi, radiusrules, siem, radiusnps, pki, pkica, pkicert, pkiad, pkirecovery, pkiupdate, pkiscep, enroll, ai, integration, samba, migrate]
 if (!modules.every((m) => m.registered) || routeCount() < 50) throw new Error(`[api] routes non enregistrées (${routeCount()})`)
 
 export default defineEventHandler((event) => dispatch(event))
