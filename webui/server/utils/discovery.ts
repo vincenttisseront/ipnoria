@@ -112,11 +112,12 @@ export const runningJob = () => [...jobs.values()].find((j) => j.state === 'runn
 export function sweepJobs() { const lim = Date.now() - 3600_000; for (const [k, j] of jobs) if (j.state !== 'running' && j.startedAt < lim) jobs.delete(k); while (jobs.size > 3) { const k = [...jobs.entries()].find(([, j]) => j.state !== 'running')?.[0]; if (!k) break; jobs.delete(k) } }
 
 /** Compare les hôtes trouvés à l'IPAM : nouveaux, connus, adresse MAC différente ; et les adresses « utilisées » qui n'ont pas répondu. */
-export function classify(found: Host[], known: KnownAddr[], subnetIdOfIp: (ip: string) => number): JobResult {
+/** `macTracked(subnetId)` = faux pour un réseau qui a une étendue DHCP : les adresses y changent de matériel (adresses MAC aléatoires des téléphones, baux), la MAC n'y est jamais comparée. */
+export function classify(found: Host[], known: KnownAddr[], subnetIdOfIp: (ip: string) => number, macTracked: (subnetId: number) => boolean = () => true): JobResult {
   const byIp = new Map(known.map((k) => [k.ip, k])), seen = new Set(found.map((h) => h.ip))
   const hosts: ResultHost[] = found.map((h) => {
     const k = byIp.get(h.ip) ?? null
-    const status: HostStatus = !k ? 'new' : (k.mac && h.mac && k.mac.toLowerCase() !== h.mac.toLowerCase() ? 'mac_changed' : 'known')
+    const status: HostStatus = !k ? 'new' : (k.mac && h.mac && macTracked(k.subnet_id) && k.mac.toLowerCase() !== h.mac.toLowerCase() ? 'mac_changed' : 'known')
     return { ...h, subnetId: k?.subnet_id ?? subnetIdOfIp(h.ip), status, known: k }
   })
   const stale = known.filter((k) => k.status === 'used' && !seen.has(k.ip)).slice(0, 500).map((k) => ({ ip: k.ip, hostname: k.hostname }))

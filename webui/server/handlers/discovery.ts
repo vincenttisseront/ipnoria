@@ -9,7 +9,7 @@ import { DiscoveryError, PORT_PRESETS, classify, discoverHosts, enumerateTargets
 import type { Job, KnownAddr } from '../utils/discovery'
 import { preImportSnapshot, record } from './importer'
 import { leaseMap } from '../utils/leasemap'
-import { ScheduleBody, viaDhcp, getFound, getLastRun, getMacChanges, getSchedule, runScheduled, scheduleRunning } from '../utils/discovery-schedule'
+import { ScheduleBody, viaDhcp, getFound, getLastRun, getMacChanges, dhcpScopeSubnetIds, getSchedule, runScheduled, scheduleRunning } from '../utils/discovery-schedule'
 
 route('GET', '/discovery/capabilities', 'operator', async () => ({ icmp: await pingWorks(), maxTargets: 4096, presets: PORT_PRESETS }))
 
@@ -41,7 +41,8 @@ route('POST', '/discovery/start', 'operator', async (c) => {
       const found = await discoverHosts({ targets: targets.ips, ports, methods: b.methods, concurrency: 64, timeoutMs: b.timeoutMs }, realDeps(leaseMap),
         (d, a) => { job.done = d; job.alive = a }, () => job.stop)
       const known = await query<KnownAddr>('select id, subnet_id, host(ip) as ip, hostname, mac::text as mac, status from addresses where subnet_id = any($1)', [subs.map((s) => s.id)])
-      job.result = classify(found, known, (ip) => subnetByCidr.get(targets.subnetOf.get(ip)!)!)
+      const noMac = await dhcpScopeSubnetIds()
+      job.result = classify(found, known, (ip) => subnetByCidr.get(targets.subnetOf.get(ip)!)!, (id) => !noMac.has(id))
       job.state = job.stop ? 'cancelled' : 'done'
     } catch (e: any) { job.state = 'error'; job.error = 'discovery_failed'; console.error('[discovery]', e?.message) }
   })()
@@ -103,7 +104,8 @@ route('POST', '/discovery/found/import', 'operator', async (c) => {
 
 // ---- Adresses qui répondent avec une MAC différente de l'IPAM (découverte planifiée) : voir, adopter la nouvelle MAC ou garder celle de l'IPAM
 route('GET', '/discovery/mac-changed', 'operator', async () => {
-  const f = await getMacChanges()
+  const noMac = await dhcpScopeSubnetIds()
+  const f = await getMacChanges(); f.hosts = f.hosts.filter((h) => !noMac.has(h.subnetId))   // une étendue DHCP créée depuis le dernier passage efface ses lignes
   const ips = f.hosts.map((h) => h.ip)
   // l'IPAM a pu changer depuis le dernier passage : on ne montre que ce qui diffère encore
   const cur = ips.length ? new Map((await query<any>('select host(ip) as ip, mac::text as mac, hostname from addresses where host(ip) = any($1)', [ips])).map((r) => [r.ip, r])) : new Map<string, any>()
@@ -114,7 +116,8 @@ route('GET', '/discovery/mac-changed', 'operator', async () => {
 })
 route('POST', '/discovery/mac-changed/resolve', 'operator', async (c) => {
   const b = await c.body(z.object({ action: z.enum(['adopt', 'keep']), ips: z.array(z.string().max(45)).min(1).max(200) }).strict())
-  const f = await getMacChanges(), pick = new Set(b.ips), todo = f.hosts.filter((h) => pick.has(h.ip))
+  const noMac = await dhcpScopeSubnetIds()
+  const f = await getMacChanges(), pick = new Set(b.ips), todo = f.hosts.filter((h) => pick.has(h.ip) && !noMac.has(h.subnetId))
   if (!todo.length) fail(404, 'not_found')
   const out = { action: b.action, count: todo.length, snapshotId: null as number | null }
   if (b.action === 'adopt') {

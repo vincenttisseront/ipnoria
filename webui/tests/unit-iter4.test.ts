@@ -269,6 +269,12 @@ describe('découverte : comparaison avec l\'IPAM', () => {
     expect(r.hosts.map((x) => x.status)).toEqual(['new', 'known', 'mac_changed'])
     expect(r.stale).toEqual([{ ip: '10.0.0.4', hostname: 'c' }])   // 10.0.0.5 est « reservée » : jamais obsolète
   })
+  it('réseau à étendue DHCP : la MAC n\'est jamais comparée (matériel et adresses MAC aléatoires qui changent)', () => {
+    const known = [{ id: 1, subnet_id: 5, ip: '10.0.0.3', hostname: 'b', mac: 'aa:aa:aa:aa:aa:03', status: 'used' }, { id: 2, subnet_id: 6, ip: '10.0.1.3', hostname: 'c', mac: 'aa:aa:aa:aa:aa:04', status: 'used' }]
+    const f = [h('10.0.0.3', 'bb:bb:bb:bb:bb:03'), h('10.0.1.3', 'bb:bb:bb:bb:bb:04')]
+    expect(classify(f, known, (ip) => (ip.startsWith('10.0.0.') ? 5 : 6), (id) => id !== 5).hosts.map((x) => x.status)).toEqual(['known', 'mac_changed'])
+    expect(classify(f, known, (ip) => (ip.startsWith('10.0.0.') ? 5 : 6)).hosts.map((x) => x.status)).toEqual(['mac_changed', 'mac_changed'])
+  })
 })
 
 // ------------------------------------------------------------------------------------------------ Active Directory
