@@ -18,6 +18,8 @@ export type Schedule = z.infer<typeof ScheduleBody>
 export interface FoundHost { ip: string; subnetId: number; mac: string | null; name: string | null; via: string[] }
 export const MAX_FOUND = 500
 export interface MacChange { ip: string; subnetId: number; hostname: string | null; ipamMac: string; seenMac: string }
+/** Réseaux qui ont une étendue DHCP : la découverte n'y compare ni n'enregistre jamais de MAC. */
+export const dhcpScopeSubnetIds = async (): Promise<Set<number>> => new Set((await query<any>('select subnet_id from dhcp_scopes')).map((r) => Number(r.subnet_id)))
 export const getMacChanges = async (): Promise<{ at: number; hosts: MacChange[] }> => getSetting<{ at: number; hosts: MacChange[] }>('discovery_macchanged', { at: 0, hosts: [] })
 /** Un hôte vu par le DHCP (bail) est un poste dynamique : trop fluctuant pour alerter ou être proposé à l'import ; son bail est déjà suivi (Traçabilité, adresses « Bail DHCP »). */
 export const viaDhcp = (via: readonly string[]) => via.includes('dhcp')
@@ -49,7 +51,8 @@ export async function runScheduled(sch?: Schedule): Promise<LastRun> {
     const found = await discoverHosts({ targets: targets.ips, ports: PORT_PRESETS.basic!, methods, concurrency: 32, timeoutMs: 800 }, realDeps(leaseMap))
     const byCidr = new Map<string, number>(subs.map((r) => [r.c as string, r.id as number]))
     const known = await query<KnownAddr>('select id, subnet_id, host(ip) as ip, hostname, mac::text as mac, status from addresses where subnet_id = any($1)', [subs.map((r) => r.id)])
-    const res = classify(found, known, (ip) => byCidr.get(targets.subnetOf.get(ip)!)!)
+    const noMac = await dhcpScopeSubnetIds()
+    const res = classify(found, known, (ip) => byCidr.get(targets.subnetOf.get(ip)!)!, (id) => !noMac.has(id))
     let knownN = 0, unknownN = 0, macN = 0
     const macList: MacChange[] = []
     for (const h of res.hosts) {
@@ -58,8 +61,8 @@ export async function runScheduled(sch?: Schedule): Promise<LastRun> {
       knownN++
       if (h.status === 'mac_changed' && h.known?.mac && h.mac) { macN++; if (macList.length < 200) macList.push({ ip: h.ip, subnetId: h.known.subnet_id, hostname: h.known.hostname, ipamMac: normMac(h.known.mac) ?? h.known.mac, seenMac: normMac(h.mac) ?? h.mac }) }
       const nm = (h.ptr ?? h.leaseName)?.toLowerCase()
-      await query('update addresses set last_seen = now(), mac = coalesce(mac, $2::macaddr), hostname = coalesce(hostname, $3) where id = $1',
-        [h.known.id, h.mac && normMac(h.mac), nm && isValidDnsName(nm, false) ? nm : null])
+      await query('update addresses set last_seen = now(), mac = coalesce(mac, $3::macaddr), hostname = coalesce(hostname, $2) where id = $1',
+        [h.known.id, nm && isValidDnsName(nm, false) ? nm : null, noMac.has(h.known.subnet_id) ? null : h.mac && normMac(h.mac)])
     }
     // joignabilité : une adresse connue qui ne répond à aucune sonde ACTIVE est « injoignable » ; avec les seules méthodes passives (baux, DNS inverse)
     // l'absence de preuve n'est pas une preuve d'absence : on ne note alors que les hôtes qui répondent
