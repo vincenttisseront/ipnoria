@@ -1,5 +1,13 @@
 # Journal des modifications
 
+## 0.27.7 — « Une console plus lisible »
+
+- **Texte plus grand.** L'échelle de l'interface passe de 80 % à 87,5 % (14 px) : les cellules de tableau, qui tombaient à environ 10 px, sont à environ 11,4 px.
+- **IPAM : 12 onglets rangés en 4 groupes** (Plan d'adressage, Adresses, Automatisation, Libellés) avec des sous-onglets. Les liens existants (`#subnets`, `#addresses`…) continuent de fonctionner.
+- **Tableaux : un état vide qui sert.** Quand un filtre ne laisse aucun résultat, le tableau le dit et propose « Effacer les filtres » au lieu d'un simple « Aucun élément ».
+- **Bouton de langue lisible.** Il affiche « FR / EN » avec la langue active en gras (il affichait « EN » en français, ce qui prêtait à confusion).
+- **Pastille d'alertes dans la navigation.** « Tableau de bord » affiche le nombre d'alertes critiques et d'avertissements non silencés (rouge s'il y a une critique, ambre sinon), relu chaque minute. Nouvelle route `GET /alerts/summary` (tous les rôles, compteurs seuls).
+
 ## 0.27.6 — « Pas de suivi de MAC sur les réseaux DHCP »
 
 - **Découverte : la MAC n'est plus comparée ni enregistrée sur les réseaux qui ont une étendue DHCP.** Sur ces réseaux, le matériel change (adresses MAC aléatoires des téléphones, baux rendus à d'autres) : l'alerte « adresses qui répondent avec une MAC différente » ne s'y ouvre plus, la découverte ne remplit plus de MAC vide, et « Adopter la nouvelle MAC » les ignore. Les réseaux sans étendue DHCP (adresses fixes) gardent le suivi.
