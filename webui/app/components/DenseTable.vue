@@ -142,7 +142,14 @@ const pctColor = (v: number) => (v >= 90 ? 'bg-error' : v >= 75 ? 'bg-warning' :
           </tr>
         </tbody>
       </table>
-      <p v-if="!loading && !visible.length" class="p-6 text-center text-sm text-muted">{{ t('common.empty') }}</p>
+      <div v-if="!loading && !visible.length" class="p-6 flex flex-col items-center gap-2 text-center text-sm text-muted" data-testid="dense-empty">
+        <template v-if="filtering && rows.length">
+          <UIcon name="i-lucide-filter-x" class="size-5" aria-hidden="true" />
+          <p>{{ t('common.empty_filtered') }}</p>
+          <UButton size="xs" color="neutral" variant="outline" icon="i-lucide-filter-x" :label="t('ipam.clear_filters')" @click="clearFilters" />
+        </template>
+        <slot v-else name="empty"><p>{{ t('common.empty') }}</p></slot>
+      </div>
     </div>
     <div class="flex items-center gap-3 text-xs text-muted">
       <span aria-live="polite">{{ t('ipam.results', { n: visible.length }) }}<template v-if="filtering && visible.length !== rows.length"> / {{ rows.length }}</template></span>

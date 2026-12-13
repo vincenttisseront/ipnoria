@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { t, lang, setLang } = useT()
+const { t } = useT()
 const user = useState<any>('user')
 const api = useApi()
 const enrolOpen = ref(false)                                   // MFA imposée à ce rôle : fenêtre d'inscription non fermable
@@ -108,7 +108,7 @@ async function logout() {
         <UDashboardNavbar :title="title">
           <template #right>
             <ClusterNodeSwitcher v-if="clusterOn" :st="clusterSt" />
-            <UButton color="neutral" variant="ghost" size="sm" :label="lang === 'fr' ? 'EN' : 'FR'" :aria-label="t('nav.language')" @click="setLang(lang === 'fr' ? 'en' : 'fr')" />
+            <LangSwitch />
             <UColorModeButton :aria-label="t('nav.theme')" />
           </template>
         </UDashboardNavbar>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 definePageMeta({ layout: 'login' })
-const { t, lang, setLang } = useT()
+const { t } = useT()
 const api = useApi()
 const colorMode = useColorMode()
 const { data: setup } = await useFetch<{ needed: boolean }>('/api/setup/status')
@@ -56,7 +56,7 @@ const onKey = (e: KeyboardEvent) => { caps.value = e.getModifierState?.('CapsLoc
     <main class="relative flex flex-col items-center justify-center px-6 py-12 bg-default">
       <div class="absolute top-4 end-4 flex items-center gap-1">
         <UButton color="neutral" variant="ghost" size="sm" :icon="colorMode.value === 'dark' ? 'i-lucide-sun' : 'i-lucide-moon'" :aria-label="t('nav.theme')" @click="colorMode.preference = colorMode.value === 'dark' ? 'light' : 'dark'" />
-        <UButton color="neutral" variant="ghost" size="sm" :label="lang === 'fr' ? 'EN' : 'FR'" :aria-label="t('nav.language')" @click="setLang(lang === 'fr' ? 'en' : 'fr')" />
+        <LangSwitch />
       </div>
       <div class="w-full max-w-sm">
         <div class="lg:hidden flex items-center gap-2 mb-8"><BrandMark class="size-7" /><span class="font-mono text-xl font-semibold">Ipnoria</span></div>

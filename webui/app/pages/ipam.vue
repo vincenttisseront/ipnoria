@@ -247,6 +247,21 @@ async function allocate() {
 
 // ---- Recherche ----
 const sq = ref(''), found = ref<any>({ subnets: [], addresses: [] })
+// 12 onglets à plat sont difficiles à parcourir : on les range en 4 groupes (les identifiants d'onglet, donc les liens #…, ne changent pas)
+const groups = computed(() => {
+  const have = new Set(tabs.value.map((x) => x.value))
+  return [
+    { value: 'plan', label: t('ipam.grp_plan'), icon: 'i-lucide-network', tabs: ['subnets', 'spaces', 'pools', 'vlans', 'templates'] },
+    { value: 'addr', label: t('ipam.addresses'), icon: 'i-lucide-list-ordered', tabs: ['addresses', 'ghosts', 'search'] },
+    { value: 'auto', label: t('ipam.grp_auto'), icon: 'i-lucide-radar', tabs: ['discovery', 'sources', 'naming'] },
+    { value: 'labels', label: t('label.title'), icon: 'i-lucide-bookmark', tabs: ['labels'] },
+  ].map((g) => ({ ...g, tabs: g.tabs.filter((v) => have.has(v)) })).filter((g) => g.tabs.length)
+})
+const group = computed({
+  get: () => groups.value.find((g) => g.tabs.includes(tab.value))?.value ?? groups.value[0]?.value,
+  set: (v: string) => { const g = groups.value.find((x) => x.value === v); if (g && !g.tabs.includes(tab.value)) tab.value = g.tabs[0]! },
+})
+const subTabs = computed(() => { const g = groups.value.find((x) => x.value === group.value); return g && g.tabs.length > 1 ? g.tabs.map((v) => tabs.value.find((x) => x.value === v)!).filter(Boolean) : [] })
 let timer: any
 watch(sq, (v) => { clearTimeout(timer); timer = setTimeout(async () => { found.value = v.length >= 2 ? await api.call('GET', `/ipam/search?q=${encodeURIComponent(v)}`) : { subnets: [], addresses: [] } }, 250) })
 function openSubnet(id: number) { addrSubnet.value = id; addrOffset.value = 0; tab.value = 'addresses' }
@@ -254,7 +269,8 @@ function openSubnet(id: number) { addrSubnet.value = id; addrOffset.value = 0; t
 
 <template>
   <div class="flex flex-col gap-3">
-    <UTabs v-model="tab" :items="tabs" :content="false" :aria-label="t('nav.ipam')" />
+    <UTabs v-model="group" :items="groups" :content="false" :aria-label="t('nav.ipam')" />
+    <UTabs v-if="subTabs.length" v-model="tab" :items="subTabs" :content="false" size="sm" variant="link" :aria-label="t('ipam.sections')" data-testid="ipam-subtabs" />
     <OccupancyGrid v-if="tab === 'addresses' && addrSubnet" :subnet-id="addrSubnet" :refresh-key="gridKey" @pick="pickCell" />
 
     <!-- Contexte commun : espace + famille -->
