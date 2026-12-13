@@ -29,13 +29,23 @@ watch(() => about.value?.version, (v) => {
   if (seenVersion && v !== seenVersion) toast.add({ title: t('upd.reload_title', { v }), description: t('upd.reload_desc'), color: 'info', icon: 'i-lucide-refresh-cw', duration: 0, actions: [{ label: t('upd.reload'), onClick: () => { window.location.reload() } }] })
   seenVersion = v
 })
+// pastille d'alertes sur « Tableau de bord » : critiques et avertissements non silencés, relue chaque minute
+const { data: alertSum, refresh: refreshAlertSum } = useFetch<any>('/api/alerts/summary', { server: false, lazy: true, default: () => null })
+let alertTimer: ReturnType<typeof setInterval> | undefined
+onMounted(() => { alertTimer = setInterval(() => { if (!document.hidden) refreshAlertSum() }, 60000) })
+onBeforeUnmount(() => { if (alertTimer) clearInterval(alertTimer) })
+const alertBadge = computed(() => {
+  const s = alertSum.value?.summary
+  const n = s ? (s.critical ?? 0) + (s.warning ?? 0) : 0
+  return n > 0 ? { label: n > 99 ? '99+' : String(n), color: s.critical ? 'error' as const : 'warning' as const, variant: 'subtle' as const } : undefined
+})
 const updateAvailable = computed(() => !!about.value?.update?.available)
 const role = computed(() => user.value?.role)
 const initials = computed(() => { const n = (user.value?.displayName || user.value?.username || '?').trim(); const w = n.split(/[\s._@-]+/).filter(Boolean); return ((w[0]?.[0] ?? '?') + (w.length > 1 ? (w[w.length - 1]![0] ?? '') : '')).toUpperCase() })
 // Navigation par module : données (IPAM, DNS, DHCP), sécurité, puis exploitation. Les groupes vides n'apparaissent pas.
 const navGroups = computed(() => {
   const g: Array<{ label?: string; items: any[] }> = [
-    { items: [{ label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard', to: '/' }] },
+    { items: [{ label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard', to: '/', ...(alertBadge.value ? { badge: alertBadge.value } : {}) }] },
     { label: t('nav.grp_ddi'), items: [
       { label: t('nav.ipam'), icon: 'i-lucide-network', to: '/ipam' },
       { label: t('nav.dns'), icon: 'i-lucide-globe', to: '/dns' },

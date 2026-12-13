@@ -19,6 +19,9 @@ route('GET', '/alerts', 'operator', async () => {
   return { active, history, silences, deliveries, summary: await alertSummary(), engine: { runsHere: !(await inRecovery()), last: lastRunInfo() }, rules: Object.keys(RULES) }
 })
 
+// Compteurs seuls (pastille de la navigation, relue chaque minute) : même donnée que la carte « Alertes » du tableau de bord, accessible aux mêmes rôles.
+route('GET', '/alerts/summary', 'viewer', async () => ({ summary: await alertSummary() }))
+
 // Évaluation immédiate (bouton « Évaluer maintenant ») : le même passage que le minuteur.
 route('POST', '/alerts/evaluate', 'operator', async () => {
   const r = await runEvaluation()
