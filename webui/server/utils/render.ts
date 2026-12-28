@@ -67,7 +67,8 @@ export function renderNamedOptions(s: DnsSettings, anyDdns: boolean): string {
     s.queryLog ? '  querylog yes;' : '  querylog no;',
     // une seule ligne : ddibuntu-reload (et la transformation du secondaire) relisent ce fichier ligne à ligne
     s.rrlEnabled ? `  rate-limit { responses-per-second ${s.rrlResponsesPerSecond}; window ${s.rrlWindow}; slip ${s.rrlSlip}; log-only ${s.rrlLogOnly ? 'yes' : 'no'};${s.rrlExempt.length ? ` exempt-clients { ${acl(s.rrlExempt)} };` : ''} };` : '',
-    s.rpzEnabled ? `  response-policy { zone "${s.rpzZone}" policy given; } qname-wait-recurse no;` : '',
+    // les règles d'abord : BIND s'arrête à la première zone qui répond. « min-update-interval 1 » : sans lui, une nouvelle version n'est lue qu'une fois par minute
+    s.rpzEnabled ? `  response-policy { zone "${rulesZone(s.rpzZone)}" policy given; zone "${s.rpzZone}" policy given; } min-update-interval 1 qname-wait-recurse no;` : '',
     '};',
     s.queryLog ? 'logging {\n  channel ddi_queries { file "/var/log/named/query.log" versions 3 size 50m; severity info; print-time iso8601-utc; };\n  category queries { ddi_queries; };\n  category rpz { ddi_queries; };\n  category rpz-passthru { ddi_queries; };\n};' : '',
   ]
@@ -87,8 +88,13 @@ export function secureGrants(z: Pick<ZoneRow, 'ddns_enabled' | 'ddns_secure'>, r
 /** Nom du fichier de zone : « db.<zone> » sans vue ; « db.<vue>.<zone> » avec vues (une même zone peut exister dans plusieurs vues ; un nom de vue ne contient pas de point). */
 export const zoneBase = (z: Pick<ZoneRow, 'name' | 'view'>): string => `db.${z.view ? z.view + '.' : ''}${z.name.replace(/\.$/, '')}`
 
-/** Fichier de la zone de politique de réponse : « db.rpz » sans vue, « db.rpz-<vue> » avec vues. */
+/**
+ * Filtrage en deux zones de politique de réponse : les listes de blocage (des centaines de milliers de domaines) et, devant, les règles saisies.
+ * Une règle ajoutée ne fait ainsi réécrire et relire qu'une petite zone. Fichiers : « db.rpz » / « db.rpzr » sans vue, « db.rpz-<vue> » / « db.rpzr-<vue> » avec vues.
+ */
 export const rpzBase = (view?: string): string => (view ? `db.rpz-${view}` : 'db.rpz')
+export const rulesBase = (view?: string): string => (view ? `db.rpzr-${view}` : 'db.rpzr')
+export const rulesZone = (rpzZone: string): string => `rules.${rpzZone}`
 
 /** Domaine hébergé à renvoyer : nom valide et au moins une adresse de contrôleur (IPv4) ; sinon rien. */
 function hostedFor(s: DnsSettings): { realm: string; forwarders: string[] } | null {
@@ -129,11 +135,11 @@ function zoneStatement(z: ZoneRow, s: DnsSettings): string | null {
  */
 export function renderNamedZones(zones: ZoneRow[], s: DnsSettings, views: ViewInfo[] = []): string {
   const out: string[] = ['// Généré par Ipnoria — ne pas modifier à la main.']
-  const rpzFor = (view?: string) => (s.rpzEnabled ? `zone "${s.rpzZone}" { type primary; file "${ZONES_DIR}/${rpzBase(view)}"; allow-query { none; }; };` : '')
+  const rpzFor = (view?: string) => [[rulesZone(s.rpzZone), rulesBase(view)], [s.rpzZone, rpzBase(view)]].map(([z, f]) => `zone "${z}" { type primary; file "${ZONES_DIR}/${f}"; allow-query { none; }; };`)
   if (!views.length) {
     for (const z of zones) { const l = zoneStatement(z, s); if (l) out.push(l) }
     const h = hostedZoneLine(zones, s); if (h) out.push(h)
-    if (s.rpzEnabled) out.push(rpzFor())
+    if (s.rpzEnabled) out.push(...rpzFor())
     return out.join('\n') + '\n'
   }
   for (const v of [...views].sort((a, b) => a.position - b.position)) {
@@ -144,8 +150,8 @@ export function renderNamedZones(zones: ZoneRow[], s: DnsSettings, views: ViewIn
     for (const z of zones) if (z.view === v.name) { const l = zoneStatement(z, s); if (l) out.push(l) }
     // renvoi du domaine hébergé : seulement dans les vues récursives (sans récursion, BIND ne renvoie rien)
     if (v.recursion) { const h = hostedZoneLine(zones, s, v.name); if (h) out.push(h) }
-    // la zone de politique de réponse (filtrage) doit exister dans CHAQUE vue ; un fichier par vue (le secondaire ne peut pas écrire deux zones dans le même fichier)
-    if (s.rpzEnabled) out.push(rpzFor(v.name))
+    // les zones de politique de réponse (filtrage) doivent exister dans CHAQUE vue ; un fichier par vue (le secondaire ne peut pas écrire deux zones dans le même fichier)
+    if (s.rpzEnabled) out.push(...rpzFor(v.name))
     out.push('};')
   }
   return out.join('\n') + '\n'
@@ -185,6 +191,9 @@ export function hostedDhcpDefaults(h: HostedDhcp | null | undefined, cidr: strin
   return { domainName: realm, domainSearch: [realm], ...(ntp && h.controllers.length ? { ntpServers: h.controllers.slice(0, 8) } : {}) }
 }
 
+/** Réservations d'une étendue au format de Kea ; seule forme utilisée (rendu complet et application en direct). */
+export const keaReservations = (list: KeaScope['reservations']) => list.map((r) => ({ 'hw-address': r.mac, 'ip-address': r.ip, ...(r.hostname ? { hostname: r.hostname } : {}) }))
+
 export function renderKea(s: KeaSettings, scopes: KeaScope[], classes: any[] = [], hosted?: HostedDhcp | null): string {
   const defs: any[] = []
   const subnets = scopes.filter((x) => x.enabled).map((sc) => {
@@ -202,7 +211,7 @@ export function renderKea(s: KeaSettings, scopes: KeaScope[], classes: any[] = [
       id: sc.id, subnet: sc.cidr, 'valid-lifetime': sc.leaseTime,
       pools: sc.pools.map((p) => ({ pool: `${p.start} - ${p.end}` })),
       'option-data': od,
-      reservations: sc.reservations.map((r) => ({ 'hw-address': r.mac, 'ip-address': r.ip, ...(r.hostname ? { hostname: r.hostname } : {}) })),
+      reservations: keaReservations(sc.reservations),
     }
   })
   const lease: any = s.lease.type === 'memfile'
@@ -302,12 +311,14 @@ export async function validateFiles(files: OutFile[]): Promise<CheckResult[]> {
 
 /** Écriture atomique (fichier temporaire puis renommage). Les fichiers de secrets sont en 0640. */
 /** Contenu servant à l'empreinte : la zone RPZ porte un numéro de série tiré de l'horloge et son ordre n'est pas garanti, ils ne comptent pas comme un changement. */
-function canonical(f: OutFile, content: string): string {
+function canonical(f: Pick<OutFile, 'kind'>, content: string): string {
   if (f.kind !== 'rpz') return content
   const l = content.split('\n')
   return [...l.slice(0, 4).map((x) => x.replace(/\(\s*\d+\s/, '( 0 ')), ...l.slice(4).sort(byCodeUnit)].join('\n')
 }
-const sumOf = (f: OutFile, zdir: string) => createHash('sha256').update(canonical(f, sub(f.content, zdir))).digest('hex')
+/** Empreinte d'un fichier DÉJÀ déposé (chemins des zones remplacés) : même calcul que celle mémorisée au déploiement. */
+export const depositedSum = (kind: OutFile['kind'], content: string) => createHash('sha256').update(canonical({ kind }, content)).digest('hex')
+const sumOf = (f: OutFile, zdir: string) => depositedSum(f.kind, sub(f.content, zdir))
 /** Empreinte (sha256) de chaque fichier tel qu'il serait déployé : sert à savoir si la configuration a réellement changé. */
 export function fileSums(files: OutFile[], target: string, runtimeZonesDir?: string): Record<string, string> {
   const zdir = runtimeZonesDir || join(target, 'zones')

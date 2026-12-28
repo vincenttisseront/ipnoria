@@ -10,5 +10,6 @@ useHead({ htmlAttrs: { lang: () => lang.value }, title: () => t('app.title') })
     </NuxtLayout>
     <ConfirmDialog />
     <BusyIndicator />
+    <LiveIndicator />
   </UApp>
 </template>

@@ -284,6 +284,8 @@ const ACTION_MEANING: Array<[RegExp, string]> = [
   [/^cluster\./, 'Cluster operation (replicated database, virtual address, witness, rolling update).'],
   [/^update_/, 'Appliance software update (check or apply).'],
   [/^(backup|snapshot)/, 'Backup or restore point.'],
+  [/^config_live$/, 'A simple change (DNS filtering rule, DHCP reservation, DNS name of an IP address) applied live to BIND or Kea without a full deployment; "parts" lists what was applied, left to deploy or refused, and why.'],
+  [/^live_settings$/, 'Change of who may apply simple changes live, without a full deployment.'],
   [/^config_deploy$/, 'Generated DNS/DHCP configuration validated and deployed to BIND and Kea.'],
   [/^(address|subnet|pool|vlan|space|label|template|ghost|discovery)/, 'IPAM object change (addresses, subnets, pools, VLANs, discovery).'],
   [/^(record|zone|view|alias|reverse|dns_)/, 'DNS object change.'],

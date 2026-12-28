@@ -11,7 +11,7 @@ Do you still keep your addresses in a spreadsheet, run DNS and DHCP on Windows s
 ## Why Ipnoria
 
 - **Installed from a single ISO, nothing downloaded on first boot.** One ISO (BIOS + UEFI) installs everything, and the same ISO upgrades an existing installation while keeping your data.
-- **One source of truth.** Allocating an address in IPAM creates the DNS record (A/AAAA and PTR) and the DHCP reservation in the same transaction; network templates apply the DHCP scope, options and naming rule when a network is created.
+- **One source of truth.** Allocating an address in IPAM creates the DNS record (A/AAAA and PTR) and the DHCP reservation in the same transaction, **applied live** in about a second, without publishing what others are preparing; network templates apply the DHCP scope, options and naming rule when a network is created.
 - **You can make mistakes safely.** A restore point is created before every configuration change, deployment or import; network changes roll back by themselves if you do not confirm them; the database can be restored to a given minute (PITR).
 - **Corporate Wi-Fi and VPN without AD CS or NPS.** RADIUS (FreeRADIUS) driven from the console, access rules by Active Directory group (nested groups included), EAP-TLS, PEAP, EAP-TTLS and a second factor, with a simulation before deployment.
 - **A built-in PKI.** Authorities, certificates, revocation (CRL), SCEP for network devices, publication in Active Directory, and **workstation certificates issued automatically**: the key stays on the workstation, which authenticates with its computer account.

@@ -63,7 +63,7 @@ export async function runAutoUpdate(deps: Deps = REAL_DEPS): Promise<LastAuto> {
       }
     }
     await setSetting('filter_auto_update_last', res)
-    if (res.updated) await touchFilter()   // à déployer ; déployé seul si l'administrateur a activé le déploiement automatique du cockpit
+    if (res.updated) await touchFilter(null, 'lists')   // tâche planifiée : appliquée seule si le filtrage s'applique en direct pour tout le monde, sinon à déployer
     await query("insert into audit_log (user_id, username, action, entity, detail) values (null, 'planificateur', 'filter_lists_auto_update', 'block_list', $1::jsonb)", [JSON.stringify({ updated: res.updated, unchanged: res.unchanged, failed: res.failed, errors: res.errors })])
     return res
   } finally { running = false }

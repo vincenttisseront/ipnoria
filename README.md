@@ -12,7 +12,7 @@ Vous gérez aujourd'hui vos adresses dans un tableur, votre DNS et votre DHCP su
 ## Pourquoi Ipnoria
 
 - **Installé depuis une seule ISO, sans rien télécharger au premier démarrage.** Une ISO (BIOS + UEFI) installe tout, et la même ISO met à niveau une installation existante en gardant vos données.
-- **Une source de vérité.** Allouer une adresse dans l'IPAM crée l'enregistrement DNS (A/AAAA et PTR) et la réservation DHCP dans la même transaction ; les gabarits de réseau appliquent étendue, options et règle de nommage dès la création.
+- **Une source de vérité.** Allouer une adresse dans l'IPAM crée l'enregistrement DNS (A/AAAA et PTR) et la réservation DHCP dans la même transaction, **appliqués en direct** en une seconde environ, sans publier ce que d'autres préparent ; les gabarits de réseau appliquent étendue, options et règle de nommage dès la création.
 - **On peut se tromper sans risque.** Un point de restauration est créé avant chaque configuration, déploiement ou import ; les changements réseau s'annulent d'eux-mêmes si vous ne les confirmez pas ; la base se restaure à la minute près (PITR).
 - **Le Wi-Fi et le VPN d'entreprise, sans AD CS ni NPS.** RADIUS (FreeRADIUS) piloté depuis la console, règles d'accès par groupe Active Directory (groupes imbriqués compris), EAP-TLS, PEAP, EAP-TTLS et second facteur, avec une simulation avant déploiement.
 - **Une PKI intégrée.** Autorités, certificats, révocation (CRL), SCEP pour les équipements réseau, publication dans l'Active Directory, et **certificats de postes émis automatiquement** : la clé reste sur le poste, le poste s'authentifie avec son compte d'ordinateur.

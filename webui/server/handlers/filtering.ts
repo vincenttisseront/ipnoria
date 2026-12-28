@@ -29,16 +29,14 @@ route('PUT', '/filter/lists/:id', 'operator', async (c) => {
   if (b.source_url && !/^https?:\/\//i.test(b.source_url)) fail(400, 'url_scheme')
   const r = await one('update block_lists set name=$2, category=$3, source_url=$4, format=$5, enabled=$6 where id=$1 returning id', [id, b.name, b.category, b.source_url ?? null, b.format, b.enabled])
   if (!r) fail(404, 'not_found')
-  await touchFilter()
   await audit(c, 'filter_list_update', 'block_list', id)
-  return { ok: true }
+  return { ok: true, ...(await touchFilter(c.user, 'lists')) }
 })
 route('DELETE', '/filter/lists/:id', 'operator', async (c) => {
   const id = intParam(c, 'id')
   await query('delete from block_lists where id = $1', [id])
-  await touchFilter()
   await audit(c, 'filter_list_delete', 'block_list', id)
-  return { ok: true }
+  return { ok: true, ...(await touchFilter(c.user, 'lists')) }
 })
 
 route('POST', '/filter/lists/:id/import', 'operator', async (c) => {
@@ -47,9 +45,8 @@ route('POST', '/filter/lists/:id/import', 'operator', async (c) => {
   const l = await one<any>('select format from block_lists where id = $1', [id])
   if (!l) fail(404, 'not_found')
   const r = await replaceEntries(id, b.content, l.format, null)
-  await touchFilter()
   await audit(c, 'filter_list_import', 'block_list', id, r)
-  return r
+  return { ...r, ...(await touchFilter(c.user, 'lists')) }
 })
 // Téléchargement : action explicite de l'administrateur, jamais au démarrage
 route('POST', '/filter/lists/:id/update', 'operator', async (c) => {
@@ -60,9 +57,8 @@ route('POST', '/filter/lists/:id/update', 'operator', async (c) => {
   try {
     const f = await fetchList(l.source_url, downloadOpts())
     const r = await replaceEntries(id, f.text, l.format, f.sha256)
-    await touchFilter()
     await audit(c, 'filter_list_update_remote', 'block_list', id, r)
-    return r
+    return { ...r, ...(await touchFilter(c.user, 'lists')) }
   } catch (e: any) {
     fail(502, await failList(id, e))
   }
@@ -104,16 +100,14 @@ route('POST', '/filter/rules', 'operator', async (c) => {
   })
   if (out.r === 'covered') return { id: null, result: 'covered' }   // un ancêtre déjà présent couvre ce domaine : rien à ajouter
   if (out.r === 'exists') fail(409, 'duplicate')
-  await touchFilter()
   await audit(c, 'filter_rule_create', 'filter_rule', out.id, { domain: d, action: b.action })
-  return { id: out.id, result: out.r }
+  return { id: out.id, result: out.r, ...(await touchFilter(c.user, 'rules')) }
 })
 route('DELETE', '/filter/rules/:id', 'operator', async (c) => {
   const id = intParam(c, 'id')
   await query('delete from filter_rules where id = $1', [id])
-  await touchFilter()
   await audit(c, 'filter_rule_delete', 'filter_rule', id)
-  return { ok: true }
+  return { ok: true, ...(await touchFilter(c.user, 'rules')) }
 })
 
 // « Ce domaine est-il bloqué, et pourquoi ? » : même logique de précédence que RPZ (le plus spécifique l'emporte)
@@ -141,9 +135,8 @@ route('PUT', '/filter/settings', 'admin', async (c) => {
   const b = await c.body(z.object({ rpzEnabled: z.boolean(), rpzAction: z.enum(['nxdomain', 'nodata', 'sinkhole']), sinkhole4: z.string().refine((v) => !!normIp(v), 'ip'), sinkhole6: z.string().refine((v) => !!normIp(v), 'ip') }))
   const s = await loadDns()
   await setSetting('dns', { ...s, ...b, sinkhole4: normIp(b.sinkhole4), sinkhole6: normIp(b.sinkhole6) })
-  await touchFilter()
   await audit(c, 'filter_settings', 'settings', 'dns')
-  return { ok: true }
+  return { ok: true, ...(await touchFilter(c.user, s.rpzEnabled !== b.rpzEnabled ? 'structural' : 'lists')) }
 })
 
 // ---- Statistiques ----
@@ -172,9 +165,8 @@ route('POST', '/filter/rules/bulk', 'operator', async (c) => {
   // du plus général au plus précis : un sous-domaine déjà couvert par une règle posée plus tôt dans le lot est écarté par applyRule
   valid.sort((x, y) => x.split('.').length - y.split('.').length)
   await tx(async (cl) => { for (const d of valid) { const r = await applyRule(cl, d, b.action, b.comment ?? null); if (r === 'created') out.added++; else if (r === 'replaced') out.replaced++; else if (r === 'covered') out.covered++; else out.existing++ } })
-  await touchFilter()
   await audit(c, 'filter_rule_bulk', 'filter_rule', undefined, { action: b.action, ...out })
-  return out
+  return { ...out, ...(await touchFilter(c.user, 'rules')) }
 })
 
 // Valeur exportée et lue par le point d'entrée : empêche l'élimination du module par l'optimiseur

@@ -81,9 +81,11 @@ describe('listes : dédoublonnage et jokers', () => {
     const rpz: string = r.files.find((f: any) => f.path === 'zones/db.rpz').content
     const names = rpz.split('\n').filter((l) => l.includes(' IN CNAME .')).map((l) => l.split(' ')[0])
     expect(names.filter((n: string) => n === 'ads.example.com')).toHaveLength(1)                 // dans les listes A et B : une seule référence
-    expect(names).toEqual(expect.arrayContaining(['ads.example.com', '*.ads.example.com', 'tracker.example.org', 'mauvais.example.net', 'z.ok.ads.example.com']))
+    expect(names).toEqual(expect.arrayContaining(['ads.example.com', '*.ads.example.com', 'tracker.example.org']))
     expect(names).not.toContain('x.ads.example.com'); expect(names).not.toContain('sub.tracker.example.org')   // sous-domaines déjà couverts
-    expect(rpz).toContain('ok.ads.example.com IN CNAME rpz-passthru.')                          // l'exception reste
+    // 0.28.0 : les règles saisies sont dans leur propre zone, consultée avant celle des listes ; l'exception et le blocage plus précis y restent
+    const rules: string = r.files.find((f: any) => f.path === 'zones/db.rpzr').content
+    expect(rules).toContain('ok.ads.example.com IN CNAME rpz-passthru.'); expect(rules).toContain('\nz.ok.ads.example.com IN CNAME .\n'); expect(rules).toContain('\nmauvais.example.net IN CNAME .\n'); expect(rpz).not.toContain('passthru')
   })
 })
 

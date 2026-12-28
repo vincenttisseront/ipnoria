@@ -143,8 +143,8 @@ describe('actions en un clic : liste blanche et noire', () => {
   })
   it('ajout en masse : doublons et lignes invalides comptés, remplacement signalé', async () => {
     const d = ['a.example.com', 'b.example.com', 'b.example.com', 'pas valide !', 'c.example.com']
-    expect((await operator.post('/api/filter/rules/bulk', { domains: d, action: 'block' })).json).toEqual({ added: 3, replaced: 0, existing: 0, covered: 0, invalid: 1 })
-    expect((await operator.post('/api/filter/rules/bulk', { domains: d, action: 'block' })).json).toEqual({ added: 0, replaced: 0, existing: 3, covered: 0, invalid: 1 })
+    expect((await operator.post('/api/filter/rules/bulk', { domains: d, action: 'block' })).json).toEqual({ added: 3, replaced: 0, existing: 0, covered: 0, invalid: 1, live: { state: 'pending', reason: 'never_deployed' } })   // rien n'a encore été déployé dans ce fichier
+    expect((await operator.post('/api/filter/rules/bulk', { domains: d, action: 'block' })).json).toMatchObject({ added: 0, replaced: 0, existing: 3, covered: 0, invalid: 1 })
     expect((await operator.post('/api/filter/rules/bulk', { domains: ['a.example.com'], action: 'allow' })).json).toMatchObject({ added: 0, replaced: 1 })
     code(await viewer.post('/api/filter/rules/bulk', { domains: ['x.example.com'], action: 'block' }), 403, 'forbidden'); code(await operator.post('/api/filter/rules/bulk', { domains: [], action: 'block' }), 400, 'validation')
   })
@@ -152,7 +152,7 @@ describe('actions en un clic : liste blanche et noire', () => {
     expect((await admin.get('/api/cockpit/summary')).json.pending).toBeGreaterThanOrEqual(5)
     const r = (await admin.post('/api/system/apply', { deploy: true })).json; expect(r).toMatchObject({ ok: true, deployed: true })
     expect((await admin.get('/api/cockpit/summary')).json.pending).toBe(0)
-    expect(readFileSync(join(GEN, 'zones/db.rpz'), 'utf8')).toContain('b.example.com')   // la règle est bien dans la zone RPZ déployée
+    expect(readFileSync(join(GEN, 'zones/db.rpzr'), 'utf8')).toContain('b.example.com')   // la règle est bien dans la zone RPZ déployée
   })
 })
 
@@ -232,16 +232,18 @@ describe('confidentialité : conservation, anonymisation, purge', () => {
   })
 })
 
-describe('déploiement automatique (option)', () => {
-  it('désactivé par défaut ; activé : une règle ajoutée est déployée SEULE, puis plus rien en attente', async () => {
+describe('ancien « déploiement automatique » : application en direct du filtrage pour tout le monde (0.28.0)', () => {
+  it('« administrateurs seulement » : la règle d\'un opérateur attend ; activé : elle est appliquée seule, sans déploiement complet, puis plus rien en attente', async () => {
     const n0 = (await rows('select count(*)::int n from deployments'))[0].n
+    await admin.put('/api/system/live', { filter: 'admin', addresses: 'admin' }); const l0 = (await rows("select count(*)::int n from audit_log where action = 'config_live'"))[0].n
     await operator.post('/api/cockpit/action', { domain: 'pas-auto.example.com', action: 'block' }); await sleep(4500)
-    expect((await rows('select count(*)::int n from deployments'))[0].n).toBe(n0)       // défaut : aucun déploiement sans demande
+    expect((await rows('select count(*)::int n from deployments'))[0].n).toBe(n0); expect((await rows("select count(*)::int n from audit_log where action = 'config_live'"))[0].n).toBe(l0)
     await admin.put('/api/cockpit/settings', { retentionDays: 7, anonymize: 'none', autoDeploy: true })
     await operator.post('/api/cockpit/action', { domain: 'auto.example.com', action: 'block' })
-    await until(async () => (await rows('select count(*)::int n from deployments'))[0].n > n0, 15000)
-    expect((await rows('select username, ok from deployments order by id desc limit 1'))[0]).toEqual({ username: 'cockpit (déploiement automatique)', ok: true })
-    expect((await admin.get('/api/cockpit/summary')).json).toMatchObject({ pending: 0, autoDeploy: true }); expect(readFileSync(join(GEN, 'zones/db.rpz'), 'utf8')).toContain('auto.example.com')
+    await until(async () => (await rows("select count(*)::int n from audit_log where action = 'config_live'"))[0].n > l0, 15000)
+    expect((await rows("select username from audit_log where action = 'config_live' order by id desc limit 1"))[0]).toEqual({ username: 'oper' }); expect((await rows('select count(*)::int n from deployments'))[0].n).toBe(n0)
+    const z = readFileSync(join(GEN, 'zones/db.rpzr'), 'utf8'); expect(z).toContain('\nauto.example.com IN CNAME'); expect(z).toContain('\npas-auto.example.com IN CNAME')   // le filtrage est publié d'un bloc : la règle qui attendait part aussi
+    expect((await admin.get('/api/cockpit/summary')).json).toMatchObject({ autoDeploy: true }); expect((await admin.get('/api/system/config-generation')).json.pending).toBe(false)
     await admin.put('/api/cockpit/settings', { retentionDays: 7, anonymize: 'none', autoDeploy: false })
   })
 })

@@ -49,7 +49,7 @@ Légende : ✅ fait · 🟡 partiel · ⬜ à faire.
 
 | 7 Keytab et domaine Kerberos répliqués entre les nœuds de données (chiffrés dans etcd, arbitre aveugle) | ✅ 0.6.1 (trois vrais etcd ; pas d'AD réel) |
 
-Constat à traiter : `rndc reload` ne relit pas le fichier d'une zone dynamique (`allow-update`) ; un déploiement qui modifie une telle zone doit passer par `rndc freeze`/`thaw` (qui fige les noms dynamiques) ou par un ajout via `nsupdate`. À arbitrer avec l'itération 5.
+~~Constat à traiter~~ ✅ 0.28.0 : `rndc reload` ne relit pas le fichier d'une zone dynamique (`allow-update`) ; `ddibuntu-reload` publie l'écart entre le dernier fichier appliqué et le nouveau dans la zone en service (`rndc freeze` / `thaw`), les noms reçus sont conservés.
 
 Ces itérations priment sur l'ordre ci-dessous, qui ne concerne que les fonctions hors cluster.
 

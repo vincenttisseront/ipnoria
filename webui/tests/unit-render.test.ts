@@ -111,7 +111,7 @@ describe('contenu généré', () => {
     const z = renderNamedZones([zone({ ddns_enabled: true, allow_transfer: ['10.0.0.0/8'] }), zone({ name: 's.org', type: 'secondary', masters: ['1.2.3.4'] }), zone({ name: 'f.org', type: 'forward', forwarders: ['5.6.7.8'] }), zone({ name: 'off.org', disabled: true })], dns)
     expect(z).toContain('allow-update { key "ddi-ddns"; }'); expect(z).toContain('allow-transfer { 10.0.0.0/8; }'); expect(z).toContain('primaries { 1.2.3.4; }')
     expect(z).toContain('type forward; forward only; forwarders { 5.6.7.8; }'); expect(z).not.toContain('off.org'); expect(z).toContain('zone "rpz.ddibuntu.local"')
-    expect(renderNamedOptions(dns, true)).toContain('response-policy { zone "rpz.ddibuntu.local" policy given; }')
+    expect(renderNamedOptions(dns, true)).toContain('response-policy { zone "rules.rpz.ddibuntu.local" policy given; zone "rpz.ddibuntu.local" policy given; } min-update-interval 1 ')   // les règles saisies avant les listes
     expect(renderNamedOptions({ ...dns, rpzEnabled: false }, false)).not.toContain('response-policy')
   })
   it('named.conf : formats exacts relus par root pour le secondaire du cluster', () => {

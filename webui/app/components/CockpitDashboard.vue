@@ -8,6 +8,9 @@ let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => { timer = setInterval(() => { if (!document.hidden) refresh() }, 15000) })
 onBeforeUnmount(() => clearInterval(timer))
 defineExpose({ refresh })
+// application en direct : pas de bandeau « à déployer » pendant qu'elle se fait, relecture dès qu'elle est terminée
+const liveRunning = useState<number>('live-running', () => 0)
+watch(useState<number>('live-rev', () => 0), () => refresh())
 const filter = useState<{ client: string }>('cockpit-filter', () => ({ client: '' }))
 const BIN: Record<string, number> = { '1 minute': 60_000, '5 minutes': 300_000, '15 minutes': 900_000, '1 hour': 3_600_000 }
 const MINS: Record<string, number> = { '15m': 15, '1h': 60, '6h': 360, '24h': 1440, '7d': 10080 }
@@ -54,7 +57,7 @@ const until = computed(() => (s.value?.blocking?.pausedUntil ? new Date(s.value.
     <UAlert v-if="s?.blocking.pausedUntil" color="warning" variant="subtle" icon="i-lucide-pause" :title="t('cockpit.paused_until', { h: until })">
       <template #actions><UButton v-if="isAdmin" size="xs" color="warning" variant="outline" :loading="busy" :label="t('cockpit.resume')" @click="pause(0)" /></template>
     </UAlert>
-    <UAlert v-if="s && s.pending > 0" color="info" variant="subtle" icon="i-lucide-rocket" :title="t('cockpit.pending', { n: s.pending })" :description="s.autoDeploy ? t('cockpit.auto_on') : t('cockpit.auto_off')">
+    <UAlert v-if="s && s.pending > 0 && !liveRunning" color="info" variant="subtle" icon="i-lucide-rocket" :title="t('cockpit.pending', { n: s.pending })" :description="s.autoDeploy ? t('cockpit.auto_on') : t('cockpit.auto_off')">
       <template #actions><UButton v-if="isAdmin && !s.autoDeploy" size="xs" :loading="busy" :label="t('apply.deploy')" @click="deploy" /></template>
     </UAlert>
 

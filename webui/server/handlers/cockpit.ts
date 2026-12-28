@@ -5,6 +5,7 @@ import { audit, fail, qint, qstr, route } from '../utils/router'
 import { one, query, setSetting, tx } from '../utils/db'
 import { normDomain } from '../utils/net'
 import { loadDns } from '../utils/apply'
+import { loadLive, saveLive } from '../utils/live'
 import { COCKPIT_DEFAULTS, applyRule, getPause, loadCockpit, pendingChanges, resumeBlocking, setBlocking, touchFilter } from '../utils/filterstate'
 
 const RANGES: Record<string, { mins: number; bin: string }> = { '15m': { mins: 15, bin: '1 minute' }, '1h': { mins: 60, bin: '1 minute' }, '6h': { mins: 360, bin: '5 minutes' }, '24h': { mins: 1440, bin: '15 minutes' }, '7d': { mins: 10080, bin: '1 hour' } }
@@ -52,9 +53,9 @@ route('POST', '/cockpit/action', 'operator', async (c) => {
   let result: string
   if (b.action === 'remove') result = (await query('delete from filter_rules where domain = $1 returning id', [domain])).length ? 'removed' : 'absent'
   else result = await tx((cl) => applyRule(cl, domain, b.action as 'allow' | 'block', b.comment ?? 'ajouté depuis le cockpit'))
-  await touchFilter()
   await audit(c, 'cockpit_action', 'filter_rule', domain, { action: b.action, result })
-  return { ok: true, domain, result, pending: await pendingChanges() }
+  const live = await touchFilter(c.user, 'rules')
+  return { ok: true, domain, result, pending: await pendingChanges(), ...live }
 })
 
 // Pause du blocage : le RPZ est retiré puis redéployé ; la fin de pause est rétablie automatiquement (même après un redémarrage)
@@ -76,8 +77,11 @@ route('POST', '/cockpit/pause', 'admin', async (c) => {
 
 route('GET', '/cockpit/settings', 'viewer', async () => ({ ...(await loadCockpit()), queryLog: (await loadDns()).queryLog }))
 route('PUT', '/cockpit/settings', 'admin', async (c) => {
-  const b = await c.body(z.object({ retentionDays: z.number().int().min(0).max(90), anonymize: z.enum(['none', 'mask']), autoDeploy: z.boolean() }))
-  await setSetting('cockpit', { ...COCKPIT_DEFAULTS, ...b })
+  const b = await c.body(z.object({ retentionDays: z.number().int().min(0).max(90), anonymize: z.enum(['none', 'mask']), autoDeploy: z.boolean().optional() }))   // « autoDeploy » absent : inchangé
+  // ancien interrupteur « déploiement automatique » : c'est maintenant le niveau « tout le monde » de l'application en direct du filtrage
+  const lv = await loadLive(), auto = b.autoDeploy ?? lv.filter === 'all'
+  await saveLive({ ...lv, filter: auto ? 'all' : lv.filter === 'all' ? 'operator' : lv.filter })
+  await setSetting('cockpit', { ...COCKPIT_DEFAULTS, ...b, autoDeploy: auto })
   if (b.retentionDays > 0) await query('delete from dns_queries where at < now() - make_interval(days => $1)', [b.retentionDays]); else await query('delete from dns_queries')
   await audit(c, 'cockpit_settings', 'settings', 'cockpit', b)
   return { ok: true }

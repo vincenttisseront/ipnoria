@@ -117,7 +117,7 @@ describe('vues DNS', () => {
     expect(z).toContain('match-clients { 10.0.0.0/8; localhost; };'); expect(z).toContain('match-clients { any; };')
     expect(z).toMatch(/zone "example\.test" [^\n]*db\.interne\.example\.test/); expect(z).toMatch(/zone "example\.test" [^\n]*db\.externe\.example\.test/)
     expect(z).toContain('db.rpz-interne'); expect(z).toContain('db.rpz-externe'); expect(z).not.toMatch(/db\.rpz"/)
-    for (const f of ['db.interne.example.test', 'db.externe.example.test', 'db.rpz-interne', 'db.rpz-externe']) expect(existsSync(join(GEN, 'zones', f)), f).toBe(true)
+    for (const f of ['db.interne.example.test', 'db.externe.example.test', 'db.rpz-interne', 'db.rpz-externe', 'db.rpzr-interne', 'db.rpzr-externe']) expect(existsSync(join(GEN, 'zones', f)), f).toBe(true)
     expect(readFileSync(join(GEN, 'zones', 'db.externe.example.test'), 'utf8')).toContain('203.0.113.80')
     expect(readFileSync(join(GEN, 'zones', 'db.interne.example.test'), 'utf8')).toContain('10.0.0.80')
     expect(existsSync(join(GEN, 'zones', 'db.example.test'))).toBe(false)

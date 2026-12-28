@@ -75,10 +75,10 @@ async function doBulk() {
   try { bulkRes.value = await api.call('POST', '/filter/rules/bulk', { domains: bulkText.value.split(/[\s,;]+/).filter(Boolean), action: bulkAction.value }); bulkText.value = '' } catch (e: any) { bulkErr.value = e.info?.message ?? t('err.internal') }
 }
 const { data: ck } = await useFetch<any>('/api/cockpit/settings')
-const cf = reactive<any>({ retentionDays: 7, anonymize: 'none', autoDeploy: false })
-watch(ck, (s) => { if (s) Object.assign(cf, { retentionDays: s.retentionDays, anonymize: s.anonymize, autoDeploy: s.autoDeploy }) }, { immediate: true })
+const cf = reactive<any>({ retentionDays: 7, anonymize: 'none' })
+watch(ck, (s) => { if (s) Object.assign(cf, { retentionDays: s.retentionDays, anonymize: s.anonymize }) }, { immediate: true })
 async function saveCk() {
-  try { await api.call('PUT', '/cockpit/settings', { retentionDays: Number(cf.retentionDays), anonymize: cf.anonymize, autoDeploy: cf.autoDeploy }); toast.add({ title: t('common.saved'), color: 'success', icon: 'i-lucide-check' }) }
+  try { await api.call('PUT', '/cockpit/settings', { retentionDays: Number(cf.retentionDays), anonymize: cf.anonymize }); toast.add({ title: t('common.saved'), color: 'success', icon: 'i-lucide-check' }) }
   catch (e: any) { toast.add({ title: e.info?.message ?? t('err.internal'), color: 'error' }) }
 }
 async function purge() {
@@ -149,11 +149,11 @@ async function purge() {
         <div class="md:col-span-2 flex justify-end"><UButton v-if="isAdmin" type="submit" :label="t('common.save')" /></div>
       </form>
     </UCard>
+    <UCard class="max-w-2xl"><template #header><span class="font-medium">{{ t('live.title') }}</span></template><LiveSettings only="filter" /></UCard>
     <UCard class="max-w-2xl"><template #header><span class="font-medium">{{ t('cockpit.settings') }}</span></template>
       <form class="grid gap-3 md:grid-cols-2" @submit.prevent="saveCk">
         <UFormField :label="t('cockpit.retention')" :help="t('cockpit.retention_hint')"><UInput v-model.number="cf.retentionDays" type="number" min="0" max="90" class="w-full" :disabled="!isAdmin" /></UFormField>
         <UFormField :label="t('cockpit.anonymize')" :help="t('cockpit.anonymize_hint')"><USelect v-model="cf.anonymize" :items="[{ label: t('cockpit.anon_none'), value: 'none' }, { label: t('cockpit.anon_mask'), value: 'mask' }]" class="w-full" :disabled="!isAdmin" /></UFormField>
-        <UFormField :label="t('cockpit.autodeploy')" :help="t('cockpit.autodeploy_hint')" class="md:col-span-2"><USwitch v-model="cf.autoDeploy" :disabled="!isAdmin" /></UFormField>
         <div class="md:col-span-2 flex justify-between"><UButton v-if="isAdmin" color="error" variant="outline" icon="i-lucide-eraser" :label="t('cockpit.purge')" @click="purge" /><UButton v-if="isAdmin" type="submit" :label="t('common.save')" /></div>
       </form></UCard>
     </div>
