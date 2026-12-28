@@ -412,8 +412,8 @@ describe('filtrage DNS (RPZ)', () => {
   it('paramètres RPZ puis génération : zone RPZ valide pour named-checkzone et named-checkconf', async () => {
     expect((await admin.put('/api/filter/settings', { rpzEnabled: true, rpzAction: 'nxdomain', sinkhole4: '0.0.0.0', sinkhole6: '::' })).status).toBe(200)
     const r = (await admin.get('/api/system/render')).json
-    const rpz = r.files.find((f: any) => f.path === 'zones/db.rpz'); expect(rpz.content).toContain('adulte1.example.net IN CNAME .'); expect(rpz.content).toContain('ok.example.net IN CNAME rpz-passthru.')
-    expect(rpz.content).not.toContain('ok.example.net IN CNAME .\n'); expect(r.files.find((f: any) => f.path === 'named.conf.options').content).toContain('response-policy')
+    const rpz = r.files.find((f: any) => f.path === 'zones/db.rpz'); expect(rpz.content).toContain('adulte1.example.net IN CNAME .'); const rules = r.files.find((f: any) => f.path === 'zones/db.rpzr'); expect(rules.content).toContain('ok.example.net IN CNAME rpz-passthru.')
+    expect(rules.content).not.toContain('ok.example.net IN CNAME .\n'); expect(r.files.find((f: any) => f.path === 'named.conf.options').content).toContain('response-policy')
   })
   it('statistiques : import d’un journal BIND, courbes et catégories', async () => {
     const t = new Date(Date.now() - 120000).toISOString()
@@ -469,13 +469,13 @@ describe('génération, validation et déploiement', () => {
     for (const c of r.results) if (c.ok !== true) console.log('   ', c.name, c.output)
     expect(r.results.every((c: any) => c.ok === true)).toBe(true); expect(r.ok).toBe(true); expect(r.deployed).toBe(false)
     const names = r.results.map((c: any) => c.name)
-    expect(names).toEqual(expect.arrayContaining(['named-checkconf', 'kea-dhcp4 -t', 'named-checkzone example.com', 'named-checkzone ad.corp.local', 'named-checkzone rpz.ddibuntu.local']))
+    expect(names).toEqual(expect.arrayContaining(['named-checkconf', 'kea-dhcp4 -t', 'named-checkzone example.com', 'named-checkzone ad.corp.local', 'named-checkzone rpz.ddibuntu.local', 'named-checkzone rules.rpz.ddibuntu.local']))
     expect(existsSync(join(GEN, 'named.conf.zones'))).toBe(false)   // validé mais pas déployé
   })
   it('déploiement : fichiers écrits, numéros de série incrémentés, zones marquées à jour, secret Kea en 0640', async () => {
     const before = (await admin.get('/api/dns/zones')).json.items.find((z: any) => z.name === 'example.com'); expect(before.dirty).toBe(true)
     const r = (await admin.post('/api/system/apply', { deploy: true })).json; expect(r.deployed).toBe(true)
-    for (const f of ['named.conf.options', 'named.conf.zones', 'kea-dhcp4.conf', 'zones/db.example.com', 'zones/db.rpz']) expect(existsSync(join(GEN, f)), f).toBe(true)
+    for (const f of ['named.conf.options', 'named.conf.zones', 'kea-dhcp4.conf', 'zones/db.example.com', 'zones/db.rpz', 'zones/db.rpzr']) expect(existsSync(join(GEN, f)), f).toBe(true)
     const after = (await admin.get('/api/dns/zones')).json.items.find((z: any) => z.name === 'example.com')
     expect(after.dirty).toBe(false); expect(Number(after.serial)).toBeGreaterThan(Number(before.serial)); expect(readFileSync(join(GEN, 'zones/db.example.com'), 'utf8')).toContain(`( ${after.serial} `)
     expect(readFileSync(join(GEN, 'named.conf.zones'), 'utf8')).toContain(`file "${GEN}/zones/db.example.com"`)

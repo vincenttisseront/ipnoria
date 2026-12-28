@@ -56,13 +56,14 @@ options {
   dnssec-validation no;
   check-names primary warn;
   querylog no;
-  response-policy { zone "rpz.ddibuntu.local" policy given; } qname-wait-recurse no;
+  response-policy { zone "rules.rpz.ddibuntu.local" policy given; zone "rpz.ddibuntu.local" policy given; } min-update-interval 1 qname-wait-recurse no;
 };
 CONF
   cat > "$d/gen/named.conf.zones" <<CONF
 // Généré par Ipnoria — ne pas modifier à la main.
 zone "corp.test" { type primary; file "$d/zones/db.corp.test"; notify yes; allow-update { key "ddi-ddns"; }; };
 zone "static.test" { type primary; file "$d/zones/db.static.test"; notify yes; allow-transfer { 127.0.0.2; }; };
+zone "rules.rpz.ddibuntu.local" { type primary; file "$d/zones/db.rpzr"; allow-query { none; }; };
 zone "rpz.ddibuntu.local" { type primary; file "$d/zones/db.rpz"; allow-query { none; }; };
 CONF
   printf '{"Dhcp4":{"interfaces-config":{"interfaces":["lo"]},"control-socket":{"socket-type":"unix","socket-name":"/run/kea/kea4-ctrl-socket"},"lease-database":{"type":"memfile","persist":false},"subnet4":[]}}' > "$d/gen/kea-dhcp4.conf"
@@ -72,7 +73,9 @@ write_zones() { # write_zones SERIAL "enregistrements supplémentaires" "règles
   printf '$ORIGIN corp.test.\n$TTL 300\n@ IN SOA ns1.corp.test. root.corp.test. ( %s 3600 600 86400 300 )\n@ IN NS ns1.corp.test.\nns1 IN A 127.0.3.1\nwww IN A 10.20.0.10\n%s\n' "$1" "$2" > "$d/gen/zones/db.corp.test"
   printf '$ORIGIN static.test.\n$TTL 300\n@ IN SOA ns1.static.test. root.static.test. ( %s 3600 600 86400 300 )\n@ IN NS ns1.static.test.\nns1 IN A 127.0.3.1\nwww IN A 10.30.0.10\n%s\n' "$1" "$2" > "$d/gen/zones/db.static.test"
   printf '$ORIGIN rpz.ddibuntu.local.\n$TTL 300\n@ IN SOA localhost. root.localhost. ( %s 3600 600 86400 300 )\n@ IN NS localhost.\n%s\n' "$1" "$3" > "$d/gen/zones/db.rpz"
+  rules_zone "$1" ""
 }
+rules_zone() { printf '$ORIGIN rules.rpz.ddibuntu.local.\n$TTL 300\n@ IN SOA localhost. root.localhost. ( %s 3600 600 86400 300 )\n@ IN NS localhost.\n%s\n' "$1" "$2" > "$(nodes_dir 1)/gen/zones/db.rpzr"; }   # rules_zone SERIAL "règles saisies"
 rl() { # rl N [option]
   local d; d="$(nodes_dir "$1")"; shift
   env DDI_GENERATED_DIR="$d/gen" DDI_BIND_ETC="$d/bind" DDI_ZONES_RUNTIME_DIR="$d/zones" DDI_KEA_ETC="$d/kea" DDI_STATE_DIR="$d/state" DDI_CLUSTER_DIR="$d/cl" \
@@ -151,6 +154,12 @@ expect_eq "n2 : nouvel enregistrement" "10.20.0.20" "$(q @$IP2 api.static.test A
 expect_eq "n2 : liste de transfert propre à la zone conservée + clé du cluster (AXFR signé accepté)" "1" "$(dig +tries=1 +time=3 -y hmac-sha256:ddi-xfr:$XSECRET @$IP1 static.test AXFR | grep -c 'api.static.test')"
 wait_cond 30 "n2 applique la nouvelle règle RPZ" 'dig +tries=1 +time=3 @$IP2 evil.example A | grep -q "status: NXDOMAIN"'
 
+# application en direct (0.28.0) : seule la petite zone des règles change ; les zones qui n'ont pas bougé ne sont pas relues, le secondaire suit par transfert
+BEFORE="$(stat -c %Y.%Z "$(nodes_dir 1)/zones/db.rpz")"; rules_zone 260 "regle.example CNAME ."; check "n1 : application d'une règle seule" rl 1; reload_named 1
+expect_eq "n1 : la zone des listes n'est pas réécrite" "$BEFORE" "$(stat -c %Y.%Z "$(nodes_dir 1)/zones/db.rpz")"
+wait_cond 5 "n1 applique la règle" 'dig +tries=1 +time=3 @$IP1 regle.example A | grep -q "^rules.rpz.ddibuntu.local"'
+wait_cond 15 "n2 applique la règle reçue par transfert" 'dig +tries=1 +time=3 @$IP2 regle.example A | grep -q "^rules.rpz.ddibuntu.local"'
+
 echo "== Secondaire redémarré : repart de sa copie, rattrape le primaire =="
 kill "$NPID2"; wait "$NPID2" 2>/dev/null; sleep 1
 write_zones 300 "api IN A 10.20.0.20
@@ -194,8 +203,10 @@ wait_cond 20 "n2 applique toujours la RPZ" 'dig +tries=1 +time=3 @$IP2 bad.examp
 echo "== Réintégration : n1 revient comme secondaire de n2 (série plus récente chez n1) =="
 # n1 (arrêté) avait une zone plus récente que celle de n2 (mises à jour jamais transférées) : sans purge, un secondaire garderait sa copie « à jour »
 echo primary > "$(nodes_dir 1)/state/bind-role"
-sed -i -E 's/\( [0-9]+ /( 900 /' "$(nodes_dir 1)/zones/db.corp.test"; echo 'perdu IN A 10.20.0.55' >> "$(nodes_dir 1)/zones/db.corp.test"
-expect_eq "banc : la zone de n1 porte une série plus récente que celle de n2" "1" "$(grep -c '( 900 ' "$(nodes_dir 1)/zones/db.corp.test")"
+# (zone dynamique : depuis la 0.28.0 son fichier est celui que BIND écrit, plus la copie de la console ; on en repart avec une série 900)
+named-compilezone -k ignore -i none -s full -f text -F text -o "$W/plus-recent" corp.test "$(nodes_dir 1)/zones/db.corp.test" >/dev/null 2>&1
+{ awk '$4 == "SOA" { $7 = 900 } { print }' "$W/plus-recent"; echo 'perdu.corp.test. 300 IN A 10.20.0.55'; } > "$(nodes_dir 1)/zones/db.corp.test"; rm -f "$(nodes_dir 1)/zones/db.corp.test.jnl"
+expect_eq "banc : la zone de n1 porte une série plus récente que celle de n2" "1" "$(grep -cE 'SOA .* 900 ' "$(nodes_dir 1)/zones/db.corp.test")"
 for f in named.conf.options named.conf.zones; do sed "s|$(nodes_dir 2)/|$(nodes_dir 1)/|g" "$(nodes_dir 2)/gen/$f" > "$(nodes_dir 1)/gen/$f"; done
 rm -rf "$(nodes_dir 1)/gen/zones"
 check "n1 : ddibuntu-reload --replica (ancien primaire)" rl 1 --replica

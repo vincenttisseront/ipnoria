@@ -17,6 +17,7 @@ import { mergedHealth } from '../utils/alert-rules'
 import { alertSummary, SILENCED_SQL } from '../utils/alert-engine'
 import { loadConfig } from '../utils/alert-config'
 import { fileUpdateRequest, installedVersion, isBusy, readUpdateStatus } from '../utils/selfupdate'
+import { LIVE_LEVELS, loadLive, saveLive, ticketView } from '../utils/live'
 import { canRestart, readServiceResult, serviceRequestPending } from '../utils/services'
 
 route('GET', '/system/config-generation', 'viewer', async () => configState())
@@ -72,6 +73,18 @@ route('POST', '/system/apply', 'admin', async (c) => {
   const r = await applyConfig({ deploy: b.deploy, username: c.user!.username })
   await audit(c, b.deploy ? 'config_deploy' : 'config_validate', 'config', undefined, { ok: r.ok, deployed: r.deployed })
   return r
+})
+// Application en direct des modifications simples : réglage (commun au cluster) et suivi d'une application
+route('GET', '/system/live', 'viewer', async () => loadLive())
+route('PUT', '/system/live', 'admin', async (c) => {
+  const b = await c.body(z.object({ filter: z.enum(LIVE_LEVELS), addresses: z.enum(LIVE_LEVELS) }).strict())
+  const s = await saveLive(b)
+  await audit(c, 'live_settings', 'settings', 'live_apply', b)
+  return s
+})
+route('GET', '/system/live/:ticket', 'viewer', async (c) => {
+  if (!/^\d{1,16}$/.test(c.params.ticket ?? '')) fail(400, 'invalid_id')
+  return ticketView(Number(c.params.ticket))
 })
 route('GET', '/system/deployments', 'admin', async () => { await reconcileDeployments(); return { items: await query('select id, at, username, ok, applied, apply_message, snapshot_id, files, results from deployments order by id desc limit 30') } })
 

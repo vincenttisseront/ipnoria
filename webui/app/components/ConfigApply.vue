@@ -16,11 +16,13 @@ async function run(deploy: boolean) {
 const reload = ref<any>(null)
 async function loadReload() { try { reload.value = (await api.call<any>('GET', '/system/reload-status', undefined, { silent: true })).status } catch { /* droits insuffisants */ } }
 onMounted(() => { void loadFiles(); void loadReload() })
+watch(useState<number>('live-rev', () => 0), () => { void loadFiles(); void loadReload() })   // une application en direct vient de se terminer
 const current = computed(() => files.value?.files?.find((f: any) => f.path === sel.value))
 </script>
 
 <template>
   <div class="grid gap-4 lg:grid-cols-2">
+    <div class="flex flex-col gap-4">
     <UCard>
       <template #header><span class="font-medium">{{ t('apply.title') }}</span></template>
       <p class="text-sm text-muted mb-3">{{ t('apply.desc') }}</p>
@@ -38,6 +40,11 @@ const current = computed(() => files.value?.files?.find((f: any) => f.path === s
         <li v-for="wn in result.warnings" :key="wn" class="text-warning text-xs">⚠ {{ t(`apply.warn.${wn.split(':')[0]}`, { name: wn.split(':')[1] ?? '' }) }}</li>
       </ul>
     </UCard>
+    <UCard>
+      <template #header><span class="font-medium">{{ t('live.title') }}</span></template>
+      <LiveSettings />
+    </UCard>
+    </div>
     <UCard>
       <template #header><div class="flex items-center gap-2"><span class="font-medium">{{ t('apply.files') }}</span><div class="flex-1" /><USelect v-if="files" v-model="sel" :items="files.files.map((f: any) => ({ label: f.path, value: f.path }))" size="sm" class="w-64" :aria-label="t('apply.files')" /></div></template>
       <pre v-if="current" class="text-xs font-mono overflow-auto max-h-[calc(100vh-24rem)] whitespace-pre">{{ current.content }}</pre>

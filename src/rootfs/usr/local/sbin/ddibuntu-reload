@@ -22,25 +22,38 @@ case "${1:-}" in
   *) echo "usage : ddibuntu-reload [--kea-only|--replica|--promote]" >&2; exit 2 ;;
 esac
 BACKUP="$STATE/backup"
-STATUS="$STATE/reload-status"; ROLLED_BACK=0
+APPLIED="$STATE/applied-zones"    # zones dynamiques : dernier fichier déposé par la console et appliqué (sert à ne publier que l'écart, voir zone_publish)
+STATUS="$STATE/reload-status"; ROLLED_BACK=0; MARKER=""
 log() { printf 'ddibuntu-reload: %s\n' "$*"; logger -t ddibuntu-reload -- "$*" 2>/dev/null || true; }
-# Résultat lisible par la console web (aucune donnée sensible) : at=epoch, ok=1|0, message=une ligne
+# Demande de la console (contenu de « .deployed », un nombre) : recopiée dans le résultat, elle dit à la console QUELLE demande a été appliquée.
+marker() { head -c 20 "$GEN/.deployed" 2>/dev/null | tr -cd '0-9' || true; }
+# Une demande déposée PENDANT cette application n'est pas toujours vue par l'unité .path (elle n'observe pas tant que le service tourne) : on repart.
+again_if_newer() {
+  [ "$MODE" = full ] && [ -n "$MARKER" ] || return 0
+  local now; now="$(marker)"
+  [ -n "$now" ] && [ "$now" != "$MARKER" ] || return 0
+  log "nouvelle demande déposée pendant l'application : nouveau passage"
+  rm -rf "${ptmp:-}" "${adtmp:-}" "${dynsrc:-}"
+  exec bash "$0"
+}
+# Résultat lisible par la console web (aucune donnée sensible) : at=epoch, ok=1|0, marker=demande appliquée, message=une ligne
 status() {
   local m; m="$(printf '%s' "$2" | tr '\n\r' '  ' | cut -c1-300)"
   mkdir -p "$STATE" 2>/dev/null || return 0
-  { printf 'at=%s\nok=%s\nmessage=%s\n' "$(date +%s)" "$1" "$m" > "$STATUS.new" && chmod 0644 "$STATUS.new" && mv -f "$STATUS.new" "$STATUS"; } 2>/dev/null || true
+  { printf 'at=%s\nok=%s\n%smessage=%s\n' "$(date +%s)" "$1" "${MARKER:+marker=$MARKER$'\n'}" "$m" > "$STATUS.new" && chmod 0644 "$STATUS.new" && mv -f "$STATUS.new" "$STATUS"; } 2>/dev/null || true
 }
 fail() {
   local m="$*"
   if [ "$ROLLED_BACK" -eq 1 ]; then m="$m (retour arrière automatique effectué)"; fi
   printf 'ddibuntu-reload: ERREUR : %s\n' "$m" >&2; logger -t ddibuntu-reload -p user.err -- "$m" 2>/dev/null || true
-  status 0 "$m"; exit 1
+  status 0 "$m"; again_if_newer; exit 1
 }
 
 [ "$(id -u)" -eq 0 ] || fail "à lancer en root"
 # une seule application à la fois (la console, « follow » du cluster et les essais peuvent la lancer en même temps)
 exec 9>"${DDI_LOCK_FILE:-/run/ddibuntu-reload.lock}"
 flock -w 120 9 || fail "une autre application de configuration est en cours depuis plus de 2 minutes"
+if [ "$MODE" = full ]; then MARKER="$(marker)"; fi     # lue AVANT les fichiers : un dépôt plus récent déclenchera un nouveau passage
 req="named.conf.options named.conf.zones kea-dhcp4.conf"; if [ "$MODE" = kea-only ]; then req="kea-dhcp4.conf"; fi
 for f in $req; do [ -f "$GEN/$f" ] || fail "fichier absent : $GEN/$f"; done
 
@@ -329,6 +342,112 @@ install_named() {
   install -m 0644 -o root -g bind "$t/local" "$BIND_ETC/named.conf.local"
   rm -rf "$t"
 }
+# ---- Zones dynamiques (allow-update / update-policy) ----
+# BIND ne relit pas le fichier d'une telle zone (« rndc reload » l'ignore) et y écrit lui-même les noms reçus (DHCP, postes du domaine) : recopier le
+# fichier de la console par-dessus ne publiait rien, puis faisait perdre ces noms au redémarrage suivant. On publie donc seulement l'ÉCART entre le
+# dernier fichier appliqué et le nouveau, dans le contenu vivant de la zone, figée le temps de l'opération (rndc freeze / thaw).
+dyn_zones() {   # $1 = configuration des zones ; sort « fichier<TAB>zone<TAB>vue » pour chaque zone primaire dynamique
+  python3 - "$1" "$ZONES" <<'PY'
+import re, sys
+view = ""
+try: lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
+except OSError: sys.exit(0)
+for l in lines:
+    m = re.fullmatch(r'view "([a-z][a-z0-9-]{0,30})" \{', l)
+    if m: view = m.group(1); continue
+    if l == "};": view = ""; continue
+    m = re.match(r'zone "([A-Za-z0-9._-]+)" \{ type primary; file "%s/(db\.[A-Za-z0-9._-]+)";(.*)$' % re.escape(sys.argv[2]), l)
+    if m and re.search(r" (allow-update|update-policy) \{", m.group(3)): print("%s\t%s\t%s" % (m.group(2), m.group(1), view))
+PY
+}
+zone_merge() {   # zone_merge BASE|- NOUVEAU COURANT SORTIE ZONE : fichiers au format complet de named-compilezone (un enregistrement par ligne, noms absolus)
+  python3 - "$@" <<'PY'
+import sys
+base, new, cur, out, zone = sys.argv[1:6]
+def load(p):
+    soa, recs = None, {}
+    for l in open(p, encoding="utf-8"):
+        f = l.rstrip("\n").split(None, 4)
+        if len(f) < 5 or f[2] != "IN": continue
+        if f[3] == "SOA": soa = f; continue
+        recs[(f[0].lower(), f[3], f[4])] = f[1]        # clé sans le TTL : un nom rafraîchi par une mise à jour dynamique reste le même enregistrement
+    if soa is None: sys.exit("SOA absent : " + p)
+    return soa, recs
+nsoa, n = load(new); csoa, c = load(cur)
+b = load(base)[1] if base != "-" else None
+gone = [k for k in (b or {}) if k not in n]
+came = [k for k in n if (k not in b or b[k] != n[k])] if b is not None else [k for k in n if k not in c]
+res = {k: t for k, t in c.items() if k not in set(gone)}
+for k in came: res[k] = n[k]
+ns, cs = nsoa[4].split(), csoa[4].split()
+same_soa = ns[:2] + ns[3:] == cs[:2] + cs[3:] and nsoa[1] == csoa[1]
+if res == c and same_soa: sys.exit(3)                  # rien à publier
+ns[2] = str(max(int(ns[2]), int(cs[2]) + 1))          # toujours plus grand que ce que BIND a déjà servi
+with open(out, "w", encoding="utf-8") as fh:
+    fh.write("$ORIGIN %s.\n%s %s IN SOA %s\n" % (zone, nsoa[0], nsoa[1], " ".join(ns)))
+    for (name, typ, data), ttl in res.items(): fh.write("%s %s IN %s %s\n" % (name, ttl, typ, data))
+PY
+}
+full_text() { named-compilezone -k ignore -i none -s full -f text -F text -o "$3" "${@:4}" "$1" "$2" >/dev/null 2>&1; }   # full_text ZONE FICHIER SORTIE [-j]
+live_serial() { rndc zonestatus "$@" 2>/dev/null | sed -n 's/^serial: \([0-9]*\)$/\1/p'; }
+text_serial() { awk '$3 == "IN" && $4 == "SOA" { print $7; exit }' "$1" 2>/dev/null; }
+until_ok() { local n=0; while ! "$@"; do n=$((n + 1)); [ "$n" -lt 50 ] || return 1; sleep 0.1; done; }     # 5 s au plus
+zone_publish() {   # zone_publish FICHIER ZONE VUE BASE|- NOUVEAU : publie l'écart BASE → NOUVEAU ; code 1 = échec, la zone garde son contenu
+  local f="$ZONES/$1" z="$2" at=("$2") base="$4" new="$5" t rc=0 live=0 b=- want=""
+  if [ -n "$3" ]; then at=("$2" IN "$3"); fi
+  t="$(mktemp -d "$STATE/.zone.XXXXXX")"
+  full_text "$z" "$new" "$t/new" || { rm -rf "$t"; return 1; }
+  if [ "$base" != - ]; then full_text "$z" "$base" "$t/base" && b="$t/base"; fi
+  if [ -z "${DDI_RELOAD_NOSERVICES:-}" ] && rndc freeze "${at[@]}" >/dev/null 2>&1; then live=1; fi      # sinon : BIND arrêté ou zone pas encore chargée, on travaille sur le fichier et son journal
+  if [ "$live" = 1 ]; then
+    # « freeze » rend la main même si une écriture du fichier est encore en cours (BIND vient de démarrer) : on attend que le fichier soit celui de la zone servie
+    dumped() { full_text "$z" "$f" "$t/cur" && [ "$(text_serial "$t/cur")" = "$(live_serial "${at[@]}")" ]; }
+    until_ok dumped || { rc=1; ZONE_ERR="BIND n'a pas écrit la zone sur le disque"; }
+  else full_text "$z" "$f" "$t/cur" -j || full_text "$z" "$f" "$t/cur" || rc=1; fi
+  if [ "$rc" = 0 ]; then
+    zone_merge "$b" "$t/new" "$t/cur" "$t/out" "$z" 2>"$t/err" || rc=$?
+    if [ "$rc" = 3 ]; then rc=0
+    elif [ "$rc" = 0 ] && named-checkzone -k warn "$z" "$t/out" >"$t/err" 2>&1; then
+      want="$(text_serial "$t/out")"
+      install -m 0640 -o bind -g bind "$t/out" "$f.new" && mv -f "$f.new" "$f"
+      if [ "$live" = 0 ]; then rm -f "$f.jnl"; fi
+    else rc=1; ZONE_ERR="$(tail -n 3 "$t/err" | tr '\n' ' ' | cut -c1-200)"; fi
+  fi
+  if [ "$live" = 1 ]; then
+    rndc thaw "${at[@]}" >/dev/null 2>&1 || rc=1
+    # la relecture est asynchrone : on ne dit « publié » que lorsque BIND sert ce numéro de série (ou plus, si un nom vient d'être reçu)
+    reread() { local n; n="$(live_serial "${at[@]}")"; [ -n "$n" ] && [ "$n" -ge "$want" ]; }
+    if [ "$rc" = 0 ] && [ -n "$want" ] && ! until_ok reread; then rc=1; ZONE_ERR="BIND n'a pas relu la zone"; fi
+  fi
+  rm -rf "$t"; return "$rc"
+}
+# ---- Kea : ne pas interrompre le service pour rien ----
+kea_active() { systemctl is-active --quiet kea-dhcp4-server 2>/dev/null; }
+kea_only_reservations() {   # $1 = ancienne configuration, $2 = nouvelle : seules des réservations diffèrent
+  python3 - "$1" "$2" <<'PY' 2>/dev/null
+import json, sys
+def load(p):
+    d = json.load(open(p))
+    for s in d["Dhcp4"].get("subnet4", []): s.pop("reservations", None)
+    return d
+sys.exit(0 if load(sys.argv[1]) == load(sys.argv[2]) else 1)
+PY
+}
+kea_hot_reload() {   # « config-reload » par la prise de contrôle : aucun arrêt du DHCP ; code non nul = à recharger autrement
+  python3 - "$KEA_ETC/kea-dhcp4.conf" <<'PY' 2>/dev/null
+import json, socket, sys
+path = json.load(open(sys.argv[1]))["Dhcp4"]["control-socket"]["socket-name"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(20); s.connect(path)
+s.sendall(b'{"command": "config-reload"}')
+buf = b""
+while True:
+    part = s.recv(65536)
+    if not part: break
+    buf += part
+r = json.loads(buf)
+sys.exit(0 if (r[0] if isinstance(r, list) else r).get("result") == 0 else 1)
+PY
+}
 # Rôle BIND de ce nœud : primary (déploiement local avec un pair) · secondary (--replica : zones transférées) · none (nœud seul / arbitre)
 bind_role=none
 prev_bind_role="$(cat "$STATE/bind-role" 2>/dev/null || true)"     # rôle appliqué la dernière fois (écrit par ce script seul)
@@ -349,7 +468,7 @@ check_kea "$GEN/kea-dhcp4.conf"
 if [ "$MODE" != kea-only ]; then check_named "$GEN/named.conf.options"; check_named "$GEN/named.conf.zones"; fi
 shopt -s nullglob
 if [ "$MODE" = full ]; then for z in "$GEN"/zones/db.*; do check_zone "$z"; done; fi
-ptmp=""; adtmp=""; trap 'rm -rf "${ptmp:-}" "${adtmp:-}"' EXIT
+ptmp=""; adtmp=""; dynsrc=""; trap 'rm -rf "${ptmp:-}" "${adtmp:-}" "${dynsrc:-}"' EXIT
 if [ "$MODE" != kea-only ]; then
   # recomposition des « update-policy » et ajout du keytab GSS-TSIG AVANT toute modification : un dépôt refusé ne touche à rien
   [ -d "$STATE" ] || install -d -m 0755 "$STATE"   # ne JAMAIS changer les droits d’un dossier existant : la console (ddiconsole) doit le traverser
@@ -375,6 +494,20 @@ if [ "$MODE" = promote ]; then
 fi
 
 # ---- Sauvegarde puis installation ----
+declare -A dyn=(); dyn_queue=(); dyn_done=(); zones_changed=()
+is_dyn() { [ -n "${dyn[${1%.jnl}]:-}" ]; }     # le journal d'une zone dynamique suit sa zone
+if [ "$MODE" = full ]; then
+  # dynamique DANS la configuration en service ET dans la nouvelle, avec un fichier vivant : BIND en est le propriétaire
+  declare -A was=()
+  while IFS=$'\t' read -r f _; do was[$f]=1; done < <(dyn_zones "$BIND_ETC/named.conf.local")
+  # copie privée de ce qui est publié : c'est elle qui servira de référence, même si la console dépose autre chose entre-temps
+  dynsrc="$(mktemp -d "$STATE/.dyn.XXXXXX")"
+  while IFS=$'\t' read -r f z v; do
+    [ -f "$GEN/zones/$f" ] || continue
+    install -m 0600 "$GEN/zones/$f" "$dynsrc/$f"
+    if [ -n "${was[$f]:-}" ] && [ -f "$ZONES/$f" ]; then dyn[$f]="$z"$'\t'"$v"; fi
+  done < <(dyn_zones "$SRC_ZONES")
+fi
 install -d -m 0750 "$BACKUP"
 if [ "$MODE" = full ] || [ "$MODE" = promote ]; then
   rm -rf "$BACKUP/zones"; install -d -m 0750 "$BACKUP/zones"
@@ -395,9 +528,18 @@ reload_after_restore() {
 }
 restore() {
   ROLLED_BACK=1; log "retour arrière"
+  # zones dynamiques déjà publiées : l'écart inverse (leur fichier vit dans BIND, il ne se remet pas par une copie)
+  local d f z v
+  for d in "${dyn_done[@]:-}"; do
+    [ -n "$d" ] || continue
+    IFS=$'\t' read -r f z v <<< "$d"
+    if [ -f "$APPLIED/$f" ]; then zone_publish "$f" "$z" "$v" "$dynsrc/$f" "$APPLIED/$f" || log "zone dynamique $z : retour arrière impossible"; fi
+  done
   if [ "$MODE" = full ] || [ "$MODE" = promote ]; then
-    for f in "$ZONES"/db.*; do rm -f "$f"; done
-    for f in "$BACKUP/zones"/db.*; do cp -p "$f" "$ZONES/"; done
+    for f in "$ZONES"/db.*; do is_dyn "$(basename "$f")" || rm -f "$f"; done
+    for f in "$BACKUP/zones"/db.*; do is_dyn "$(basename "$f")" || cp -p "$f" "$ZONES/"; done
+    # « cp -p » rend aussi l'ancienne date : BIND croirait avoir déjà lu ce fichier et garderait la zone refusée
+    for f in "${zones_changed[@]:-}"; do if [ -n "$f" ] && [ -f "$ZONES/$f" ]; then touch "$ZONES/$f"; fi; done
   fi
   for p in "$BACKUP"/*.prev; do
     b="$(basename "$p" .prev)"
@@ -421,10 +563,20 @@ fi
 if [ "$MODE" = full ]; then
   install -d -m 0750 -o bind -g bind "$ZONES"
   new=()
-  for z in "$GEN"/zones/db.*; do install -m 0640 -o bind -g bind "$z" "$ZONES/$(basename "$z")"; new+=("$(basename "$z")"); done
+  for z in "$GEN"/zones/db.*; do
+    b="$(basename "$z")"; new+=("$b")
+    if is_dyn "$b"; then
+      if ! cmp -s "$dynsrc/$b" "$APPLIED/$b"; then dyn_queue+=("$b"$'\t'"${dyn[$b]}"); fi
+      continue
+    fi
+    # fichier identique : ni copié ni relu (BIND ne recharge que les zones dont le fichier a changé)
+    if cmp -s "$z" "$ZONES/$b"; then continue; fi
+    install -m 0640 -o bind -g bind "$z" "$ZONES/$b"; rm -f "$ZONES/$b.jnl"; zones_changed+=("$b")
+  done
   # fichiers de zone retirés de la configuration : suppression des seuls fichiers « db.* » qui ne sont plus déclarés
   for old in "$ZONES"/db.*; do
     b="$(basename "$old")"
+    case "$b" in *.jnl) continue ;; esac     # journal d'une zone dynamique : il porte les noms reçus depuis la dernière écriture du fichier
     if ! printf '%s\n' "${new[@]:-}" | grep -qxF "$b" && ! grep -qF "\"$ZONES/$b\"" "$GEN/named.conf.zones"; then rm -f "$old" "$old.jnl"; fi
   done
 fi
@@ -437,7 +589,9 @@ if [ "$MODE" != kea-only ]; then
   named-checkconf "$BIND_ETC/named.conf" || { restore; fail "named-checkconf a refusé la configuration installée"; }
 fi
 if [ "$MODE" = full ]; then
-  for z in "$ZONES"/db.*; do
+  for b in "${zones_changed[@]:-}"; do     # les autres ont été contrôlées quand elles ont été installées
+    [ -n "$b" ] || continue
+    z="$ZONES/$b"
     # shellcheck disable=SC2016
     zname="$(grep -m1 -E '^\$ORIGIN ' "$z" | awk '{print $2}' | sed 's/\.$//')"
     [ -n "$zname" ] || continue
@@ -446,26 +600,56 @@ if [ "$MODE" = full ]; then
 fi
 
 # ---- Rechargement des services (sauté dans les tests sans systemd) ----
+same() { [ -f "$BACKUP/$(basename "$1").prev" ] && cmp -s "$BACKUP/$(basename "$1").prev" "$1"; }
+bind_same() {   # rien n'a changé pour BIND (configuration, clés de vue, fichiers de zone)
+  [ "$MODE" = full ] && [ "$prev_bind_role" = "$bind_role" ] && [ "${#zones_changed[@]}" -eq 0 ] && same "$BIND_ETC/named.conf.options" && same "$BIND_ETC/named.conf.local" \
+    && { [ ! -f "$BIND_ETC/ddi-xfr-views.key" ] || same "$BIND_ETC/ddi-xfr-views.key"; }
+}
+side=""      # service arrêté sans rapport avec cette application : signalé dans le résultat
 if [ -z "${DDI_RELOAD_NOSERVICES:-}" ]; then
   if [ "$MODE" != kea-only ]; then
-    if ! systemctl reload named; then systemctl restart named || { restore; fail "BIND ne redémarre pas"; }; fi
+    # rien n'a changé pour BIND : on le relance s'il est arrêté, mais son échec ne vient pas de cette modification (elle ne doit pas être annulée pour lui)
+    if bind_same; then
+      if systemctl is-active --quiet named 2>/dev/null || systemctl restart named; then log "BIND : rien à relire"; else side=" ; attention, le service DNS est arrêté et ne repart pas"; fi
+    elif ! systemctl reload named; then systemctl restart named || { restore; fail "BIND ne redémarre pas"; }; fi
     # BIND 9.18 ne réapplique pas « querylog yes » au rechargement si l'état a été basculé à chaud (rndc querylog) :
     # le fichier dit oui, le service journalise seulement les réécritures RPZ et le cockpit affiche 100 % de bloqués.
     if grep -qE '^[[:space:]]*querylog[[:space:]]+yes;' "$BIND_ETC/named.conf.options" && rndc status 2>/dev/null | grep -qi 'query logging is OFF'; then
       rndc querylog on >/dev/null 2>&1 && log "journal des requêtes BIND réactivé (état à chaud différent du fichier)" || log "journal des requêtes BIND : réactivation impossible (rndc)"
     fi
   fi
+fi
+# zones dynamiques : après la relecture de la configuration, l'écart est publié dans la zone vivante
+for d in "${dyn_queue[@]:-}"; do
+  [ -n "$d" ] || continue
+  IFS=$'\t' read -r f z v <<< "$d"
+  base=-; if [ -f "$APPLIED/$f" ]; then base="$APPLIED/$f"; fi
+  ZONE_ERR=""
+  zone_publish "$f" "$z" "$v" "$base" "$dynsrc/$f" || { restore; fail "zone dynamique $z : publication refusée${ZONE_ERR:+ : $ZONE_ERR}"; }
+  dyn_done+=("$d"); log "zone dynamique $z : écart publié, noms reçus par mise à jour conservés"
+done
+if [ -z "${DDI_RELOAD_NOSERVICES:-}" ]; then
   if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["Dhcp4"].get("subnet4") else 1)' "$KEA_ETC/kea-dhcp4.conf"; then
     systemctl enable kea-dhcp4-server >/dev/null 2>&1
-    if ! systemctl reload-or-restart kea-dhcp4-server; then restore; fail "Kea ne démarre pas avec la nouvelle configuration"; fi
+    # Kea n'a pas de rechargement systemd : « reload-or-restart » l'arrête. On l'évite quand rien ne change, ou quand seules des réservations changent.
+    if same "$KEA_ETC/kea-dhcp4.conf"; then      # même règle que pour BIND
+      if kea_active || systemctl reload-or-restart kea-dhcp4-server; then log "Kea : rien à relire"; else side="$side ; attention, le service DHCP est arrêté et ne repart pas"; fi
+    elif [ -f "$BACKUP/kea-dhcp4.conf.prev" ] && kea_active && kea_only_reservations "$BACKUP/kea-dhcp4.conf.prev" "$KEA_ETC/kea-dhcp4.conf" && kea_hot_reload; then log "Kea : réservations relues sans arrêt du service"
+    elif ! systemctl reload-or-restart kea-dhcp4-server; then restore; fail "Kea ne démarre pas avec la nouvelle configuration"; fi
   else
     systemctl disable --now kea-dhcp4-server >/dev/null 2>&1 || true   # aucune étendue : le service reste arrêté
   fi
 fi
+# référence des zones dynamiques pour le prochain écart ; après une promotion ou sur un secondaire, il n'y en a plus
+case "$MODE" in
+  full) rm -rf "$APPLIED"; mv "$dynsrc" "$APPLIED"; dynsrc="" ;;
+  replica|promote) rm -rf "$APPLIED" ;;
+esac
 if [ "$MODE" != kea-only ]; then printf '%s\n' "$bind_role" > "$STATE/bind-role"; fi
 case "$MODE" in
   promote) date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/last-reload"; log "ce nœud est maintenant le primaire BIND"; status 1 "nœud promu : BIND primaire, zones transférées conservées" ;;
-  full) date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/last-reload"; log "configuration appliquée"; status 1 "configuration appliquée" ;;
+  full) date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/last-reload"; log "configuration appliquée"; status 1 "configuration appliquée$side" ;;
   replica) date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/last-reload"; log "configuration appliquée (réplica)"; status 1 "configuration appliquée (nœud secondaire : DHCP et DNS)" ;;
   kea-only) date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/last-reload-kea"; log "configuration Kea appliquée"; status 1 "configuration Kea appliquée (nœud de données)" ;;
 esac
+again_if_newer

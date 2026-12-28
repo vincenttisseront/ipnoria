@@ -29,6 +29,7 @@ export function useApi() {
     if (track) busy.value++
     try {
       const res = await $fetch<T>('/api' + url, { method, body: body as any, headers: method === 'GET' ? {} : { 'x-csrf-token': csrf.value } })
+      if (method !== 'GET' && (res as any)?.live) useState<any>('live-last', () => null).value = (res as any).live   // application en direct : suivie par LiveIndicator
       if (method !== 'GET' && url.startsWith('/radius')) useState<number>('radius-rev', () => 0).value++   // les écrans RADIUS relisent ce qui attend un déploiement
       return res
     } catch (e: any) {

@@ -5,6 +5,7 @@ import { encryptSecret } from '../utils/auth'
 import { isValidDnsName, normIp, normMac, parseCidr, parseIp, cidrContainsIp } from '../utils/net'
 import { KEA_DEFAULTS } from '../utils/render'
 import { cleanOptions, ip4, optionsS } from '../utils/dhcpopts'
+import { requestLive } from '../utils/live'
 
 async function scopeSubnet(id: number) {
   const r = await one<any>('select d.id, d.subnet_id, text(s.cidr) as cidr, family(s.cidr) as fam from dhcp_scopes d join subnets s on s.id = d.subnet_id where d.id = $1', [id])
@@ -97,17 +98,18 @@ route('POST', '/dhcp/scopes/:id/reservations', 'operator', async (c) => {
   const b = await c.body(z.object({ mac: z.string().trim().refine((v) => !!normMac(v), 'mac'), ip: ip4, hostname: hostLabel.nullable().optional(), description: z.string().max(200).nullable().optional() }))
   const r = await createReservation(sid, b.mac, b.ip, b.hostname, b.description)
   await audit(c, 'reservation_create', 'dhcp_reservation', r.id, { mac: r.mac, ip: r.ip })
-  return { id: r.id }
+  return { id: r.id, ...(await requestLive(c.user, { scopes: [sid] })) }
 })
 route('DELETE', '/dhcp/reservations/:id', 'operator', async (c) => {
   const id = intParam(c, 'id')
-  await tx(async (cl) => {
-    const r = (await cl.query('delete from dhcp_reservations where id = $1 returning address_id', [id])).rows[0]
+  const scopes = await tx(async (cl) => {
+    const r = (await cl.query('delete from dhcp_reservations where id = $1 returning address_id, scope_id', [id])).rows[0]
     // l'adresse IPAM ne doit pas rester « réservation DHCP » sans réservation : elle redevient simplement utilisée
     if (r?.address_id) await cl.query("update addresses set status = 'used', updated_at = now() where id = $1 and status = 'dhcp'", [r.address_id])
+    return r ? [r.scope_id as number] : []
   })
   await audit(c, 'reservation_delete', 'dhcp_reservation', id)
-  return { ok: true }
+  return { ok: true, ...(await requestLive(c.user, { scopes })) }
 })
 
 // Baux actifs : lus dans la table lease4 de Kea (absente tant que le service DHCP n'est pas installé)
@@ -141,7 +143,7 @@ route('POST', '/dhcp/leases/reserve', 'operator', async (c) => {
   const label = hostLabel.safeParse(String(l.hostname ?? '').split('.')[0])
   const r = await createReservation(l.subnet_id, l.mac, b.ip, label.success ? label.data : null, null)
   await audit(c, 'reservation_create', 'dhcp_reservation', r.id, { mac: r.mac, ip: r.ip, from: 'lease' })
-  return { id: r.id, ip: r.ip, mac: r.mac, hostname: label.success ? label.data : null }
+  return { id: r.id, ip: r.ip, mac: r.mac, hostname: label.success ? label.data : null, ...(await requestLive(c.user, { scopes: [l.subnet_id] })) }
 })
 
 const dhcpSettings = z.object({

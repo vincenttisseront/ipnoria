@@ -2,7 +2,7 @@
 // L'adresse n'est liée à rien en base : ses noms sont les A/AAAA qui portent son IP, ses alias les CNAME qui y mènent (voir utils/aliases.ts).
 import { z } from 'zod'
 import { audit, fail, intParam, qstr, route } from '../utils/router'
-import { one, query, tx } from '../utils/db'
+import { getPool, one, query, tx } from '../utils/db'
 import { normIp, parseIp, ptrName } from '../utils/net'
 import { conflictError, isAdCritical, normalizeRdata, toRelativeName } from '../utils/dns'
 import { aliasProblem, fqdnOf, stripDot, zoneForName } from '../utils/aliases'
@@ -10,7 +10,9 @@ import type { Alias } from '../utils/aliases'
 import { aliasesOf, loadCnames, loadHosts } from '../utils/alias-db'
 import type { HostRow } from '../utils/alias-db'
 import { allowAddress } from '../utils/scope'
-import { syncDns } from './ipam'
+import { scopeOfAddress, syncDns } from './ipam'
+import { dnsDelta, requestLive } from '../utils/live'
+import type { RecRef } from '../utils/live'
 
 export const registered = true
 
@@ -49,10 +51,15 @@ route('POST', '/ipam/addresses/:id/dns', 'operator', async (c) => {
   const { a, ip, hosts } = await context(id)
   if (!a.hostname) fail(400, 'no_hostname')
   if (hosts.length) fail(409, 'host_exists')
-  await tx(async (cl) => { await syncDns(cl, ip, a.hostname, b.zone_id) })
+  const dns = dnsDelta()
+  await tx(async (cl) => { await syncDns(cl, ip, a.hostname, b.zone_id, dns) })
   await audit(c, 'address_dns_create', 'address', id, { ip, zone_id: b.zone_id })
-  return { ok: true }
+  return { ok: true, ...(await requestLive(c.user, { dns })) }
 })
+
+/** Enregistrements tels qu'ils sont avant modification ou suppression : ce sont ces lignes que l'application en direct retire des zones déployées. */
+const recordRefs = async (ids: number[]): Promise<RecRef[]> => (await query<any>('select zone_id, name, type, ttl, rdata from dns_records where id = any($1::int[]) and not disabled', [ids]))
+  .map((r) => ({ zoneId: r.zone_id, name: r.name, type: r.type, ttl: r.ttl, rdata: r.rdata }))
 
 const createBody = z.object({ name: aliasName, zone_id: z.number().int().optional(), target: z.string().trim().max(253).optional(), ttl: ttl.nullable().optional(), comment: z.string().max(500).nullable().optional() })
 
@@ -93,7 +100,8 @@ route('POST', '/ipam/addresses/:id/aliases', 'operator', async (c) => {
     return r
   })
   await audit(c, 'alias_create', 'record', rid, { address: id, fqdn: fq, target })
-  return { id: rid, fqdn: fq, target }
+  // avec les noms de l'adresse : un alias ne doit pas être publié vers un nom qui ne l'est pas encore
+  return { id: rid, fqdn: fq, target, ...(await requestLive(c.user, { dns: { add: [...hosts.map((h) => h.id), ...aliases.map((x) => x.rec.id), rid], del: [] } })) }
 })
 
 /** L'enregistrement doit être un alias de CETTE adresse : on ne modifie jamais un CNAME quelconque par ce chemin. */
@@ -134,13 +142,14 @@ route('PUT', '/ipam/addresses/:id/aliases/:rid', 'operator', async (c) => {
   }
   const pb = aliasProblem(fq, target, m.al.rec.view, m.cnames, m.rid); if (pb) fail(409, pb)
   if (b.target !== undefined || name !== m.al.rec.name) { const rd = normalizeRdata('CNAME', target + '.'); if (!rd.ok) fail(400, 'name_invalid'); rdata = rd.value }
+  const before = await recordRefs([m.rid])
   await tx(async (cl) => {
     await cl.query('update dns_records set name=$2, rdata=$3, ttl = case when $4::boolean then $5::int else ttl end, comment = case when $6::boolean then $7 else comment end, disabled = coalesce($8, disabled), updated_at = now() where id = $1',
       [m.rid, name, rdata, b.ttl !== undefined, b.ttl ?? null, b.comment !== undefined, b.comment ?? null, b.disabled ?? null])
     await cl.query('update dns_zones set dirty = true, updated_at = now() where id = $1', [m.al.rec.zoneId])
   })
   await audit(c, 'alias_update', 'record', m.rid, { address: m.id, fqdn: fq, target })
-  return { ok: true }
+  return { ok: true, ...(await requestLive(c.user, { dns: { add: [...m.hosts.map((h) => h.id), m.rid], del: before } })) }
 })
 
 route('DELETE', '/ipam/addresses/:id/aliases/:rid', 'operator', async (c) => {
@@ -150,12 +159,13 @@ route('DELETE', '/ipam/addresses/:id/aliases/:rid', 'operator', async (c) => {
   if (deps.length && qstr(c, 'cascade') !== '1') fail(409, 'alias_has_dependents', 'alias_has_dependents', { count: deps.length })
   if (deps.some((d) => d.rec.protected) && c.user!.role !== 'admin') fail(403, 'protected_record')
   const all = [m.al, ...deps]
+  const del = await recordRefs(all.map((x) => x.rec.id))
   await tx(async (cl) => {
     await cl.query('delete from dns_records where id = any($1::int[])', [all.map((x) => x.rec.id)])
     await cl.query('update dns_zones set dirty = true, updated_at = now() where id = any($1::int[])', [[...new Set(all.map((x) => x.rec.zoneId))]])
   })
   await audit(c, 'alias_delete', 'record', m.rid, { address: m.id, fqdn: m.al.fqdn, removed: all.length })
-  return { ok: true, removed: all.length }
+  return { ok: true, removed: all.length, ...(await requestLive(c.user, { dns: { add: [], del } })) }
 })
 
 // ---- Libération d'une adresse (0.10.2) : récapitulatif puis suppression en tout-ou-rien de la fiche, de la réservation DHCP et des noms DNS ----
@@ -195,6 +205,7 @@ route('POST', '/ipam/addresses/:id/release', 'operator', async (c) => {
   const b = await c.body(z.object({ dns: z.boolean() }))
   const p = await releasePlan(id)
   const doDns = b.dns && p.records.length > 0
+  const del = doDns ? await recordRefs(p.records.map((r) => r.id)) : [], scopes = await scopeOfAddress(getPool(), id, true)
   if (doDns && p.records.some((r) => r.protected) && c.user!.role !== 'admin') fail(403, 'protected_record')
   const removed = await tx(async (cl) => {
     let n = 0
@@ -206,5 +217,5 @@ route('POST', '/ipam/addresses/:id/release', 'operator', async (c) => {
     return n
   })
   await audit(c, 'address_release', 'address', id, { ip: p.ip, dns: doDns, records: removed, reservation: p.reservation })
-  return { ok: true, records: removed, reservation: p.reservation }
+  return { ok: true, records: removed, reservation: p.reservation, ...(await requestLive(c.user, { dns: { add: [], del }, scopes })) }
 })

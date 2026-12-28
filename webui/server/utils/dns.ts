@@ -196,6 +196,9 @@ export function nextSerial(current: number, now = new Date()): number {
   return Math.max(current + 1, y * 100)
 }
 
+/** Ligne d'un enregistrement dans le fichier de zone ; seule forme utilisée (rendu complet et application en direct). */
+export const recordLine = (r: Omit<RecInfo, 'disabled'>): string => `${r.name} ${r.ttl ?? ''} IN ${r.type} ${renderRdata(r.type, r.rdata)}`.replace(/ {2,}/, ' ')
+
 export function renderZone(z: ZoneInfo, records: RecInfo[]): string {
   const mname = z.soa_mname ? (normTarget(z.soa_mname) ?? `ns1.${z.name}.`) : `ns1.${z.name}.`
   const rname = z.soa_rname ? (normTarget(z.soa_rname.replace('@', '.')) ?? `hostmaster.${z.name}.`) : `hostmaster.${z.name}.`
@@ -205,7 +208,7 @@ export function renderZone(z: ZoneInfo, records: RecInfo[]): string {
   ]
   const order = (r: RecInfo) => (r.name === '@' ? 0 : 1) + (r.type === 'NS' ? 0 : 0.5)
   for (const r of [...records].filter((x) => !x.disabled).sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name) || a.type.localeCompare(b.type))) {
-    lines.push(`${r.name} ${r.ttl ?? ''} IN ${r.type} ${renderRdata(r.type, r.rdata)}`.replace(/ {2,}/, ' '))
+    lines.push(recordLine(r))
   }
   return lines.join('\n') + '\n'
 }

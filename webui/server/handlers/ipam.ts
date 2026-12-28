@@ -5,6 +5,8 @@ import { getPool, one, query, tx } from '../utils/db'
 import { classlessRange } from '../utils/reverse'
 import { capacity, nextFree, nextFreeInRange, isHostname, normIp, normMac, parseCidr, cidrToString, cidrContainsIp, parseIp, ptrName } from '../utils/net'
 import type { PoolClient } from 'pg'
+import { dnsDelta, requestLive } from '../utils/live'
+import type { DnsDelta } from '../utils/live'
 import { cleanOptions, optionsS } from '../utils/dhcpopts'
 import { aliasNames } from '../utils/alias-db'
 import { formatError, formatName } from '../utils/naming'
@@ -234,33 +236,44 @@ async function classlessZone(cl: PoolClient, ip: string, viewId: number | null):
   return null
 }
 
-/** Crée les enregistrements A/AAAA et PTR correspondant à une adresse (si une zone inverse primaire existe). */
-export async function syncDns(cl: PoolClient, ip: string, hostname: string, zoneId: number): Promise<void> {
+/** Étendue DHCP d'une adresse si une réservation peut être concernée (application en direct) ; vide sinon. */
+export async function scopeOfAddress(cl: Pick<PoolClient, 'query'>, id: number, onlyReserved = false): Promise<number[]> {
+  const r = await cl.query(`select d.id from addresses a join dhcp_scopes d on d.subnet_id = a.subnet_id where a.id = $1 ${onlyReserved ? 'and exists (select 1 from dhcp_reservations r where r.address_id = a.id)' : ''}`, [id])
+  return r.rows.map((x) => x.id as number)
+}
+
+/** Ajoute un enregistrement (rien s'il existe déjà), marque la zone et note l'enregistrement pour l'application en direct. */
+async function putRecord(cl: PoolClient, delta: DnsDelta | undefined, zoneId: number, name: string, type: string, rdata: string): Promise<void> {
+  await cl.query('insert into dns_records (zone_id, name, type, rdata) values ($1,$2,$3,$4) on conflict do nothing', [zoneId, name, type, rdata])
+  await cl.query('update dns_zones set dirty = true, updated_at = now() where id = $1', [zoneId])
+  // déjà présent mais peut-être jamais déployé : il fait partie de ce que l'utilisateur veut voir en service
+  if (delta) for (const r of (await cl.query('select id from dns_records where zone_id = $1 and lower(name) = lower($2) and type = $3 and rdata = $4', [zoneId, name, type, rdata])).rows) delta.add.push(r.id)
+}
+
+/** Crée les enregistrements A/AAAA et PTR correspondant à une adresse (si une zone inverse primaire existe). « delta » recueille ce qui a été touché. */
+export async function syncDns(cl: PoolClient, ip: string, hostname: string, zoneId: number, delta?: DnsDelta): Promise<void> {
   const z = (await cl.query("select id, name, view_id from dns_zones where id = $1 and type = 'primary'", [zoneId])).rows[0]
   if (!z) fail(400, 'zone_not_primary')
   const addr = parseIp(ip)!
-  await cl.query("insert into dns_records (zone_id, name, type, rdata) values ($1,$2,$3,$4) on conflict do nothing", [z.id, hostname, addr.v === 4 ? 'A' : 'AAAA', ip])
-  await cl.query('update dns_zones set dirty = true, updated_at = now() where id = $1', [z.id])
+  await putRecord(cl, delta, z.id, hostname, addr.v === 4 ? 'A' : 'AAAA', ip)
   const ptr = ptrName(addr)
   // zone inverse « classless » (RFC 2317) qui couvre l'adresse : le PTR y est écrit, et la zone parente le délègue par un CNAME
   const cz = addr.v === 4 ? await classlessZone(cl, ip, z.view_id) : null
   if (cz) {
     const last = ip.split('.')[3]!
-    await cl.query('insert into dns_records (zone_id, name, type, rdata) values ($1,$2,$3,$4) on conflict do nothing', [cz.id, last, 'PTR', `${hostname}.${z.name}.`])
-    await cl.query('update dns_zones set dirty = true, updated_at = now() where id = $1', [cz.id])
+    await putRecord(cl, delta, cz.id, last, 'PTR', `${hostname}.${z.name}.`)
     const par = (await cl.query("select id from dns_zones where lower(name) = $1 and view_id is not distinct from $2 and type = 'primary'", [cz.parent, z.view_id])).rows[0]
     if (par) {
-      await cl.query("delete from dns_records where zone_id = $1 and name = $2 and type = 'PTR'", [par.id, last])
+      const gone = (await cl.query("delete from dns_records where zone_id = $1 and name = $2 and type = 'PTR' returning name, type, ttl, rdata", [par.id, last])).rows
+      delta?.del.push(...gone.map((r) => ({ zoneId: par.id as number, name: r.name as string, type: r.type as string, ttl: r.ttl as number | null, rdata: r.rdata as string })))
       await cl.query("insert into dns_records (zone_id, name, type, rdata, comment) select $1,$2,'CNAME',$3,'RFC 2317' where not exists (select 1 from dns_records where zone_id = $1 and lower(name) = lower($2))", [par.id, last, `${last}.${cz.name}.`])
+      if (delta) for (const r of (await cl.query("select id from dns_records where zone_id = $1 and lower(name) = lower($2) and type = 'CNAME'", [par.id, last])).rows) delta.add.push(r.id)
       await cl.query('update dns_zones set dirty = true, updated_at = now() where id = $1', [par.id])
     }
     return
   }
   const rz = (await cl.query("select id, name from dns_zones where type = 'primary' and $1 like '%.' || lower(name) order by (view_id is not distinct from $2) desc, length(name) desc limit 1", [ptr, z.view_id])).rows[0]
-  if (rz) {
-    await cl.query('insert into dns_records (zone_id, name, type, rdata) values ($1,$2,$3,$4) on conflict do nothing', [rz.id, ptr.slice(0, -(rz.name.length + 1)), 'PTR', `${hostname}.${z.name}.`])
-    await cl.query('update dns_zones set dirty = true, updated_at = now() where id = $1', [rz.id])
-  }
+  if (rz) await putRecord(cl, delta, rz.id, ptr.slice(0, -(rz.name.length + 1)), 'PTR', `${hostname}.${z.name}.`)
 }
 
 route('POST', '/ipam/subnets/:id/addresses', 'operator', async (c) => {
@@ -269,17 +282,18 @@ route('POST', '/ipam/subnets/:id/addresses', 'operator', async (c) => {
   const b = await c.body(addrBody)
   const ip = normIp(b.ip)!
   if ((await one<any>('select kind from subnets where id = $1', [sid]))?.kind === 'container') fail(400, 'container_no_addresses')
+  const dns = dnsDelta()
   const out = await tx(async (cl) => {
     await checkHostnameRule(cl, sid, b.hostname)
     const r = (await cl.query('insert into addresses (subnet_id, ip, status, hostname, mac, description, owner, tags, is_gateway) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id',
       [sid, ip, b.status, b.hostname ?? null, b.mac ? normMac(b.mac) : null, b.description ?? null, b.owner ?? null, b.tags ?? [], b.status === 'gateway' || !!b.is_gateway])).rows[0].id as number
     await ensureLabels(b.tags, cl)
     const zone = b.hostname ? await resolveDnsZone(cl, sid, b.dns_zone_id, { scoped: !!c.user?.spaceIds }) : null
-    if (zone && b.hostname) await syncDns(cl, ip, b.hostname, zone)
+    if (zone && b.hostname) await syncDns(cl, ip, b.hostname, zone, dns)
     return { id: r, dhcp: await syncReservation(cl, r), dns: !!zone }
   })
   await audit(c, 'address_create', 'address', out.id, { ip })
-  return out
+  return { ...out, ...(await requestLive(c.user, { dns, scopes: await scopeOfAddress(getPool(), out.id, true) })) }
 })
 
 // Prochaine adresse libre : hors adresses prises, passerelle, réseau/diffusion et plages DHCP
@@ -287,6 +301,7 @@ route('POST', '/ipam/subnets/:id/next', 'operator', async (c) => {
   await allowSubnet(c, Number(c.params.id))
   const sid = intParam(c, 'id')
   const b = await c.body(z.object({ status: status.default('used'), hostname: host.nullable().optional(), description: z.string().max(500).nullable().optional(), dns_zone_id: z.number().int().nullable().optional(), pool_id: z.number().int().optional(), auto_name: z.boolean().default(false), tags: labelsS.optional() }))
+  const dns = dnsDelta()
   const out = await tx(async (cl) => {
     await cl.query('select 1 from subnets where id = $1 for update', [sid])
     const s = (await cl.query('select text(cidr) as cidr, kind from subnets where id = $1', [sid])).rows[0]
@@ -319,11 +334,11 @@ route('POST', '/ipam/subnets/:id/next', 'operator', async (c) => {
     const id = (await cl.query('insert into addresses (subnet_id, ip, status, hostname, description, tags, is_gateway) values ($1,$2,$3,$4,$5,$6,$7) returning id', [sid, ip, b.status, hostname, b.description ?? null, b.tags ?? [], b.status === 'gateway'])).rows[0].id
     await ensureLabels(b.tags, cl)
     const zone = hostname ? await resolveDnsZone(cl, sid, b.dns_zone_id, { scoped: !!c.user?.spaceIds }) : null
-    if (zone && hostname) await syncDns(cl, ip!, hostname, zone)
+    if (zone && hostname) await syncDns(cl, ip!, hostname, zone, dns)
     return { id: id as number, ip, hostname, dhcp: await syncReservation(cl, id as number), dns: !!zone }
   })
   await audit(c, 'address_allocate', 'address', out.id, { ip: out.ip })
-  return out
+  return { ...out, ...(await requestLive(c.user, { dns, scopes: await scopeOfAddress(getPool(), out.id, true) })) }
 })
 
 route('PUT', '/ipam/addresses/:id', 'operator', async (c) => {
@@ -342,14 +357,16 @@ route('PUT', '/ipam/addresses/:id', 'operator', async (c) => {
     return syncReservation(cl, id)
   })
   await audit(c, 'address_update', 'address', id)
-  return { ok: true, dhcp }
+  const touched = dhcp === 'created' || dhcp === 'updated' || dhcp === 'removed'
+  return { ok: true, dhcp, ...(await requestLive(c.user, { scopes: touched ? await scopeOfAddress(getPool(), id) : [] })) }
 })
 route('DELETE', '/ipam/addresses/:id', 'operator', async (c) => {
   await allowAddress(c, Number(c.params.id))
   const id = intParam(c, 'id')
+  const scopes = await scopeOfAddress(getPool(), id, true)   // la réservation DHCP part avec l'adresse (clé étrangère)
   await query('delete from addresses where id = $1', [id])
   await audit(c, 'address_delete', 'address', id)
-  return { ok: true }
+  return { ok: true, ...(await requestLive(c.user, { scopes })) }
 })
 
 // Baux actifs de Kea rattachés à un réseau IPAM (lease4.subnet_id = identifiant de l'étendue DHCP). Vide tant que Kea n'a pas de base de baux PostgreSQL.

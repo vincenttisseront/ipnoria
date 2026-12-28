@@ -1,5 +1,20 @@
 # Journal des modifications
 
+## 0.28.0 — « Appliqué en direct »
+
+- **Les modifications simples s'appliquent dès l'enregistrement, sans déploiement.** Sont concernés :
+  - le **filtrage DNS** : règles (y compris depuis le cockpit et en masse), listes, réponse aux domaines bloqués ;
+  - les **adresses IP** : réservations DHCP (page DHCP, bail, adresse IPAM « DHCP »), et noms DNS d'une adresse de l'IPAM (A, PTR, alias), à l'ajout comme à la libération.
+- **Seule la modification faite est publiée.** Un enregistrement, une plage, une option ou une étendue que quelqu'un d'autre prépare reste « à déployer ». Réseaux, étendues, plages, options, vues, zones, enregistrements saisis dans le DNS, paramètres et activation du blocage demandent toujours un déploiement.
+- **Le résultat affiché est le résultat réel** : un message suit l'application (indicateur d'attente, puis « Appliqué en direct », « à déployer » ou « échec » avec le motif). « Appliqué » n'est dit que lorsque root l'a confirmé ; en cas de refus, la configuration précédente revient et la modification reste « à déployer ».
+- **Réglage** (DNS ou DHCP → Valider et déployer → Application en direct ; administrateur, commun au cluster) : désactivée, pour les administrateurs seulement, **pour les administrateurs et les opérateurs (par défaut)**, ou pour tous (mises à jour planifiées des listes comprises). **Changement de droits à connaître avant de mettre à jour** : un opérateur, ou un jeton d'API de rôle opérateur, met désormais en service ses modifications simples sans administrateur ; pour garder l'ancien fonctionnement, choisir « Pour les administrateurs seulement ». Le déploiement complet reste réservé aux administrateurs. L'ancien « Déploiement automatique » du cockpit, s'il était activé, devient « pour tous » sur le filtrage, et ne publie plus que le filtrage. Chaque application est au journal d'audit (`config_live`).
+- **Après cette mise à jour, faites un déploiement, une fois.** Le filtrage est maintenant fait de deux zones : les règles saisies, consultées en premier, et les listes. Une règle s'applique ainsi en une seconde environ même avec 500 000 domaines dans les listes (28 s sinon). La précédence ne change pas : le domaine le plus spécifique l'emporte. BIND relit aussi le filtrage aussitôt (`min-update-interval 1`) au lieu d'une fois par minute.
+- **Correctif : zones DNS dynamiques** (mises à jour du DHCP ou des postes). BIND ne relit pas leur fichier : un enregistrement ajouté dans la console puis déployé n'était servi qu'au redémarrage suivant de BIND, qui pouvait perdre des noms reçus (le déploiement supprimait aussi leur journal). `ddibuntu-reload` publie maintenant l'écart dans la zone en service (`rndc freeze` / `thaw`) et garde les noms reçus.
+- **Des applications qui ne dérangent que ce qui change** : BIND et Kea ne sont relus que si leur configuration a changé ; une réservation est prise en compte par Kea **sans arrêt du service** (`config-reload`) ; un service déjà arrêté pour une autre raison ne fait plus annuler une modification qui ne le concerne pas ; une demande déposée pendant une application n'est plus oubliée ; un retour arrière est bien relu par BIND.
+- **Cluster** : le nœud secondaire reçoit les zones et le filtrage par transfert (quelques secondes) et les réservations dans la minute. Après une bascule, un déploiement complet est nécessaire avant que l'application en direct reprenne (le message le dit).
+- **API** : les écritures concernées renvoient `live` (`{ ticket }` à suivre par `GET /system/live/{ticket}`, ou `{ state: "pending", reason }`). Réglage : `GET` / `PUT /system/live`.
+- **Tests** : `b53-live-apply-live` (73, vrais BIND et Kea), `b54-live-console-live` (31, de la console à un vrai client DNS et DHCP), `e2e-iter70` (24), `unit-live` (7) ; `b12-bind-cluster-live` étendu.
+
 ## 0.27.7 — « Une console plus lisible »
 
 - **Texte plus grand.** L'échelle de l'interface passe de 80 % à 87,5 % (14 px) : les cellules de tableau, qui tombaient à environ 10 px, sont à environ 11,4 px.

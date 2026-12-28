@@ -4,10 +4,13 @@ import { getSetting, query, setSetting } from './db'
 import { applyConfig, loadDns } from './apply'
 import type { ApplyOutcome } from './apply'
 import { ancestors, isRedundant, stripWildcard } from './filterdedupe'
+import { loadLive, requestLive } from './live'
+import type { LiveActor, LiveReply } from './live'
 
+/** « autoDeploy » : ancien réglage, gardé pour l'API ; il vaut désormais « application en direct du filtrage pour tout le monde » (voir utils/live.ts). */
 export interface CockpitSettings { retentionDays: number; anonymize: 'none' | 'mask'; autoDeploy: boolean }
 export const COCKPIT_DEFAULTS: CockpitSettings = { retentionDays: 7, anonymize: 'none', autoDeploy: false }
-export const loadCockpit = async (): Promise<CockpitSettings> => ({ ...COCKPIT_DEFAULTS, ...(await getSetting<Partial<CockpitSettings>>('cockpit', {})) })
+export const loadCockpit = async (): Promise<CockpitSettings> => ({ ...COCKPIT_DEFAULTS, ...(await getSetting<Partial<CockpitSettings>>('cockpit', {})), autoDeploy: (await loadLive()).filter === 'all' })
 
 /**
  * Une règle bascule dans l'autre sens : « autoriser » remplace « bloquer » pour le même domaine, et inversement.
@@ -29,10 +32,15 @@ export async function applyRule(cl: Pick<PoolClient, 'query'>, domain: string, a
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null, running = false
-/** Compte une modification du filtrage (à déployer) ; déploie seul, après quelques secondes, si l'administrateur l'a demandé. */
-export async function touchFilter(): Promise<void> {
-  await query(`insert into settings (key, value) values ('filter_changes', '{"n":1}') on conflict (key) do update set value = jsonb_build_object('n', coalesce((settings.value->>'n')::int, 0) + 1), updated_at = now()`)
-  if (!(await loadCockpit()).autoDeploy) return
+/**
+ * Compte une modification du filtrage et l'applique en direct si le réglage le permet (voir utils/live.ts) ; sinon elle reste à déployer.
+ * « rules » : règles saisies ; « lists » : listes de blocage ou réponse aux domaines bloqués. « structural » : activer ou couper le blocage change named.conf, pas seulement la zone de filtrage ; ce n'est pas une modification simple. Elle attend un
+ * déploiement, sauf si le filtrage s'applique en direct pour tout le monde (ancien « déploiement automatique ») : déploiement complet après quelques secondes.
+ */
+export async function touchFilter(actor: LiveActor | null, what: 'rules' | 'lists' | 'structural'): Promise<{ live?: LiveReply }> {
+  await addPending(1)
+  if (what !== 'structural') return requestLive(actor, { filter: what })
+  if ((await loadLive()).filter !== 'all') return {}
   if (timer) clearTimeout(timer)
   timer = setTimeout(async () => {
     timer = null
@@ -41,7 +49,11 @@ export async function touchFilter(): Promise<void> {
     try { await applyConfig({ deploy: true, username: 'cockpit (déploiement automatique)' }) } catch (e: any) { console.error('[cockpit] déploiement automatique impossible :', e?.message) } finally { running = false }
   }, 3000)
   timer.unref?.()
+  return {}
 }
+/** Compteur de modifications du filtrage à déployer (jamais négatif). */
+export const addPending = (n: number) => query(`insert into settings (key, value) values ('filter_changes', jsonb_build_object('n', greatest($1::int, 0)))
+  on conflict (key) do update set value = jsonb_build_object('n', greatest(coalesce((settings.value->>'n')::int, 0) + $1::int, 0)), updated_at = now()`, [n])
 export const pendingChanges = async (): Promise<number> => Number((await getSetting<{ n?: number }>('filter_changes', { n: 0 })).n ?? 0)
 export const resetPending = () => query(`insert into settings (key, value) values ('filter_changes', '{"n":0}') on conflict (key) do update set value = '{"n":0}'::jsonb, updated_at = now()`)
 
