@@ -125,7 +125,7 @@ if [ -n "${DDI_TEST_BIG:-}" ]; then
   echo "== Grandes listes de blocage ($DDI_TEST_BIG domaines) =="
   # importées coupées, par paquets de 500 000 (taille maximale d'un import), puis activées : la dernière met tout en service
   part=0; LI=""; left="$DDI_TEST_BIG"
-  while [ "$left" -gt 0 ]; do
+  while [[ "$left" -gt 0 ]]; do
     n=$(( left > 500000 ? 500000 : left )); python3 - "$part" "$n" "$W/liste.json" <<'PY2'
 import json, sys
 p, n = int(sys.argv[1]), int(sys.argv[2])
@@ -136,14 +136,14 @@ PY2
   done
   psql "$DBURL" -qc 'update block_lists set enabled = true'
   # une sonde interroge la console tout du long : la plus longue attente dit si elle a été figée
-  ( m=0; while [ ! -e "$W/sonde.fin" ]; do s="$(ms)"; curl -fs "http://127.0.0.1:$PORT/api/health" >/dev/null; d=$(( $(ms) - s )); [ "$d" -gt "$m" ] && m="$d" && echo "$m" > "$W/sonde"; sleep 0.05; done ) & SONDE=$!
+  ( m=0; while [[ ! -e "$W/sonde.fin" ]]; do s="$(ms)"; curl -fs "http://127.0.0.1:$PORT/api/health" >/dev/null; d=$(( $(ms) - s )); [[ "$d" -gt "$m" ]] && m="$d" && echo "$m" > "$W/sonde"; sleep 0.05; done ) & SONDE=$!
   T0="$(ms)"; L="$(api PUT "/filter/lists/$LI" "{\"name\":\"Grande $((part - 1))\",\"category\":\"ads\",\"format\":\"domains\",\"enabled\":true}" | get live.ticket)"; within 600 "listes en service" rpz_blocked d5.p0.liste5.example
   R="$(result "$L")"; for _ in $(seq 60); do printf '%s' "$R" | grep -qE '"state":"(queued|applying)"' || break; R="$(result "$L")"; done; expect_eq "« appliqué »" applied "$(printf '%s' "$R" | get state)"
   T0="$(ms)"; L="$(api POST /filter/rules '{"domain":"apres-liste.example.com","action":"block"}' | get live.ticket)"; within 60 "règle ajoutée ensuite" rpz_blocked apres-liste.example.com; expect_eq "« appliqué »" applied "$(result "$L" | get state)"
   T0="$(ms)"; L="$(api POST "/dhcp/scopes/$D/reservations" '{"mac":"02:40:00:00:00:03","ip":"10.40.0.21"}' | get live.ticket)"; expect_eq "réservation non ralentie par la liste" applied "$(result "$L" | get state)"; note "réservation appliquée en $(( $(ms) - T0 )) ms"
   expect_eq "rien d'autre à déployer que ce que la batterie a laissé" "$(api GET /system/config-generation | get pending)" "$(api GET /dashboard | get config.pending)"
   touch "$W/sonde.fin"; wait "$SONDE"; M="$(cat "$W/sonde")"
-  if [ "$M" -lt 1000 ]; then ok "la console a toujours répondu (attente la plus longue : $M ms)"; else ko "la console a toujours répondu" "attente la plus longue : $M ms"; fi
+  if [[ "$M" -lt 1000 ]]; then ok "la console a toujours répondu (attente la plus longue : $M ms)"; else ko "la console a toujours répondu" "attente la plus longue : $M ms"; fi
   note "mémoire maximale de la console : $(( $(awk '/VmHWM/{print $2}' "/proc/$(pgrep -P "$(cat "$W/console.pid")" node || cat "$W/console.pid")/status") / 1024 )) Mo"
 fi
 finish

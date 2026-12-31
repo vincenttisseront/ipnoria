@@ -1,12 +1,13 @@
 // Bout en bout (serveur CONSTRUIT, PostgreSQL réel, named-checkzone réel) : 0.28.1 — les listes de blocage volumineuses ne figent plus la console.
 // La zone des listes est lue par blocs et écrite dans un fichier ; son empreinte est retenue. Root est une doublure, comme dans e2e-iter70.
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import pg from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { depositedSum, renderRpz } from '../server/utils/render'
+import { clientClass, until } from './helpers/e2e-client'
 
 const PORT = 3510, BASE = `http://127.0.0.1:${PORT}`, DBURL = 'postgresql://ddi:ddi-test-pw@127.0.0.1:5432/ddibuntu_test'
 const SETUP_TOKEN = 'jeton-de-test-0123456789abcdef', PW = 'Correct-Horse-Battery-9'
@@ -14,23 +15,9 @@ const TMP = mkdtempSync(join(tmpdir(), 'ddi-s71-')), GEN = join(TMP, 'gen'), STA
 let srv: ChildProcess, db: pg.Client, srvLog = '', root: ReturnType<typeof setInterval>
 const fake = { ok: true, message: 'configuration appliquée', on: true, seen: '', runs: 0 }
 
-class Client {
-  cookie = ''; csrf = ''
-  async req(method: string, path: string, body?: unknown, extra: Record<string, string> = {}) {
-    const headers: Record<string, string> = { cookie: this.cookie, ...extra }
-    if (body !== undefined) headers['content-type'] = 'application/json'
-    if (method !== 'GET' && this.csrf) headers['x-csrf-token'] = this.csrf
-    const r = await fetch(BASE + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'manual' })
-    for (const c of r.headers.getSetCookie?.() ?? []) { const kv = c.split(';')[0]!; if (kv.startsWith('ddi_session=')) this.cookie = kv }
-    const text = await r.text(); let json: any = null; try { json = JSON.parse(text) } catch { /* HTML */ }
-    return { status: r.status, json, text }
-  }
-  get = (p: string) => this.req('GET', p); post = (p: string, b: unknown = {}) => this.req('POST', p, b); put = (p: string, b: unknown) => this.req('PUT', p, b); del = (p: string) => this.req('DELETE', p)
-  async login(u: string, p: string) { const r = await this.post('/api/auth/login', { username: u, password: p }); if (r.status === 200) this.csrf = r.json.csrf; return r }
-}
+const Client = clientClass(BASE)
 const admin = new Client(), anon = new Client()
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-const until = async (fn: () => Promise<boolean>, ms = 30000) => { const t = Date.now(); while (Date.now() - t < ms) { try { if (await fn()) return } catch { /* pas encore */ } await sleep(100) } throw new Error('délai dépassé') }
 const file = (p: string) => readFileSync(join(GEN, p), 'utf8')
 const rows = async (sql: string, p: unknown[] = []) => (await db.query(sql, p)).rows
 /** Suit une application jusqu'à son résultat. */
@@ -77,7 +64,7 @@ beforeAll(async () => {
   root = setInterval(() => {   // ddibuntu-reload, en deux lignes
     if (!fake.on || !existsSync(join(GEN, '.deployed'))) return
     const m = file('.deployed').trim(); if (!m || m === fake.seen) return
-    fake.seen = m; fake.runs++; writeFileSync(STATUS, `at=${Math.floor(Date.now() / 1000)}\nok=${fake.ok ? 1 : 0}\nmarker=${m}\nmessage=${fake.message}\n`)
+    fake.seen = m; fake.runs++; writeFileSync(`${STATUS}.new`, `at=${Math.floor(Date.now() / 1000)}\nok=${fake.ok ? 1 : 0}\nmarker=${m}\nmessage=${fake.message}\n`); renameSync(`${STATUS}.new`, STATUS)   // d'un bloc, comme le vrai
   }, 80)
   await admin.put('/api/filter/settings', { rpzEnabled: true, rpzAction: 'nxdomain', sinkhole4: '0.0.0.0', sinkhole6: '::' })
   ads = await list('ads', 'pub.example\nx.pub.example.net\na-b.example.org\nsuivi.example.com\n'); more = await list('more', 'pub.example.net\nc.a-b.example.org\nb.example.org\npub.example\n')

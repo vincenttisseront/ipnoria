@@ -145,7 +145,7 @@ async function reallyChanged(gen: number, dep: number): Promise<boolean> {
 }
 let refreshing: Promise<unknown> | null = null
 const refreshVerdict = (gen: number, dep: number): Promise<unknown> => {
-  if (refreshing) return refreshing
+  if (refreshing !== null) return refreshing
   const p = reallyChanged(gen, dep).catch(() => undefined).finally(() => { if (refreshing === p) refreshing = null })
   refreshing = p
   return p

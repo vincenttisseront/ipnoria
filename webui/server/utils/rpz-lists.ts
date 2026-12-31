@@ -143,7 +143,7 @@ export async function sumLike(path: string, like: string): Promise<string> {
   if (like.startsWith(FORMAT)) { for await (const b of body()) h.update(b); return FORMAT + h.digest('hex') }
 
   // ancien format : lignes triées par octet, précédées d'une ligne vide. « sort » travaille hors de la console, avec une mémoire bornée
-  const sort = spawn('sort', ['-S', '64M', '-T', dirname(await workFile('tri'))], { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LC_ALL: 'C' }, stdio: ['pipe', 'pipe', 'ignore'] })
+  const sort = spawn('/usr/bin/sort', ['-S', '64M', '-T', dirname(await workFile('tri'))], { env: { LC_ALL: 'C' }, stdio: ['pipe', 'pipe', 'ignore'] })
   const exit = new Promise<void>((res, rej) => { sort.on('error', rej); sort.on('close', (code) => (code === 0 ? res() : rej(new Error(`« sort » : code ${code}`)))) })
   const hashed = (async () => {
     let held = '\n'   // sauts de ligne entre les lignes : un avant la première, aucun après la dernière
