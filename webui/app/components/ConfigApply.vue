@@ -2,7 +2,11 @@
 // Génération, validation (outils officiels) et déploiement atomique de la configuration DNS/DHCP.
 const { t } = useT(); const fmt = useFmt(); const api = useApi(); const { isAdmin } = useRole(); const toast = useToast(); const { ask } = useConfirm()
 const result = ref<any>(null), files = ref<any>(null), busy = ref(false), sel = ref('')
-async function loadFiles() { try { files.value = await api.call('GET', '/system/render'); sel.value = files.value.files[0]?.path ?? '' } catch { /* droits insuffisants */ } }
+const loadingFiles = ref(false)
+async function loadFiles() {
+  loadingFiles.value = true
+  try { files.value = await api.call('GET', '/system/render'); if (!files.value.files.some((f: any) => f.path === sel.value)) sel.value = files.value.files[0]?.path ?? '' } catch { /* droits insuffisants */ } finally { loadingFiles.value = false }
+}
 async function run(deploy: boolean) {
   if (deploy && !(await ask(t('apply.deploy'), t('apply.deploy_confirm'), false))) return
   busy.value = true
@@ -46,10 +50,10 @@ const current = computed(() => files.value?.files?.find((f: any) => f.path === s
     </UCard>
     </div>
     <UCard>
-      <template #header><div class="flex items-center gap-2"><span class="font-medium">{{ t('apply.files') }}</span><div class="flex-1" /><USelect v-if="files" v-model="sel" :items="files.files.map((f: any) => ({ label: f.path, value: f.path }))" size="sm" class="w-64" :aria-label="t('apply.files')" /></div></template>
+      <template #header><div class="flex items-center gap-2"><span class="font-medium">{{ t('apply.files') }}</span><UIcon v-if="loadingFiles" name="i-lucide-loader-circle" class="animate-spin text-muted" :aria-label="t('common.loading')" data-test="apply-files-loading" /><div class="flex-1" /><USelect v-if="files" v-model="sel" :items="files.files.map((f: any) => ({ label: f.path, value: f.path }))" size="sm" class="w-64" :aria-label="t('apply.files')" /></div></template>
       <pre v-if="current" class="text-xs font-mono overflow-auto max-h-[calc(100vh-24rem)] whitespace-pre">{{ current.content }}</pre>
       <p v-if="current?.truncated" class="text-xs text-muted mt-2">{{ t('apply.truncated', { n: current.lines }) }}</p>
-      <p v-if="!files" class="text-sm text-muted">{{ t('common.empty') }}</p>
+      <p v-if="!files" class="text-sm text-muted">{{ loadingFiles ? t('common.loading') : t('common.empty') }}</p>
     </UCard>
   </div>
 </template>

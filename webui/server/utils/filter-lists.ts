@@ -1,19 +1,20 @@
 // Listes de blocage : remplacement des entrées (dédoublonné) et mise à jour automatique quotidienne.
 import { getSetting, query, setSetting, tx } from './db'
 import { cfg } from './config'
-import { fetchList, parseBlocklist } from './blocklist'
+import { fetchList, parseSteps } from './blocklist'
 import type { ListFormat } from './blocklist'
-import { pruneCovered } from './filterdedupe'
+import { pruneSteps } from './filterdedupe'
+import { inSlices } from './coop'
 import { touchFilter } from './filterstate'
 
 /** Remplace les entrées d'une liste : une seule référence par domaine, aucun sous-domaine d'un domaine déjà présent dans la liste. */
 export async function replaceEntries(id: number, text: string, fmt: ListFormat, sha: string | null) {
-  const parsed = parseBlocklist(text, fmt)
-  const { kept: domains, covered, duplicates } = pruneCovered(parsed.domains)
+  const parsed = await inSlices(parseSteps(text, fmt))
+  const { kept: domains, covered, duplicates } = await inSlices(pruneSteps(parsed.domains))
   await tx(async (cl) => {
     await cl.query('delete from block_entries where list_id = $1', [id])
-    for (let i = 0; i < domains.length; i += 50000) {
-      await cl.query('insert into block_entries (list_id, domain) select $1, unnest($2::text[]) on conflict do nothing', [id, domains.slice(i, i + 50000)])
+    for (let i = 0; i < domains.length; i += 20000) {
+      await cl.query('insert into block_entries (list_id, domain) select $1, unnest($2::text[]) on conflict do nothing', [id, domains.slice(i, i + 20000)])
     }
     await cl.query('update block_lists set entries = $2, sha256 = $3, updated_at = now(), last_error = null where id = $1', [id, domains.length, sha])
   })

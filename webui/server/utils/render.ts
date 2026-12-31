@@ -3,8 +3,8 @@
 import { dedupeBlocked } from './filterdedupe'
 import { byCodeUnit } from './text'
 import { execFile } from 'node:child_process'
-import { promises as fs } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { constants, promises as fs } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { cfg } from './config'
@@ -157,14 +157,18 @@ export function renderNamedZones(zones: ZoneRow[], s: DnsSettings, views: ViewIn
   return out.join('\n') + '\n'
 }
 
-export function renderRpz(opts: { zone: string; serial: number; action: 'nxdomain' | 'nodata' | 'sinkhole'; sinkhole4?: string; sinkhole6?: string }, blocked: Iterable<string>, allowed: Iterable<string>): string {
+export interface RpzOptions { zone: string; serial: number; action: 'nxdomain' | 'nodata' | 'sinkhole'; sinkhole4?: string; sinkhole6?: string }
+/** En-tête d'une zone de filtrage : quatre lignes, le numéro de série dans la troisième. */
+export const rpzHead = (o: RpzOptions): string => `$ORIGIN ${o.zone}.\n$TTL 300\n@ IN SOA localhost. root.localhost. ( ${o.serial} 3600 600 86400 300 )\n@ IN NS localhost.\n`
+/** Lignes d'un domaine bloqué (lui et ses sous-domaines). */
+export function rpzLines(o: RpzOptions): (d: string) => string[] {
+  const a = o.sinkhole4 ?? '0.0.0.0', aaaa = o.sinkhole6 ?? '::', rhs = o.action === 'nodata' ? '*.' : '.'
+  return o.action === 'sinkhole' ? (d) => [`${d} IN A ${a}`, `*.${d} IN A ${a}`, `${d} IN AAAA ${aaaa}`, `*.${d} IN AAAA ${aaaa}`] : (d) => [`${d} IN CNAME ${rhs}`, `*.${d} IN CNAME ${rhs}`]
+}
+/** Petite zone de filtrage, construite en mémoire (règles saisies). Celle des listes de blocage passe par rpz-lists.ts. */
+export function renderRpz(opts: RpzOptions, blocked: Iterable<string>, allowed: Iterable<string>): string {
   const allow = new Set(allowed)
-  const lines = [`$ORIGIN ${opts.zone}.`, '$TTL 300', `@ IN SOA localhost. root.localhost. ( ${opts.serial} 3600 600 86400 300 )`, '@ IN NS localhost.']
-  const target = (d: string) => {
-    if (opts.action === 'sinkhole') return [`${d} IN A ${opts.sinkhole4 ?? '0.0.0.0'}`, `*.${d} IN A ${opts.sinkhole4 ?? '0.0.0.0'}`, `${d} IN AAAA ${opts.sinkhole6 ?? '::'}`, `*.${d} IN AAAA ${opts.sinkhole6 ?? '::'}`]
-    const rhs = opts.action === 'nodata' ? '*.' : '.'
-    return [`${d} IN CNAME ${rhs}`, `*.${d} IN CNAME ${rhs}`]
-  }
+  const lines = [rpzHead(opts).trimEnd()], target = rpzLines(opts)
   for (const d of allow) lines.push(`${d} IN CNAME rpz-passthru.`, `*.${d} IN CNAME rpz-passthru.`)
   for (const d of dedupeBlocked(blocked, allow)) lines.push(...target(d))   // une seule référence par domaine ; un sous-domaine d'un domaine déjà bloqué n'a pas de ligne
   return lines.join('\n') + '\n'
@@ -235,7 +239,10 @@ export function renderKea(s: KeaSettings, scopes: KeaScope[], classes: any[] = [
 }
 
 // ---- Fichiers, validation, déploiement ----
-export interface OutFile { path: string; content: string; mode: number; kind: 'zone' | 'named' | 'kea' | 'rpz' }
+/** « big » : fichier trop gros pour être tenu en mémoire (zone des listes de blocage). « content » n'en a que les premières lignes ; « file » est le contenu
+ *  complet, sur le disque, absent quand seule l'empreinte est demandée. */
+export interface OutFile { path: string; content: string; mode: number; kind: 'zone' | 'named' | 'kea' | 'rpz'; big?: { sum: string; lines: number; file?: string } }
+const bigFile = (f: OutFile): string => { if (!f.big?.file) throw new Error(`${f.path} : contenu non écrit`); return f.big.file }
 /** « hints » : diagnostics lisibles tirés de la sortie de named-checkzone (la console les traduit). */
 export interface CheckHint { code: 'ns_no_address'; names: string[] }
 export interface CheckResult { name: string; ok: boolean | null; output: string; note?: 'deferred'; hints?: CheckHint[] }
@@ -251,9 +258,9 @@ export function zoneFile(z: ZoneRow, records: RecInfo[]): OutFile {
 }
 
 const sub = (t: string, zonesDir: string) => t.split(ZONES_DIR).join(zonesDir)
-function run(bin: string, args: string[]): Promise<{ code: number | null; out: string; missing: boolean }> {
+function run(bin: string, args: string[], timeout = 60_000): Promise<{ code: number | null; out: string; missing: boolean }> {
   return new Promise((resolve) => {
-    execFile(bin, args, { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 }, (err: any, stdout, stderr) => {
+    execFile(bin, args, { timeout, maxBuffer: 4 * 1024 * 1024 }, (err: any, stdout, stderr) => {
       if (err?.code === 'ENOENT') return resolve({ code: null, out: 'binaire absent', missing: true })
       resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, out: `${stdout}${stderr}`.trim().slice(0, 4000), missing: false })
     })
@@ -269,14 +276,20 @@ export async function validateFiles(files: OutFile[]): Promise<CheckResult[]> {
     const zdir = join(dir, 'zones')
     await fs.mkdir(zdir, { recursive: true })
     for (const f of files) {
+      if (f.big) continue   // déjà sur le disque : contrôlé là où il est
       const p = join(dir, f.path)
       await fs.mkdir(dirname(p), { recursive: true })
       await fs.writeFile(p, sub(f.content, zdir))
     }
+    const checked = new Set<string>()
     for (const f of files.filter((x) => x.kind === 'zone' || x.kind === 'rpz')) {
       const m = f.content.match(/^\$ORIGIN (\S+?)\.?$/m)
       const zone = m ? m[1]! : 'unknown'
-      const r = await run(c.namedCheckzone, ['-k', 'warn', zone, join(dir, f.path)])
+      const p = f.big ? bigFile(f) : join(dir, f.path)
+      const same = f.kind === 'rpz' && !f.big ? f.content : p   // filtrage : le même contenu pour chaque vue, contrôlé une fois
+      if (checked.has(same)) continue
+      checked.add(same)
+      const r = await run(c.namedCheckzone, ['-k', 'warn', zone, p], f.big ? 600_000 : 60_000)   // plusieurs millions de domaines : 25 s sur une bonne machine, bien plus sur une petite
       const hints = r.code === 0 ? [] : checkHints(r.out)
       results.push({ name: `named-checkzone ${zone}`, ok: r.missing ? null : r.code === 0, output: r.out, ...(hints.length ? { hints } : {}) })
     }
@@ -322,7 +335,7 @@ const sumOf = (f: OutFile, zdir: string) => depositedSum(f.kind, sub(f.content, 
 /** Empreinte (sha256) de chaque fichier tel qu'il serait déployé : sert à savoir si la configuration a réellement changé. */
 export function fileSums(files: OutFile[], target: string, runtimeZonesDir?: string): Record<string, string> {
   const zdir = runtimeZonesDir || join(target, 'zones')
-  return Object.fromEntries(files.map((f) => [f.path, sumOf(f, zdir)]))
+  return Object.fromEntries(files.map((f) => [f.path, f.big ? f.big.sum : sumOf(f, zdir)]))
 }
 export async function deployFiles(files: OutFile[], target: string, runtimeZonesDir?: string): Promise<Record<string, string>> {
   const sums: Record<string, string> = {}
@@ -331,11 +344,11 @@ export async function deployFiles(files: OutFile[], target: string, runtimeZones
   for (const f of files) {
     const p = join(target, f.path)
     await fs.mkdir(dirname(p), { recursive: true })
-    const tmp = `${p}.${process.pid}.tmp`
-    const content = sub(f.content, zdir)
-    await fs.writeFile(tmp, content, { mode: f.mode })
+    const tmp = join(dirname(p), `.${basename(p)}.${process.pid}.tmp`)   // caché : ddibuntu-reload lit « zones/db.* », jamais un fichier en cours d'écriture
+    if (f.big) { await fs.copyFile(bigFile(f), tmp, constants.COPYFILE_FICLONE); await fs.chmod(tmp, f.mode) }
+    else await fs.writeFile(tmp, sub(f.content, zdir), { mode: f.mode })
     await fs.rename(tmp, p)
-    sums[f.path] = sumOf(f, zdir)
+    sums[f.path] = f.big ? f.big.sum : sumOf(f, zdir)
   }
   return sums
 }

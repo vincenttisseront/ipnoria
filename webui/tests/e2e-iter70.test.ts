@@ -2,7 +2,7 @@
 // Root est une doublure : elle lit le marqueur et rend un résultat, accepté ou refusé. L'effet sur de vrais services est dans tests/b53-live-apply-live.sh et b54.
 import { spawn, type ChildProcess } from 'node:child_process'
 import http from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import pg from 'pg'
@@ -60,7 +60,7 @@ beforeAll(async () => {
   root = setInterval(() => {   // ddibuntu-reload, en deux lignes
     if (!fake.on || !existsSync(join(GEN, '.deployed'))) return
     const m = file('.deployed').trim(); if (!m || m === fake.seen) return
-    fake.seen = m; fake.runs++; writeFileSync(STATUS, `at=${Math.floor(Date.now() / 1000)}\nok=${fake.ok ? 1 : 0}\nmarker=${m}\nmessage=${fake.message}\n`)
+    fake.seen = m; fake.runs++; writeFileSync(`${STATUS}.new`, `at=${Math.floor(Date.now() / 1000)}\nok=${fake.ok ? 1 : 0}\nmarker=${m}\nmessage=${fake.message}\n`); renameSync(`${STATUS}.new`, STATUS)   // d'un bloc, comme le vrai
   }, 80)
   zone = (await admin.post('/api/dns/zones', { name: 'lab.test', type: 'primary' })).json.id; rev = (await admin.post('/api/dns/zones', { name: '0.30.10.in-addr.arpa', type: 'primary' })).json.id
   for (const z of [zone, rev]) await admin.post('/api/dns/records', { zone_id: z, name: '@', type: 'NS', rdata: 'ns1.lab.test.' })

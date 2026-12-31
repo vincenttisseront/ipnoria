@@ -64,7 +64,7 @@ route('GET', '/system/info', 'operator', async () => {
 
 route('GET', '/system/render', 'operator', async () => {
   const { files, warnings } = await buildConfig()
-  return { warnings, files: files.map((f) => ({ path: f.path, kind: f.kind, lines: f.content.split('\n').length, content: f.content.split('\n').slice(0, 400).join('\n'), truncated: f.content.split('\n').length > 400 })) }
+  return { warnings, files: files.map((f) => { const l = f.content.split('\n'), n = f.big?.lines ?? l.length; return { path: f.path, kind: f.kind, lines: n, content: l.slice(0, 400).join('\n'), truncated: n > 400 } }) }
 })
 
 // Valide toujours ; déploie seulement si tout est valide (et si demandé)

@@ -5054,5 +5054,6 @@ const messages: Record<string, string> = {
   "live.why.internal": "Internal error: see the console log.",
   "live.why.old_layout": "The filtering in service was deployed by an earlier version: deploy once, then rules will be applied live.",
   "live.running_desc": "Checks, then the services read it again.",
+  "dash.config_checking": "checking…",
 }
 export default messages

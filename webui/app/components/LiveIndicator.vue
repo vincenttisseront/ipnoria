@@ -5,7 +5,7 @@ const { t } = useT(); const toast = useToast(); const { isAdmin } = useRole()
 const last = useState<any>('live-last', () => null)
 const running = useState<number>('live-running', () => 0)
 const rev = useState<number>('live-rev', () => 0)   // les écrans qui affichent « à déployer » se relisent quand une application se termine
-const MAX_MS = 180_000
+const MAX_MS = 480_000   // des listes de plusieurs millions de domaines : contrôle, puis chargement par BIND
 let newest = 0, alive = true
 onBeforeUnmount(() => { alive = false })
 watch(last, (r) => {

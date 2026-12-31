@@ -1,5 +1,16 @@
 # Journal des modifications
 
+## 0.28.1 — « Des listes de plusieurs millions de domaines sans figer la console »
+
+- **Correctif : la console ne répondait plus pendant plusieurs secondes, surtout à l'ouverture d'une page.** Pour savoir s'il restait quelque chose « à déployer », elle reconstruisait toute la zone des listes de blocage dans sa propre mémoire, et rien d'autre ne passait pendant ce temps. Le défaut était ancien (visible après un redémarrage de la console, donc après chaque mise à jour) ; la 0.28.0 l'avait rendu plus fréquent, en refaisant ce calcul après chaque modification appliquée en direct.
+- **Mesures**, 6 listes, 3,56 millions d'entrées, première page après un redémarrage : 26,6 s dont 13,9 s de console figée et 2,8 Go de mémoire avant ; 0,5 s, jamais plus de 0,1 s d'attente et moins de 200 Mo après.
+- **Les listes sont lues par blocs** (PostgreSQL fait le tri) et écrites dans un fichier au fil de l'eau, pour un déploiement comme en direct ; leur empreinte est retenue en base. Le contenu publié est le même.
+- **Rien à faire après la mise à jour** : le dernier déploiement (0.28.0) est reconnu. Les listes sont relues une fois en arrière-plan ; pendant ce temps le tableau de bord affiche « vérification… ».
+- **Import et téléchargement d'une liste** : l'analyse rend la main régulièrement, elle ne fige plus la console non plus.
+- **Contrôleur de domaine** : la page s'ouvre aussitôt, avec un indicateur d'attente. **Valider et déployer** : indicateur pendant la lecture des fichiers générés.
+- **Très grandes listes** : le contrôle par `named-checkzone` dispose de 10 minutes (1 minute avant, trop court sur une petite machine), et l'application en direct attend plus longtemps la réponse de BIND.
+- **Tests** : `e2e-iter71` (9, dont la réactivité avec 400 000 domaines), `unit-rpz-lists` (10), `b54-live-console-live` avec `DDI_TEST_BIG` jusqu'à 2,5 millions de domaines sur un vrai BIND.
+
 ## 0.28.0 — « Appliqué en direct »
 
 - **Les modifications simples s'appliquent dès l'enregistrement, sans déploiement.** Sont concernés :

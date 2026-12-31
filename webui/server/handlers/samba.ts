@@ -8,7 +8,7 @@
 import { setResponseHeader } from 'h3'
 import { audit, fail, route } from '../utils/router'
 import { getSetting, query, setSetting } from '../utils/db'
-import { configStateFast } from '../utils/apply'
+import { configState, configStateFast } from '../utils/apply'
 import { readClusterState } from '../utils/cluster'
 import { depositSambaRequest, existingPassword, loadComputers, loadPlan, loadPlanMeta, readSambaImport, storeComputers, storePlan, genAdminPassword, localNodeName, memberBody, netsBody, normDcName, provisionBody, readSambaResult, readSambaStatus, readSambaSysvol, readSambaRoles, readSambaQuarantine, readSambaSysvolAuto, hostedForwarders, normAddress, reservedAddresses, sambaRequestPending } from '../utils/samba'
 import type { SambaMember, SambaSettings } from '../utils/samba'
@@ -49,13 +49,13 @@ async function realmZones(realm: string, kind?: 'forward' | 'other'): Promise<nu
 }
 async function guardPending() { if (await sambaRequestPending()) fail(409, 'samba_busy') }
 /** La réservation figure dans une configuration DNS déployée quand le déploiement réussi le plus récent lui est postérieur. */
-async function deployedFor(generation: number) { const c = await configStateFast(); return c.deployed >= generation && !c.pending }
+async function deployedFor(generation: number) { const c = await configState(); return c.deployed >= generation && !c.pending }
 
 route('GET', '/samba', 'admin', async () => {
   const [settings, status, result, pending, cfgState, cl, sysvol, sysvolAuto, roles, quarantine] = await Promise.all([loadSambaSettings(), readSambaStatus(), readSambaResult(), sambaRequestPending(), configStateFast(), readClusterState(), readSambaSysvol(), readSambaSysvolAuto(), readSambaRoles(), readSambaQuarantine()])
   const node = localNodeName(cl?.node)
   const me = mine(settings, node)
-  const reservationDeployed = !!me && cfgState.deployed >= me.generation && !cfgState.pending
+  const reservationDeployed = !!me && cfgState.deployed >= me.generation && (!cfgState.pending || !!cfgState.checking)   // comparaison en cours : on n'annonce pas un déploiement à refaire
   // nœuds de données du cluster qui peuvent recevoir un contrôleur (ni l'arbitre, ni un nœud déjà réservé)
   const taken = new Set([settings?.node, ...(settings?.members ?? []).map((m) => m.node)])
   const candidates = cl ? cl.nodes.filter((n) => n.role === 'data' && !taken.has(n.name)).map((n) => n.name) : []
