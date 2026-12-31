@@ -13,6 +13,8 @@ import { fail } from './router'
 import { uncoveredLocal } from './views'
 import type { ViewInfo } from './views'
 import { keaClasses } from './dhcp-classes'
+import { isLegacySum, listedUnder, listsLegacySum, listsZone, writeListsZone } from './rpz-lists'
+import type { ListsZone } from './rpz-lists'
 import { DNS_DEFAULTS, KEA_DEFAULTS, deployFiles, fileSums, renderKea, renderNamedOptions, renderNamedZones, renderRpz, rpzBase, rulesBase, rulesZone, validateFiles, zoneFile } from './render'
 import type { CheckResult, DnsSettings, KeaScope, KeaSettings, OutFile, ZoneRow } from './render'
 import { hostedForwarders, hostedNets, reservedAddresses } from './samba'
@@ -25,11 +27,6 @@ export async function loadViews(): Promise<ViewInfo[]> {
   return (await query<any>('select id, name, position, match_clients, match_destinations, recursion from dns_views order by position, id')) as ViewInfo[]
 }
 
-/** Zone des listes de blocage actives. */
-export async function buildRpzLists(dns: DnsSettings, serial: number): Promise<string> {
-  const blocked = (await query<any>('select distinct e.domain from block_entries e join block_lists l on l.id = e.list_id where l.enabled')).map((r) => r.domain as string)
-  return renderRpz({ zone: dns.rpzZone, serial, action: dns.rpzAction, sinkhole4: dns.sinkhole4, sinkhole6: dns.sinkhole6 }, new Set(blocked), [])
-}
 /**
  * Zone des règles saisies, consultée AVANT les listes. La règle « le plus spécifique l'emporte » vaut entre les deux : une entrée de liste plus précise qu'une
  * règle « autoriser » (ads.exemple.fr bloqué, exemple.fr autorisé) est donc reprise ici, sinon l'autorisation la masquerait.
@@ -37,16 +34,26 @@ export async function buildRpzLists(dns: DnsSettings, serial: number): Promise<s
 export async function buildRpzRules(dns: DnsSettings, serial: number): Promise<string> {
   const rules = await query<{ domain: string; action: string }>('select domain, action from filter_rules')
   const allowed = rules.filter((r) => r.action === 'allow').map((r) => r.domain)
-  const under = allowed.length ? (await query<{ domain: string }>(`with a as (select '.' || domain as suffix from filter_rules where action = 'allow')
-    select distinct e.domain from block_entries e join block_lists l on l.id = e.list_id cross join (select distinct length(suffix) as n from a) k
-    where l.enabled and right(e.domain, k.n) in (select suffix from a)`)).map((r) => r.domain) : []
+  const under = await listedUnder(allowed)
   return renderRpz({ zone: rulesZone(dns.rpzZone), serial, action: dns.rpzAction, sinkhole4: dns.sinkhole4, sinkhole6: dns.sinkhole6 }, new Set([...rules.filter((r) => r.action === 'block').map((r) => r.domain), ...under]), allowed)
 }
 export const scopeReservations = (scopeId: number) => query<any>('select mac::text as mac, host(ip) as ip, hostname from dhcp_reservations where scope_id = $1 order by ip', [scopeId])
 
+/** La zone des listes, telle qu'un déploiement la manipule : jamais son contenu, seulement son fichier et son empreinte. */
+export const listsFile = (path: string, z: { sum: string; head: string; lines: number; file?: string }): OutFile =>
+  ({ path, content: z.head, mode: 0o644, kind: 'rpz', big: { sum: z.sum, lines: z.lines, ...(z.file ? { file: z.file } : {}) } })
+
 /** « seen » : dernière modification de la zone au moment du rendu ; une modification arrivée depuis la laisse « à déployer ». */
 export interface ZoneBump { id: number; serial: number; seen: string }
-export async function buildConfig(): Promise<{ files: OutFile[]; bumps: ZoneBump[]; warnings: string[] }> {
+export interface Built { files: OutFile[]; bumps: ZoneBump[]; warnings: string[]; clean: () => Promise<void> }
+/** « sums » : pour comparer ou montrer ; la zone des listes n'a que son empreinte et ses premières lignes. « files » : pour valider ou déployer ; elle est
+ *  écrite dans un fichier de travail, à effacer ensuite par « clean ». */
+export async function buildConfig(want: 'sums' | 'files' = 'sums'): Promise<Built> {
+  let work: string | null = null
+  const clean = async () => { if (work) await fs.rm(work, { force: true }).catch(() => undefined) }
+  try { return { ...(await buildAll(want, (f) => { work = f })), clean } } catch (e) { await clean(); throw e }
+}
+async function buildAll(want: 'sums' | 'files', wrote: (file: string) => void): Promise<Omit<Built, 'clean'>> {
   // le domaine Kerberos vient de l'état publié par root, jamais d'un réglage de la console : le rendu ne peut pas diverger de ce que root acceptera
   // les adresses réservées aux contrôleurs de domaine hébergés (tous les nœuds) ne sont jamais écoutées par BIND (root refuse de démarrer un contrôleur sinon)
   const samba = await getSetting<SambaSettings | null>('samba', null)
@@ -73,9 +80,11 @@ export async function buildConfig(): Promise<{ files: OutFile[]; bumps: ZoneBump
     files.push(zoneFile({ ...z, serial } as ZoneRow, recs))
   }
   if (dns.rpzEnabled) {
-    const serial = Math.floor(Date.now() / 1000), rpzContent = await buildRpzLists(dns, serial), rulesContent = await buildRpzRules(dns, serial)
+    const serial = Math.floor(Date.now() / 1000), rulesContent = await buildRpzRules(dns, serial)
+    const lists: ListsZone & { file?: string } = want === 'files' ? await writeListsZone(dns, serial) : await listsZone(dns)
+    if (lists.file) wrote(lists.file)
     for (const v of views.length ? views.map((x) => x.name) : [undefined]) {
-      files.push({ path: `zones/${rulesBase(v)}`, content: rulesContent, mode: 0o644, kind: 'rpz' }, { path: `zones/${rpzBase(v)}`, content: rpzContent, mode: 0o644, kind: 'rpz' })
+      files.push({ path: `zones/${rulesBase(v)}`, content: rulesContent, mode: 0o644, kind: 'rpz' }, listsFile(`zones/${rpzBase(v)}`, lists))
     }
   }
   const anyDdns = zones.some((z) => z.ddns_enabled && !z.disabled)
@@ -99,7 +108,8 @@ export async function buildConfig(): Promise<{ files: OutFile[]; bumps: ZoneBump
 }
 
 /** Génération de configuration : compteur monotone tenu par des déclencheurs en base (toute écriture qui change DNS/DHCP/filtrage l'incrémente). */
-export interface ConfigState { generation: number; deployed: number; pending: boolean; changed_at: string | null; deployed_at: string | null }
+/** « checking » : la comparaison avec le dernier déploiement est en cours, « pending » est provisoire. */
+export interface ConfigState { generation: number; deployed: number; pending: boolean; checking?: boolean; changed_at: string | null; deployed_at: string | null }
 async function rawState(): Promise<ConfigState> {
   const r = await one<any>(`select (select generation::text from config_generation where id = 1) as g, (select changed_at from config_generation where id = 1) as at,
     coalesce((select max(generation) from deployments where ok and generation is not null), 0)::text as d,
@@ -112,36 +122,54 @@ async function rawState(): Promise<ConfigState> {
 // (insertion ignorée par « on conflict do nothing », mise à jour identique, tâche périodique…). La configuration n'est donc « à déployer »
 // que si les fichiers rendus maintenant diffèrent de ceux du dernier déploiement ; le verdict est mémorisé par couple (génération, déploiement).
 let verdict: { gen: number; dep: number; changed: boolean } | null = null
+let epoch = 0   // avance à chaque application en direct : une comparaison commencée avant ne vaut plus rien
 async function reallyChanged(gen: number, dep: number): Promise<boolean> {
   if (verdict && verdict.gen === gen && verdict.dep === dep) return verdict.changed
+  const mine = epoch
   let changed = true
   try {
-    const last = await one<any>('select files from deployments where ok and generation is not null order by id desc limit 1')
-    if (last?.files && Object.keys(last.files).length) {
-      const now = fileSums((await buildConfig()).files, cfg().generatedDir, cfg().zonesRuntimeDir || undefined)
-      const was = last.files as Record<string, string>
-      changed = Object.keys(now).length !== Object.keys(was).length || Object.entries(now).some(([k, v]) => was[k] !== v)
+    const was = (await one<{ files: Record<string, string> | null }>('select files from deployments where ok and generation is not null order by id desc limit 1'))?.files ?? {}
+    if (Object.keys(was).length) {
+      const { files } = await buildConfig('sums')
+      const now = fileSums(files, cfg().generatedDir, cfg().zonesRuntimeDir || undefined), differ = files.filter((f) => was[f.path] !== now[f.path])
+      changed = files.length !== Object.keys(was).length || differ.length > 0
+      // déployé par une version antérieure à la 0.28.1 : même zone, empreinte calculée autrement
+      if (changed && files.length === Object.keys(was).length && differ.every((f) => f.big && isLegacySum(was[f.path]))) {
+        const old = await listsLegacySum(await loadDns())
+        changed = differ.some((f) => was[f.path] !== old)
+      }
     }
-  } catch { changed = true }   // dans le doute : à déployer
-  verdict = { gen, dep, changed }
+  } catch (e: any) { changed = true; console.error('[config] comparaison avec le dernier déploiement impossible :', e?.message ?? e) }   // dans le doute : à déployer
+  if (mine === epoch) verdict = { gen, dep, changed }
   return changed
+}
+let refreshing: Promise<unknown> | null = null
+const refreshVerdict = (gen: number, dep: number): Promise<unknown> => {
+  if (refreshing) return refreshing
+  const p = reallyChanged(gen, dep).catch(() => undefined).finally(() => { if (refreshing === p) refreshing = null })
+  refreshing = p
+  return p
 }
 /** Des fichiers viennent d'être appliqués en direct : le verdict mémorisé ne vaut plus. Il est recalculé tout de suite en arrière-plan. */
 export function invalidateVerdict(): void {
+  epoch++; refreshing = null
   if (verdict) verdict = { ...verdict, gen: -1 }
   void configStateFast().catch(() => undefined)
 }
-/** Variante pour le tableau de bord (interrogé souvent) : ne bloque jamais sur un rendu complet des fichiers.
- *  Verdict connu pour cette génération → exact ; sinon on répond avec le dernier verdict connu et le rendu se fait en arrière-plan
- *  (le prochain rafraîchissement du tableau de bord, 30 s plus tard, est exact). Sans aucun verdict connu, on attend le rendu une fois. */
-let refreshing: Promise<unknown> | null = null
-export async function configStateFast(): Promise<ConfigState> {
+/** Variante pour les pages (interrogée souvent) : exacte dès que la comparaison est connue ou rapide, et jamais plus lente que « patience ». Au-delà
+ *  (listes de blocage qui viennent de changer, premier affichage après une mise à jour), elle répond avec le dernier résultat connu et « checking ». */
+export async function configStateFast(patience = 400): Promise<ConfigState> {
   const st = await rawState()
   if (!st.pending) return st
-  if (verdict && verdict.gen === st.generation && verdict.dep === st.deployed) { st.pending = verdict.changed; return st }
-  if (!verdict) { st.pending = await reallyChanged(st.generation, st.deployed); return st }
-  if (!refreshing) refreshing = reallyChanged(st.generation, st.deployed).catch(() => undefined).finally(() => { refreshing = null })
-  st.pending = verdict.changed
+  const known = () => (verdict && verdict.gen === st.generation && verdict.dep === st.deployed ? verdict : null)
+  if (!known()) {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([refreshVerdict(st.generation, st.deployed), new Promise((r) => { timer = setTimeout(r, patience) })])
+    clearTimeout(timer)
+  }
+  const v = known()
+  st.pending = v?.changed ?? verdict?.changed ?? true
+  if (!v) st.checking = true
   return st
 }
 export async function configState(): Promise<ConfigState> {
@@ -194,7 +222,10 @@ export const checksOk = (results: CheckResult[]): boolean => results.length > 0 
 async function runApply(opts: { deploy: boolean; username: string | null }): Promise<ApplyOutcome> {
   // lue AVANT le rendu : une modification survenue pendant le rendu laisse la configuration « en attente » (jamais l'inverse)
   const generation = (await rawState()).generation
-  const { files, bumps, warnings } = await buildConfig()
+  const built = await buildConfig('files')
+  try { return await checkAndDeploy(opts, built, generation) } finally { await built.clean() }
+}
+async function checkAndDeploy(opts: { deploy: boolean; username: string | null }, { files, bumps, warnings }: Built, generation: number): Promise<ApplyOutcome> {
   const results = await validateFiles(files)
   // le serveur doit se résoudre lui-même : sans vue pour 127.0.0.1 / ::1, contrôles de santé et mises à jour locales échoueraient
   const unc = warnings.filter((w) => w.startsWith('view_local_uncovered:')).map((w) => w.split(':').slice(1).join(':'))

@@ -34,6 +34,11 @@ export async function tx<T>(fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
   }
 }
 
+/** Lecture longue ou en plusieurs requêtes, sur une même photographie de la base ; possible aussi sur un secondaire (base en lecture seule). */
+export async function readTx<T>(fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+  return tx(async (c) => { await c.query('set transaction isolation level repeatable read, read only'); return fn(c) })
+}
+
 const SCHEMA_1 = String.raw`
 create table users (
   id serial primary key,

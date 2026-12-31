@@ -6,17 +6,24 @@ import dns from 'node:dns'
 import { createHash } from 'node:crypto'
 import { isIP } from 'node:net'
 import { cidrContainsIp, normDomain, parseCidr, parseIp } from './net'
+import { atOnce } from './coop'
 
 export type ListFormat = 'hosts' | 'domains' | 'adblock'
 export const CATEGORIES = ['adult', 'malware', 'phishing', 'ads', 'tracking', 'gambling', 'social', 'custom'] as const
 
 const HOSTS_SKIP = new Set(['localhost', 'localhost.localdomain', 'local', 'broadcasthost', 'ip6-localhost', 'ip6-loopback', 'ip6-localnet', 'ip6-mcastprefix', 'ip6-allnodes', 'ip6-allrouters', 'ip6-allhosts', '0.0.0.0'])
 
-export function parseBlocklist(text: string, format: ListFormat, max = 5_000_000): { domains: string[]; skipped: number } {
+export interface ParsedList { domains: string[]; skipped: number }
+export const parseBlocklist = (text: string, format: ListFormat, max = 5_000_000): ParsedList => atOnce(parseSteps(text, format, max))
+/** Analyse d'une liste, à exécuter par tranches (voir coop.ts) : une liste publique dépasse couramment le million de lignes. */
+export function* parseSteps(text: string, format: ListFormat, max = 5_000_000): Generator<undefined, ParsedList> {
   const out = new Set<string>()
-  let skipped = 0
-  for (const raw of text.replace(/\r/g, '').split('\n')) {
-    let line = raw.trim()
+  let skipped = 0, n = 0
+  for (let from = 0, to = 0; from <= text.length; from = to + 1) {
+    to = text.indexOf('\n', from)
+    if (to < 0) to = text.length
+    if (++n % 500 === 0) yield
+    let line = text.slice(from, to).replace(/\r/g, '').trim()
     if (!line || line.startsWith('#') || line.startsWith('!') || line.startsWith('[')) continue
     let cand: string | null = null
     // un fichier au format « hosts » déclaré à tort en « domains » (cas courant) est reconnu ligne par ligne : la première colonne est une adresse IP, jamais un domaine

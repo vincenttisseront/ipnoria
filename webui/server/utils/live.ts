@@ -14,10 +14,11 @@ import { awaitReload } from './reload-status'
 import { recordLine, nextSerial } from './dns'
 import { depositedSum, deployFiles, validateFiles, zoneBase, zoneFile } from './render'
 import type { KeaScope, OutFile, ZoneRow } from './render'
-import { buildRpzLists, buildRpzRules, checksOk, invalidateVerdict, lastDeployMarker, loadDns, markZonePublished, scopeReservations, storeForFollowers, withApplyLock, writeMarker } from './apply'
+import { buildRpzRules, checksOk, invalidateVerdict, lastDeployMarker, listsFile, loadDns, markZonePublished, scopeReservations, storeForFollowers, withApplyLock, writeMarker } from './apply'
 import type { ZoneBump } from './apply'
 import { patchKeaReservations, patchZone, zoneSerial } from './live-patch'
 import { addPending } from './filterstate'
+import { headOf, sumLike, workFile, writeListsZone } from './rpz-lists'
 
 // ---- Réglage (administrateur, commun au cluster) ----
 /** off : jamais ; admin : les modifications des administrateurs ; operator : aussi celles des opérateurs (un jeton d'API de rôle opérateur en est un) ;
@@ -125,14 +126,23 @@ async function trace(j: Job, parts: PartResult[], confirmed: boolean): Promise<v
 
 // ---- Un passage ----
 const lastDeployment = () => one<{ id: number; files: Record<string, string>; generation: string }>('select id, files, generation::text as generation from deployments where ok and generation is not null order by id desc limit 1')
-/** « check » : fichiers à valider quand ce ne sont pas exactement ceux à déposer. */
-interface Patch { key: string; part: PartName; label?: string; files: OutFile[]; check?: OutFile[]; old: Map<string, string>; bump?: ZoneBump & { complete: boolean }; group?: string[] }
+/** « back » : les mêmes fichiers tels qu'ils étaient, pour revenir en arrière ; « work » : fichiers de travail à effacer à la fin. */
+interface Patch { key: string; part: PartName; label?: string; files: OutFile[]; back: OutFile[]; work?: string[]; bump?: ZoneBump & { complete: boolean }; group?: string[] }
 
+/** Délai laissé à root. BIND charge quelques centaines de milliers de domaines en une vingtaine de secondes, plusieurs millions en une minute ou plus. */
+async function waitLimit(): Promise<number> {
+  const base = Math.max(0, Number(process.env.DDI_LIVE_WAIT_MS ?? 90_000) || 0), zones = join(cfg().generatedDir, 'zones')
+  const sizes = await Promise.all((await fs.readdir(zones).catch(() => [])).filter((f) => f.startsWith('db.rpz')).map((f) => fs.stat(join(zones, f)).then((x) => x.size, () => 0)))
+  return Math.max(0, ...sizes) > 40_000_000 ? base * 4 : base
+}
 async function run(j: Job): Promise<{ parts: PartResult[]; confirmed: boolean }> {
-  const waitMs = Math.max(0, Number(process.env.DDI_LIVE_WAIT_MS ?? 90_000) || 0)   // une liste de plusieurs centaines de milliers de domaines se charge en une vingtaine de secondes
+  const patches: Patch[] = []
+  try { return await runPatches(j, patches) } finally { for (const f of patches.flatMap((p) => p.work ?? [])) await fs.rm(f, { force: true }).catch(() => undefined) }
+}
+async function runPatches(j: Job, patches: Patch[]): Promise<{ parts: PartResult[]; confirmed: boolean }> {
   // un déploiement complet vient peut-être d'être déposé : root doit l'avoir lu avant qu'on retouche les fichiers
-  if (lastDeployMarker()) await awaitReload(lastDeployMarker(), waitMs)
-  const parts: PartResult[] = [], patches: Patch[] = []
+  if (lastDeployMarker()) await awaitReload(lastDeployMarker(), await waitLimit())
+  const parts: PartResult[] = []
   const say = (part: PartName, target: string, state: PartState, reason?: string, detail?: string) => { parts.push({ part, target, state, ...(reason ? { reason } : {}), ...(detail ? { detail: detail.slice(0, 400) } : {}) }) }
   const dep = await lastDeployment()
   const dir = cfg().generatedDir
@@ -151,7 +161,8 @@ async function run(j: Job): Promise<{ parts: PartResult[]; confirmed: boolean }>
   // chaque retouche est validée seule : une zone refusée n'empêche pas une réservation de s'appliquer
   const good: Patch[] = []
   for (const p of patches) {
-    const checks = await validateFiles(p.check ?? p.files)
+    if (!p.files.length) continue
+    const checks = await validateFiles(p.files)
     if (checksOk(checks)) { good.push(p); continue }
     const bad = checks.find((c) => c.ok !== true && c.note !== 'deferred')
     for (const k of p.group ?? [p.key]) say(p.part, k, 'failed', bad?.ok === null ? 'tool_missing' : 'invalid', bad?.output)
@@ -167,7 +178,7 @@ async function run(j: Job): Promise<{ parts: PartResult[]; confirmed: boolean }>
     await storeForFollowers(cl, files, gen)
   })
   if (hasFilter) await addPending(-j.filterChanges)
-  const st = await awaitReload(await writeMarker(), waitMs)
+  const st = await awaitReload(await writeMarker(), await waitLimit())
   if (st && !st.ok) {
     await undo(good, dep!, gen, dir, hasFilter ? j.filterChanges : 0)
     for (const p of good) for (const k of p.group ?? [p.key]) say(p.part, k, 'failed', 'reload_failed', st.message)
@@ -181,7 +192,7 @@ async function run(j: Job): Promise<{ parts: PartResult[]; confirmed: boolean }>
 
 /** Root a refusé et remis l'ancienne configuration : les fichiers déposés et les empreintes reviennent aussi en arrière, la modification redevient « à déployer ». */
 async function undo(good: Patch[], dep: { id: number; files: Record<string, string> }, gen: number, dir: string, filterChanges: number): Promise<void> {
-  const back: OutFile[] = good.flatMap((p) => p.files.map((f) => ({ ...f, content: p.old.get(f.path)! })))
+  const back = good.flatMap((p) => p.back)
   const sums = await deployFiles(back, dir, cfg().zonesRuntimeDir || undefined)
   await tx(async (cl) => {
     const ids = good.flatMap((p) => (p.bump ? [p.bump.id] : []))
@@ -199,18 +210,33 @@ type Say = (part: PartName, target: string, state: PartState, reason?: string, d
 async function planFilter(lists: boolean, sums: Record<string, string>, deployed: Deployed, patches: Patch[], say: Say): Promise<void> {
   const rulesPaths = Object.keys(sums).filter((p) => /^zones\/db\.rpzr(-[a-z0-9-]+)?$/.test(p)), listPaths = Object.keys(sums).filter((p) => /^zones\/db\.rpz(-[a-z0-9-]+)?$/.test(p))   // un fichier par vue déployée
   if (!rulesPaths.length) return say('filter', 'filter', 'pending', listPaths.length ? 'old_layout' : 'blocking_off')   // déployé par une version antérieure à la 0.28.0 : une seule zone
-  const dns = await loadDns(), files: OutFile[] = [], check: OutFile[] = [], old = new Map<string, string>()
-  for (const [paths, build] of [[rulesPaths, buildRpzRules], ...(lists ? [[listPaths, buildRpzLists]] : [])] as Array<[string[], typeof buildRpzRules]>) {
-    const was: string[] = []
-    for (const p of paths) { const t = await deployed(p, 'rpz'); if (t === null) return say('filter', 'filter', 'pending', 'baseline'); old.set(p, t); was.push(t) }
-    // numéro de série toujours croissant, même pour deux applications dans la même seconde (sinon BIND et le secondaire ignorent la seconde)
-    const content = await build(dns, Math.max(Math.floor(Date.now() / 1000), ...was.map((t) => zoneSerial(t) + 1)))
-    if (paths.every((p) => depositedSum('rpz', content) === sums[p])) continue
-    const out = paths.map((path) => ({ path, content, mode: 0o644, kind: 'rpz' as const }))
-    files.push(...out); check.push(out[0]!)   // même contenu dans chaque vue : contrôlé une fois
+  const dns = await loadDns(), patch: Patch = { key: 'filter', part: 'filter', files: [], back: [], work: [] }
+  patches.push(patch)   // dès maintenant : ses fichiers de travail sont effacés quoi qu'il arrive
+  const drop = () => { patch.files = []; patch.back = [] }
+  // numéro de série toujours croissant, même pour deux applications dans la même seconde (sinon BIND et le secondaire ignorent la seconde)
+  const after = (heads: string[]) => Math.max(Math.floor(Date.now() / 1000), ...heads.map((t) => zoneSerial(t) + 1))
+  const same = (sum: string, paths: string[]) => paths.every((p) => sum === sums[p])
+
+  const was: OutFile[] = []
+  for (const path of rulesPaths) { const t = await deployed(path, 'rpz'); if (t === null) return say('filter', 'filter', 'pending', 'baseline'); was.push({ path, content: t, mode: 0o644, kind: 'rpz' }) }
+  const content = await buildRpzRules(dns, after(was.map((f) => f.content)))
+  if (!same(depositedSum('rpz', content), rulesPaths)) { patch.files.push(...rulesPaths.map((path) => ({ path, content, mode: 0o644, kind: 'rpz' as const }))); patch.back.push(...was) }
+
+  // zone des listes : trop grosse pour être lue en mémoire ; l'ancien fichier est mis de côté sans être recopié
+  if (lists) {
+    const heads: string[] = [], old: OutFile[] = []
+    for (const path of listPaths) {
+      const aside = await workFile('db.rpz.old'), sum = sums[path]!
+      patch.work!.push(aside)
+      const head = await fs.link(join(cfg().generatedDir, path), aside).then(() => headOf(aside)).catch(() => null)
+      if (head === null || (await sumLike(aside, sum)) !== sum) { drop(); return say('filter', 'filter', 'pending', 'baseline') }
+      heads.push(head); old.push(listsFile(path, { sum, head, lines: 0, file: aside }))
+    }
+    const z = await writeListsZone(dns, after(heads))
+    patch.work!.push(z.file)
+    if (!same(z.sum, listPaths)) { patch.files.push(...listPaths.map((p) => listsFile(p, z))); patch.back.push(...old) }
   }
-  if (!files.length) return say('filter', 'filter', 'unchanged')
-  patches.push({ key: 'filter', part: 'filter', files, check, old })
+  if (!patch.files.length) return say('filter', 'filter', 'unchanged')
 }
 
 async function planDhcp(scopes: number[], deployed: Deployed, patches: Patch[], say: Say): Promise<void> {
@@ -226,7 +252,7 @@ async function planDhcp(scopes: number[], deployed: Deployed, patches: Patch[], 
   const r = patchKeaReservations(base, list)
   for (const id of r.missing) say('dhcp', key(id), 'pending', 'scope_not_deployed')
   for (const id of list.keys()) if (!r.missing.includes(id) && !r.changed.includes(id)) say('dhcp', key(id), 'unchanged')
-  if (r.changed.length) patches.push({ key: key(r.changed[0]!), group: r.changed.map(key), part: 'dhcp', files: [{ path, content: r.content, mode: 0o640, kind: 'kea' }], old: new Map([[path, base]]) })
+  if (r.changed.length) patches.push({ key: key(r.changed[0]!), group: r.changed.map(key), part: 'dhcp', files: [{ path, content: r.content, mode: 0o640, kind: 'kea' }], back: [{ path, content: base, mode: 0o640, kind: 'kea' }] })
 }
 
 async function planDns(j: Job, files: Record<string, string>, deployed: Deployed, patches: Patch[], say: Say): Promise<void> {
@@ -247,6 +273,6 @@ async function planDns(j: Job, files: Record<string, string>, deployed: Deployed
     const full = zoneFile({ ...z, serial } as ZoneRow, await query<any>('select name, type, ttl, rdata, disabled from dns_records where zone_id = $1', [id]))
     const r = patchZone(base, full.content, ch.add, ch.del, serial)
     if (!r.changed) { say('dns', key, 'unchanged'); continue }
-    patches.push({ key, part: 'dns', label: z.name, files: [{ ...full, content: r.content }], old: new Map([[path, base]]), bump: { id, serial, seen: z.seen, complete: r.complete } })
+    patches.push({ key, part: 'dns', label: z.name, files: [{ ...full, content: r.content }], back: [{ ...full, content: base }], bump: { id, serial, seen: z.seen, complete: r.complete } })
   }
 }

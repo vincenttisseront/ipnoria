@@ -195,7 +195,7 @@ const ntpState = computed(() => {
 })
 const resultText = computed(() => (result.value ? `${result.value.ok ? '✔' : '✖'} ${result.value.message}` : ''))
 
-await load()
+onMounted(() => { void load() })   // la page s'ouvre aussitôt, avec un indicateur d'attente
 let poll: ReturnType<typeof setInterval> | undefined
 onMounted(() => { poll = setInterval(() => { if (!document.hidden && !busy.value) void load() }, 10000) })
 onBeforeUnmount(() => { if (poll) clearInterval(poll) })
@@ -209,6 +209,7 @@ onBeforeUnmount(() => { if (poll) clearInterval(poll) })
       <SambaMigrationImport />
       <SambaMigrationWaves />
     </div>
+    <div v-else-if="!data && !err" class="flex items-center gap-2 text-sm text-muted" role="status" data-test="samba-loading"><UIcon name="i-lucide-loader-circle" class="animate-spin" />{{ t('common.loading') }}</div>
     <div v-else class="flex flex-col gap-3">
     <p class="text-sm text-muted">{{ t('samba.intro') }}</p>
     <UAlert v-if="!isAdmin" color="neutral" variant="subtle" icon="i-lucide-lock" :title="t('samba.admin_only')" />

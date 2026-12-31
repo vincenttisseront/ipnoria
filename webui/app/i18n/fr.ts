@@ -5054,5 +5054,6 @@ const messages: Record<string, string> = {
   "live.why.internal": "Erreur interne : voir le journal de la console.",
   "live.why.old_layout": "Le filtrage en service a été déployé par une version antérieure : faites un déploiement, une seule fois ; les règles s'appliqueront ensuite en direct.",
   "live.running_desc": "Contrôle, puis relecture par les services.",
+  "dash.config_checking": "vérification…",
 }
 export default messages

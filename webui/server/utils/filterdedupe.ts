@@ -1,5 +1,6 @@
 // Dédoublonnage du filtrage DNS. Une entrée « d » (ou le joker « *.d ») bloque d ET tous ses sous-domaines : c'est ce que produit la zone RPZ
 // (« d » et « *.d »). Un sous-domaine d'une entrée déjà présente n'apporte donc rien et n'est pas conservé.
+import { atOnce } from './coop'
 
 /** Ancêtres stricts d'un domaine, du plus proche au plus lointain : « a.b.example.com » → b.example.com, example.com, com. */
 export function ancestors(d: string): string[] {
@@ -11,14 +12,32 @@ export function ancestors(d: string): string[] {
 export const stripWildcard = (d: string): string => d.replace(/^\*\./, '')
 
 /** Garde une seule référence par domaine et retire tout domaine déjà couvert par un ancêtre de la liste. Ordre d'entrée conservé. */
-export function pruneCovered(domains: Iterable<string>): { kept: string[]; covered: number; duplicates: number } {
+export interface Pruned { kept: string[]; covered: number; duplicates: number }
+export const pruneCovered = (domains: Iterable<string>): Pruned => atOnce(pruneSteps(domains))
+/** Même calcul, à exécuter par tranches (voir coop.ts). */
+export function* pruneSteps(domains: Iterable<string>): Generator<undefined, Pruned> {
   const all = new Set<string>()
-  let duplicates = 0
-  const list: string[] = []
-  for (const raw of domains) { const d = stripWildcard(raw); if (all.has(d)) { duplicates++; continue } all.add(d); list.push(d) }
-  const kept = list.filter((d) => !ancestors(d).some((a) => all.has(a)))
+  let duplicates = 0, n = 0
+  const list: string[] = [], kept: string[] = []
+  for (const raw of domains) { if (++n % 500 === 0) yield; const d = stripWildcard(raw); if (all.has(d)) { duplicates++; continue } all.add(d); list.push(d) }
+  for (const d of list) { if (++n % 500 === 0) yield; if (!ancestors(d).some((a) => all.has(a))) kept.push(d) }
   return { kept, covered: list.length - kept.length, duplicates }
 }
+
+/**
+ * Même élagage pour une suite trop longue pour tenir en mémoire, lue dans l'ordre de `REVERSED_ORDER` : les sous-domaines d'un domaine le suivent
+ * immédiatement, il suffit donc de se souvenir du dernier domaine gardé. Rend « vrai » pour un domaine à garder.
+ */
+export function sortedPruner(): (d: string) => boolean {
+  let last = '', under = ''
+  return (d) => {
+    if (last && (d === last || d.endsWith(under))) return false
+    last = d; under = `.${d}`
+    return true
+  }
+}
+/** Tri SQL correspondant : domaine lu de droite à gauche, le point classé avant tout autre caractère (sinon « a-b.fr » s'intercalerait entre « b.fr » et « a.b.fr »). */
+export const REVERSED_ORDER = `translate(reverse(domain), '.', chr(1)) collate "C"`
 
 /**
  * Un blocage « b » est redondant si un ancêtre « a » est déjà bloqué, sauf si un domaine autorisé se trouve entre les deux :

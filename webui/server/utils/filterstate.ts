@@ -1,7 +1,7 @@
 // État du filtrage : modifications en attente de déploiement, déploiement automatique (optionnel), pause du blocage.
 import type { PoolClient } from 'pg'
 import { getSetting, query, setSetting } from './db'
-import { applyConfig, loadDns } from './apply'
+import { applyConfig, configStateFast, loadDns } from './apply'
 import type { ApplyOutcome } from './apply'
 import { ancestors, isRedundant, stripWildcard } from './filterdedupe'
 import { loadLive, requestLive } from './live'
@@ -39,7 +39,12 @@ let timer: ReturnType<typeof setTimeout> | null = null, running = false
  */
 export async function touchFilter(actor: LiveActor | null, what: 'rules' | 'lists' | 'structural'): Promise<{ live?: LiveReply }> {
   await addPending(1)
-  if (what !== 'structural') return requestLive(actor, { filter: what })
+  if (what !== 'structural') {
+    const r = await requestLive(actor, { filter: what })
+    // listes changées mais pas appliquées : la comparaison avec le dernier déploiement (quelques secondes) est faite maintenant, pas à l'ouverture d'une page
+    if (what === 'lists' && !(r.live && 'ticket' in r.live)) void configStateFast().catch(() => undefined)
+    return r
+  }
   if ((await loadLive()).filter !== 'all') return {}
   if (timer) clearTimeout(timer)
   timer = setTimeout(async () => {

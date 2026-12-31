@@ -122,11 +122,28 @@ expect_eq "aucun déploiement complet n'a eu lieu" "$NDEP" "$(psql "$DBURL" -Atc
 T0="$(ms)"; api POST /system/apply '{"deploy":true}' >/dev/null; within 15 "déploiement : l'enregistrement préparé est publié" is bascule.lab.test A 10.40.0.99; check "…le nom reçu par mise à jour reste servi" is portable.lab.test A 10.40.0.150
 
 if [ -n "${DDI_TEST_BIG:-}" ]; then
-  echo "== Grande liste de blocage ($DDI_TEST_BIG domaines) =="
-  python3 -c "print('\n'.join('d%d.liste%d.example' % (i, i % 997) for i in range($DDI_TEST_BIG)))" > "$W/liste.txt"
-  LI="$(api POST /filter/lists '{"name":"Grande","category":"ads","format":"domains","enabled":true}' | get id)"; python3 -c 'import json,sys; json.dump({"content": open(sys.argv[1]).read()}, open(sys.argv[2], "w"))' "$W/liste.txt" "$W/liste.json"
-  T0="$(ms)"; api POST "/filter/lists/$LI/import" "@$W/liste.json" >/dev/null; within 120 "liste en service" rpz_blocked d5.liste5.example; sleep 5
+  echo "== Grandes listes de blocage ($DDI_TEST_BIG domaines) =="
+  # importées coupées, par paquets de 500 000 (taille maximale d'un import), puis activées : la dernière met tout en service
+  part=0; LI=""; left="$DDI_TEST_BIG"
+  while [ "$left" -gt 0 ]; do
+    n=$(( left > 500000 ? 500000 : left )); python3 - "$part" "$n" "$W/liste.json" <<'PY2'
+import json, sys
+p, n = int(sys.argv[1]), int(sys.argv[2])
+json.dump({"content": "\n".join("d%d.p%d.liste%d.example" % (i, p, i % 997) for i in range(n))}, open(sys.argv[3], "w"))
+PY2
+    LI="$(api POST /filter/lists "{\"name\":\"Grande $part\",\"category\":\"ads\",\"format\":\"domains\",\"enabled\":false}" | get id)"; api POST "/filter/lists/$LI/import" "@$W/liste.json" >/dev/null
+    left=$((left - n)); part=$((part + 1))
+  done
+  psql "$DBURL" -qc 'update block_lists set enabled = true'
+  # une sonde interroge la console tout du long : la plus longue attente dit si elle a été figée
+  ( m=0; while [ ! -e "$W/sonde.fin" ]; do s="$(ms)"; curl -fs "http://127.0.0.1:$PORT/api/health" >/dev/null; d=$(( $(ms) - s )); [ "$d" -gt "$m" ] && m="$d" && echo "$m" > "$W/sonde"; sleep 0.05; done ) & SONDE=$!
+  T0="$(ms)"; L="$(api PUT "/filter/lists/$LI" "{\"name\":\"Grande $((part - 1))\",\"category\":\"ads\",\"format\":\"domains\",\"enabled\":true}" | get live.ticket)"; within 600 "listes en service" rpz_blocked d5.p0.liste5.example
+  R="$(result "$L")"; for _ in $(seq 60); do printf '%s' "$R" | grep -qE '"state":"(queued|applying)"' || break; R="$(result "$L")"; done; expect_eq "« appliqué »" applied "$(printf '%s' "$R" | get state)"
   T0="$(ms)"; L="$(api POST /filter/rules '{"domain":"apres-liste.example.com","action":"block"}' | get live.ticket)"; within 60 "règle ajoutée ensuite" rpz_blocked apres-liste.example.com; expect_eq "« appliqué »" applied "$(result "$L" | get state)"
   T0="$(ms)"; L="$(api POST "/dhcp/scopes/$D/reservations" '{"mac":"02:40:00:00:00:03","ip":"10.40.0.21"}' | get live.ticket)"; expect_eq "réservation non ralentie par la liste" applied "$(result "$L" | get state)"; note "réservation appliquée en $(( $(ms) - T0 )) ms"
+  expect_eq "rien d'autre à déployer que ce que la batterie a laissé" "$(api GET /system/config-generation | get pending)" "$(api GET /dashboard | get config.pending)"
+  touch "$W/sonde.fin"; wait "$SONDE"; M="$(cat "$W/sonde")"
+  if [ "$M" -lt 1000 ]; then ok "la console a toujours répondu (attente la plus longue : $M ms)"; else ko "la console a toujours répondu" "attente la plus longue : $M ms"; fi
+  note "mémoire maximale de la console : $(( $(awk '/VmHWM/{print $2}' "/proc/$(pgrep -P "$(cat "$W/console.pid")" node || cat "$W/console.pid")/status") / 1024 )) Mo"
 fi
 finish
