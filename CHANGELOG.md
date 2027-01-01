@@ -1,5 +1,9 @@
 # Journal des modifications
 
+## 0.28.2 — « Copyright 2026-2027 »
+
+- La mention de droits d'auteur (page Licence de la console, README français et anglais) passe à « 2026-2027 ».
+
 ## 0.28.1 — « Des listes de plusieurs millions de domaines sans figer la console »
 
 - **Correctif : la console ne répondait plus pendant plusieurs secondes, surtout à l'ouverture d'une page.** Pour savoir s'il restait quelque chose « à déployer », elle reconstruisait toute la zone des listes de blocage dans sa propre mémoire, et rien d'autre ne passait pendant ce temps. Le défaut était ancien (visible après un redémarrage de la console, donc après chaque mise à jour) ; la 0.28.0 l'avait rendu plus fréquent, en refaisant ce calcul après chaque modification appliquée en direct.

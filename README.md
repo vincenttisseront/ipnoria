@@ -117,4 +117,4 @@ Ajoutez d'abord l'arbitre, puis le second nœud de données. Dès que deux nœud
 
 ## Licence
 
-Ipnoria est un logiciel libre sous licence **GNU AGPL v3 ou ultérieure** (`AGPL-3.0-or-later`) : voir [LICENSE](LICENSE). Copyright (C) 2026 Vincent Tisseront. La licence et la liste des composants libres ([OPEN-SOURCE.md](OPEN-SOURCE.md)) sont aussi livrées sur l'appliance et consultables dans la console (**Système › À propos**). Comme l'AGPL s'applique aux services accessibles par le réseau, une version modifiée proposée à des utilisateurs doit leur donner accès à ses sources.
+Ipnoria est un logiciel libre sous licence **GNU AGPL v3 ou ultérieure** (`AGPL-3.0-or-later`) : voir [LICENSE](LICENSE). Copyright (C) 2026-2027 Vincent Tisseront. La licence et la liste des composants libres ([OPEN-SOURCE.md](OPEN-SOURCE.md)) sont aussi livrées sur l'appliance et consultables dans la console (**Système › À propos**). Comme l'AGPL s'applique aux services accessibles par le réseau, une version modifiée proposée à des utilisateurs doit leur donner accès à ses sources.
