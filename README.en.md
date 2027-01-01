@@ -119,4 +119,4 @@ Add the witness first, then the second data node. As soon as two data nodes exis
 
 ## License
 
-Ipnoria is free software under the **GNU AGPL v3 or later** (`AGPL-3.0-or-later`): see [LICENSE](LICENSE). Copyright (C) 2026 Vincent Tisseront. The license and the list of open-source components ([OPEN-SOURCE.md](OPEN-SOURCE.md)) also ship on the appliance and can be read in the console (**System › About**). Because the AGPL covers services reached over a network, a modified version offered to users must give them access to its source.
+Ipnoria is free software under the **GNU AGPL v3 or later** (`AGPL-3.0-or-later`): see [LICENSE](LICENSE). Copyright (C) 2026-2027 Vincent Tisseront. The license and the list of open-source components ([OPEN-SOURCE.md](OPEN-SOURCE.md)) also ship on the appliance and can be read in the console (**System › About**). Because the AGPL covers services reached over a network, a modified version offered to users must give them access to its source.

@@ -5,7 +5,7 @@ import { cfg } from './config'
 export const LICENCE_INFO = {
   spdx: 'AGPL-3.0-or-later',
   name: 'GNU Affero General Public License v3.0 ou ultérieure',
-  copyright: 'Copyright (C) 2026 Vincent Tisseront',
+  copyright: 'Copyright (C) 2026-2027 Vincent Tisseront',
   source: 'https://github.com/vincenttisseront/ddibuntu',
   url: 'https://www.gnu.org/licenses/agpl-3.0.html',
 } as const
